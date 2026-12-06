@@ -8,6 +8,10 @@ prove different scopes. The [v0.1 release sequence](../goals/RM-V0_1-ROADMAP.md)
 and its [execution ledger](../goals/RM-V0_1-EXECUTION-STATUS.md) continue to
 govern the single-Runner release.
 
+The [Windows delivery Goal Train](../goals/RM-LRM-WINDOWS-DELIVERY-TRAIN-001.md)
+records the current audit and sequences the remaining source, qualification,
+and release work.
+
 The Agent owns discovery, state, resource attribution and lifecycle decisions.
 The CLI and desktop receive typed observations and outcomes over local IPC.
 Start the desktop from cached state and run discovery on the Agent's schedule
