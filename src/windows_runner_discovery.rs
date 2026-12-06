@@ -154,6 +154,11 @@ struct ServiceDiscoverySnapshot {
 
 /// Observes only already inventoried installations. This read never enumerates SCM
 /// candidates or updates discovery membership.
+///
+/// Cached/`stale` membership remains marked on the inventory row and never grants
+/// enrollment or stop authority, but known runners still receive a fresh read-only
+/// verification so startup can show current service/Listener/resource samples
+/// before the next full scan.
 pub(crate) fn observe_inventory_statuses(
     entries: &[crate::InventoryEntry],
     #[cfg(windows)] counters: &mut crate::service_inventory::ServiceCounters,
@@ -179,55 +184,126 @@ pub(crate) fn observe_inventory_statuses(
         .map(|entry| {
             #[cfg(windows)]
             if entry.candidate.backend_kind == "windows-service" {
-                if let Some(services) = &services {
-                    if let Ok((lifecycle, service_state, resources)) =
-                        services.observe(&entry.locations, counters)
-                    {
-                        return crate::InventoryStatus {
-                            key: entry.candidate.local_discovery_key.clone(),
-                            lifecycle,
-                            checked_at_unix_ms,
-                            reason: (lifecycle == DiscoveredLifecycle::Unknown)
-                                .then(|| "process-state-unverified".to_owned()),
-                            service_state: Some(service_state),
-                            resources,
-                        };
-                    }
-                }
+                return observe_windows_service_inventory(
+                    entry,
+                    services.as_ref(),
+                    counters,
+                    checked_at_unix_ms,
+                );
             }
             #[cfg(windows)]
             let result = observe_inventory_entry(entry, images.as_deref());
             #[cfg(not(windows))]
             let result: Result<
-                (DiscoveredLifecycle, Option<crate::InventoryServiceState>),
+                (
+                    DiscoveredLifecycle,
+                    Option<crate::InventoryServiceState>,
+                    Vec<crate::InventoryResource>,
+                ),
                 &str,
             > = Err("process-observation-unavailable");
-            let (lifecycle, service_state, reason) = match result {
-                Ok((DiscoveredLifecycle::Unknown, service_state)) => (
-                    DiscoveredLifecycle::Unknown,
-                    service_state,
-                    Some("process-state-unverified".to_owned()),
-                ),
-                Ok((state, service_state)) => (state, service_state, None),
-                Err(reason) => (DiscoveredLifecycle::Unknown, None, Some(reason.to_owned())),
-            };
-            crate::InventoryStatus {
-                key: entry.candidate.local_discovery_key.clone(),
-                lifecycle,
-                checked_at_unix_ms,
-                reason,
-                service_state,
-                resources: Vec::new(),
-            }
+            inventory_status_from_observation(entry, checked_at_unix_ms, result)
         })
         .collect()
+}
+
+fn inventory_status_from_observation(
+    entry: &crate::InventoryEntry,
+    checked_at_unix_ms: u64,
+    result: Result<
+        (
+            DiscoveredLifecycle,
+            Option<crate::InventoryServiceState>,
+            Vec<crate::InventoryResource>,
+        ),
+        &str,
+    >,
+) -> crate::InventoryStatus {
+    let (lifecycle, service_state, resources, reason) = match result {
+        Ok((DiscoveredLifecycle::Unknown, service_state, resources)) => (
+            DiscoveredLifecycle::Unknown,
+            service_state,
+            resources,
+            Some("process-state-unverified".to_owned()),
+        ),
+        Ok((state, service_state, resources)) => (state, service_state, resources, None),
+        Err(reason) => (
+            DiscoveredLifecycle::Unknown,
+            None,
+            Vec::new(),
+            Some(reason.to_owned()),
+        ),
+    };
+    crate::InventoryStatus {
+        key: entry.candidate.local_discovery_key.clone(),
+        lifecycle,
+        checked_at_unix_ms,
+        reason,
+        service_state,
+        resources,
+    }
+}
+
+#[cfg(windows)]
+fn observe_windows_service_inventory(
+    entry: &crate::InventoryEntry,
+    services: Option<&crate::service_inventory::ServiceSnapshot>,
+    counters: &mut crate::service_inventory::ServiceCounters,
+    checked_at_unix_ms: u64,
+) -> crate::InventoryStatus {
+    if let Some(services) = services {
+        match services.observe(&entry.locations, counters) {
+            Ok((lifecycle, service_state, resources)) => {
+                return inventory_status_from_observation(
+                    entry,
+                    checked_at_unix_ms,
+                    Ok((lifecycle, Some(service_state), resources)),
+                );
+            }
+            // Binding drift is authoritative enough to surface without SCM retry.
+            Err("service-binding-changed") => {
+                return inventory_status_from_observation(
+                    entry,
+                    checked_at_unix_ms,
+                    Err("service-binding-changed"),
+                );
+            }
+            Err(_) => {}
+        }
+    }
+    // WMI missing or incomplete: fall back to exact SCM identity/state read.
+    // Process-tree resource samples stay empty until WMI correlation succeeds.
+    inventory_status_from_observation(
+        entry,
+        checked_at_unix_ms,
+        observe_inventory_entry(entry, None),
+    )
+}
+
+#[cfg(any(windows, test))]
+fn scm_observation_reason(error: crate::windows_scm_executor::ScmApiError) -> &'static str {
+    use crate::windows_scm_executor::ScmApiError;
+    match error {
+        ScmApiError::AccessDenied => "observation-permission-insufficient",
+        ScmApiError::NotFound | ScmApiError::NameDrift | ScmApiError::IdentityMismatch => {
+            "service-binding-changed"
+        }
+        _ => "process-observation-unavailable",
+    }
 }
 
 #[cfg(windows)]
 fn observe_inventory_entry(
     entry: &crate::InventoryEntry,
     images: Option<&[crate::process_snapshot::ProcessImage]>,
-) -> Result<(DiscoveredLifecycle, Option<crate::InventoryServiceState>), &'static str> {
+) -> Result<
+    (
+        DiscoveredLifecycle,
+        Option<crate::InventoryServiceState>,
+        Vec<crate::InventoryResource>,
+    ),
+    &'static str,
+> {
     use crate::windows_scm_executor::{opaque_image_token, ScmControlBackend};
     let location = &entry.locations;
     match entry.candidate.backend_kind.as_str() {
@@ -243,15 +319,18 @@ fn observe_inventory_entry(
                 .ok_or("service-binding-missing")?;
             let snapshot = crate::WindowsScmBackend::mutation_inert()
                 .query_exact(service)
-                .map_err(|error| error.as_str())?;
+                .map_err(scm_observation_reason)?;
             if snapshot.image_token != opaque_image_token(image)
                 || !snapshot.observation.ownership_verified
             {
                 return Err("service-binding-changed");
             }
+            // SCM reports service state and Listener/Worker lifecycle separately from
+            // WMI resource sampling; missing samples stay an empty resource list.
             Ok((
                 snapshot.observation.state,
                 query_inventory_service_state(service),
+                Vec::new(),
             ))
         }
         "user-session" => {
@@ -282,7 +361,7 @@ fn observe_inventory_entry(
             } else {
                 DiscoveredLifecycle::Stopped
             };
-            Ok((state, None))
+            Ok((state, None, Vec::new()))
         }
         _ => Err("runner-backend-unsupported"),
     }
@@ -1338,6 +1417,69 @@ mod tests {
     use super::*;
     use std::fs;
     use std::path::PathBuf;
+
+    #[test]
+    fn scm_observation_reason_maps_access_denied_separately() {
+        use crate::windows_scm_executor::ScmApiError;
+        assert_eq!(
+            scm_observation_reason(ScmApiError::AccessDenied),
+            "observation-permission-insufficient"
+        );
+        assert_eq!(
+            scm_observation_reason(ScmApiError::NotFound),
+            "service-binding-changed"
+        );
+        assert_eq!(
+            scm_observation_reason(ScmApiError::IdentityMismatch),
+            "service-binding-changed"
+        );
+        assert_eq!(
+            scm_observation_reason(ScmApiError::Unavailable),
+            "process-observation-unavailable"
+        );
+    }
+
+    #[test]
+    fn stale_inventory_rows_still_attempt_read_only_verification() {
+        let mut entry = crate::InventoryEntry {
+            candidate: crate::DiscoveredCandidateView {
+                local_discovery_key: "cached".into(),
+                backend_kind: "user-session".into(),
+                disposition: "OBSERVED_ONLY".into(),
+                refusal_reason: None,
+                enrollment_eligible: false,
+                same_scope_collision: false,
+            },
+            locations: crate::runtime::RunnerLocations {
+                runner_name: Some("cached".into()),
+                runner_home: "missing-home".into(),
+                work_root: None,
+                entrypoint: None,
+                service_name: None,
+            },
+            last_seen_unix_ms: 1,
+            stale: true,
+        };
+        #[cfg(windows)]
+        let mut counters = crate::service_inventory::ServiceCounters::default();
+        let statuses = observe_inventory_statuses(
+            &[entry.clone()],
+            #[cfg(windows)]
+            &mut counters,
+        );
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(statuses[0].lifecycle, DiscoveredLifecycle::Unknown);
+        // Membership stays stale on the inventory row; the status path must not
+        // short-circuit to a stale-only reason without attempting verification.
+        assert!(entry.stale);
+        assert_ne!(
+            statuses[0].reason.as_deref(),
+            Some("inventory-evidence-stale")
+        );
+        assert!(statuses[0].reason.is_some());
+        entry.candidate.enrollment_eligible = false;
+        assert!(!entry.candidate.enrollment_eligible);
+    }
 
     #[test]
     fn path_boundary_rejects_sibling_prefix_homes() {

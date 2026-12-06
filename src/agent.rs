@@ -1998,6 +1998,42 @@ where
         })
     }
 
+    /// Seeds inventory without enabling the discovery override used by enroll fixtures.
+    #[cfg(test)]
+    pub(crate) fn seed_inventory_for_test(&mut self, inventory: crate::RunnerInventory) {
+        self.inventory = inventory;
+        self.runner_discovery_override = false;
+    }
+
+    /// Commits a synthetic process retry and invalidates any in-flight full scan.
+    #[cfg(test)]
+    pub(crate) fn commit_process_retry_for_test(
+        &mut self,
+        evidence: crate::runner_inventory::ProcessRetryEvidence,
+    ) {
+        self.inventory
+            .record_process_retry(evidence.status(), Some(evidence));
+        self.bump_discovery_generation();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn discovery_generation_for_test(&self) -> u64 {
+        self.discovery_generation
+    }
+
+    /// Installs a discovery report for enroll/inspect tests without wiping live
+    /// inventory evidence or enabling the discovery override latch.
+    #[cfg(test)]
+    pub(crate) fn set_last_discovery_for_test(&mut self, report: DiscoveryReport) {
+        self.last_runner_discovery = Some(report);
+        self.runner_discovery_override = false;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn session_homes_for_test(&self) -> Vec<std::path::PathBuf> {
+        self.inventory_session_homes()
+    }
+
     /// Attaches an authority secret provider for owner authorization verification in tests.
     #[cfg(test)]
     pub fn with_authority_provider_for_test(
@@ -2283,7 +2319,7 @@ where
         self.runner_discovery_override = true;
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     pub(crate) fn bind_inventory_cache(&mut self, state: &std::path::Path) {
         let path = state.join("runner-inventory.json");
         self.inventory = crate::RunnerInventory::read(&path).unwrap_or_default();
@@ -2313,9 +2349,18 @@ where
         })
     }
 
-    pub(crate) fn finish_inventory_scan(&mut self, scan: crate::runner_inventory::InventoryScan) {
-        if self.runner_discovery_override || scan.generation != self.discovery_generation {
-            return;
+    pub(crate) fn finish_inventory_scan(
+        &mut self,
+        scan: crate::runner_inventory::InventoryScan,
+    ) -> crate::runner_inventory::InventoryScanOutcome {
+        use crate::runner_inventory::InventoryScanOutcome;
+        if self.runner_discovery_override {
+            return InventoryScanOutcome::Ignored;
+        }
+        if scan.generation != self.discovery_generation {
+            // A concurrent retry or inspected-candidate change owns the live
+            // evidence. Keep that receipt and ask the scheduler to rescan.
+            return InventoryScanOutcome::Superseded;
         }
         let mut inventory = scan.inventory;
         if let Some(path) = &self.inventory_cache {
@@ -2325,12 +2370,17 @@ where
         self.discovery_generation = self.discovery_generation.wrapping_add(1);
         self.inventory = inventory;
         self.last_runner_discovery = Some(scan.discovery);
+        InventoryScanOutcome::Applied
     }
 
     fn refresh_runner_discovery(&mut self) {
         if let Some(input) = self.inventory_discovery_input() {
-            self.finish_inventory_scan(input.collect());
+            let _ = self.finish_inventory_scan(input.collect());
         }
+    }
+
+    fn bump_discovery_generation(&mut self) {
+        self.discovery_generation = self.discovery_generation.wrapping_add(1);
     }
 
     fn retry_inventory_source(&mut self, source: crate::InventorySource) -> AgentResponse {
@@ -2361,7 +2411,9 @@ where
                 .merge_retry(source, crate::RunnerInventory::from_report(&report));
             self.last_runner_discovery = None;
         }
-        self.discovery_generation = self.discovery_generation.wrapping_add(1);
+        // Invalidate any in-flight full scan so its obsolete result cannot
+        // overwrite this retry receipt or a changed observation scope.
+        self.bump_discovery_generation();
         if let Some(path) = &self.inventory_cache {
             self.inventory.cache_write_failed = self.inventory.save(path).is_err();
         }
@@ -3034,9 +3086,11 @@ where
             }
             _ => None,
         };
-        // Snapshot intent before mutation so a failed disk write cannot leave
-        // memory pretending the change was durable.
+        // Snapshot intent and scan scope before mutation so a failed disk write
+        // cannot leave memory pretending the change was durable, and so session
+        // home diffs are measured against the pre-mutation scope.
         let registry_before = self.runner_registry.clone();
+        let session_homes_before = self.inventory_session_homes();
         match handle_runners_command(
             &mut self.runner_registry,
             directory_report
@@ -3071,6 +3125,11 @@ where
                         if let Some(backend) = &self.multi_runner_backend {
                             backend.unregister_runner_target(local_runner_key);
                         }
+                    }
+                    // Session enrollment changes the inspected candidate set for
+                    // the next full scan; supersede any collection still in flight.
+                    if session_homes_before != self.inventory_session_homes() {
+                        self.bump_discovery_generation();
                     }
                 }
                 if matches!(command, AgentCommand::RunnersStatus { .. }) {
@@ -3550,6 +3609,7 @@ fn replace_existing_file(from: &Path, to: &Path) -> io::Result<()> {
 mod tests {
     use std::{
         cell::RefCell,
+        collections::BTreeMap,
         fs, io,
         path::PathBuf,
         process,
@@ -5815,5 +5875,521 @@ mod tests {
             replay_report.reason_code.as_ref().map(|r| r.as_str()),
             Some("owner-auth-access-denied")
         );
+    }
+
+    fn inventory_entry(kind: &str, key: &str) -> crate::InventoryEntry {
+        crate::InventoryEntry {
+            candidate: DiscoveredCandidateView {
+                local_discovery_key: key.to_owned(),
+                backend_kind: kind.to_owned(),
+                disposition: "OBSERVED_ONLY".to_owned(),
+                refusal_reason: None,
+                enrollment_eligible: true,
+                same_scope_collision: false,
+            },
+            locations: crate::runtime::RunnerLocations {
+                runner_name: Some(key.to_owned()),
+                runner_home: "test-home".into(),
+                work_root: None,
+                entrypoint: None,
+                service_name: None,
+            },
+            last_seen_unix_ms: 12,
+            stale: false,
+        }
+    }
+
+    fn seeded_inventory_core() -> AgentCore<QueueObserver, RecordingReconciler, MemoryConfigStore> {
+        let mut core = AgentCore::new(
+            QueueObserver::new(vec![healthy_observation()]),
+            RecordingReconciler::default(),
+            MemoryConfigStore::default(),
+            build(),
+        )
+        .unwrap();
+        let mut inventory = crate::RunnerInventory::from_report(&DiscoveryReport::empty_ok());
+        inventory.entries = vec![
+            inventory_entry("windows-service", "service-a"),
+            inventory_entry("windows-service", "service-b"),
+            inventory_entry("user-session", "session-a"),
+        ];
+        inventory.scanned_at_unix_ms = Some(100);
+        core.seed_inventory_for_test(inventory);
+        core
+    }
+
+    #[test]
+    fn full_scan_collecting_during_retry_is_discarded_without_clobbering_receipt() {
+        use crate::runner_inventory::{InventoryScan, InventoryScanOutcome, ProcessRetryEvidence};
+
+        let mut core = seeded_inventory_core();
+        let input = core.inventory_discovery_input().expect("scan input");
+        assert_eq!(input.generation, 0);
+
+        let evidence = ProcessRetryEvidence {
+            candidates: 3,
+            verified: 1,
+            reason_counts: [("process-state-unverified".to_owned(), 2)]
+                .into_iter()
+                .collect(),
+        };
+        core.commit_process_retry_for_test(evidence.clone());
+        assert_eq!(core.discovery_generation_for_test(), 1);
+        let AgentResponse::RunnerInventory(live) = core
+            .handle_command(AgentCommand::GetRunnerInventory { directory: false })
+            .unwrap()
+        else {
+            panic!("inventory response");
+        };
+        assert!(live
+            .retried_sources
+            .contains_key(&InventorySource::Processes));
+        assert_eq!(
+            live.retry_results[&InventorySource::Processes].status,
+            evidence.status()
+        );
+        assert_eq!(
+            live.retry_results[&InventorySource::Processes].process_evidence,
+            Some(evidence.clone())
+        );
+        assert_eq!(live.scanned_at_unix_ms, Some(100));
+
+        let mut obsolete = crate::RunnerInventory::from_report(&DiscoveryReport::empty_ok());
+        obsolete.scanned_at_unix_ms = Some(50);
+        obsolete.entries = vec![inventory_entry("windows-service", "stale-overwrite")];
+        obsolete.retry_results.clear();
+        obsolete.retried_sources.clear();
+        let outcome = core.finish_inventory_scan(InventoryScan {
+            generation: input.generation,
+            discovery: DiscoveryReport::empty_ok(),
+            inventory: obsolete,
+        });
+        assert_eq!(outcome, InventoryScanOutcome::Superseded);
+
+        let AgentResponse::RunnerInventory(after) = core
+            .handle_command(AgentCommand::GetRunnerInventory { directory: false })
+            .unwrap()
+        else {
+            panic!("inventory response");
+        };
+        assert_eq!(after.scanned_at_unix_ms, Some(100));
+        assert_eq!(after.entries.len(), 3);
+        assert_eq!(
+            after.retry_results[&InventorySource::Processes].process_evidence,
+            Some(evidence)
+        );
+        assert!(!after
+            .entries
+            .iter()
+            .any(|entry| entry.candidate.local_discovery_key == "stale-overwrite"));
+    }
+
+    #[test]
+    fn fresh_full_scan_after_retry_applies_and_keeps_retry_receipt() {
+        use crate::runner_inventory::{InventoryScan, InventoryScanOutcome, ProcessRetryEvidence};
+
+        let mut core = seeded_inventory_core();
+        let evidence = ProcessRetryEvidence {
+            candidates: 3,
+            verified: 1,
+            reason_counts: BTreeMap::from([("process-state-unverified".into(), 2)]),
+        };
+        core.commit_process_retry_for_test(evidence.clone());
+
+        let input = core.inventory_discovery_input().expect("rescheduled scan");
+        assert_eq!(input.generation, 1);
+        let mut next = input.previous.clone();
+        next.merge_previous_scan(&input.previous);
+        next.scanned_at_unix_ms = Some(200);
+        next.record_full_scan_process_evidence(
+            ProcessRetryEvidence {
+                candidates: 3,
+                verified: 1,
+                reason_counts: BTreeMap::from([("process-state-unverified".into(), 2)]),
+            },
+            false,
+        );
+        // from_report path already filled full_scan_statuses; keep retry receipts.
+        assert!(next.retry_results.contains_key(&InventorySource::Processes));
+
+        let outcome = core.finish_inventory_scan(InventoryScan {
+            generation: input.generation,
+            discovery: DiscoveryReport::empty_ok(),
+            inventory: next,
+        });
+        assert_eq!(outcome, InventoryScanOutcome::Applied);
+
+        let AgentResponse::RunnerInventory(live) = core
+            .handle_command(AgentCommand::GetRunnerInventory { directory: false })
+            .unwrap()
+        else {
+            panic!("inventory response");
+        };
+        assert_eq!(live.scanned_at_unix_ms, Some(200));
+        assert_eq!(
+            live.retry_results[&InventorySource::Processes].process_evidence,
+            Some(evidence)
+        );
+        assert_eq!(
+            live.full_scan_statuses[&InventorySource::Processes],
+            DiscoveryEnumerationStatus::Incomplete
+        );
+        assert_eq!(
+            live.process_observation,
+            DiscoveryEnumerationStatus::Incomplete
+        );
+    }
+
+    #[test]
+    fn retry_after_accepted_full_scan_preserves_scan_timestamp() {
+        use crate::runner_inventory::ProcessRetryEvidence;
+
+        let mut core = seeded_inventory_core();
+        let input = core.inventory_discovery_input().unwrap();
+        let mut scan_inventory = input.previous.clone();
+        scan_inventory.scanned_at_unix_ms = Some(150);
+        assert_eq!(
+            core.finish_inventory_scan(crate::runner_inventory::InventoryScan {
+                generation: input.generation,
+                discovery: DiscoveryReport::empty_ok(),
+                inventory: scan_inventory,
+            }),
+            crate::runner_inventory::InventoryScanOutcome::Applied
+        );
+
+        core.commit_process_retry_for_test(ProcessRetryEvidence {
+            candidates: 3,
+            verified: 2,
+            reason_counts: BTreeMap::from([("process-state-unverified".into(), 1)]),
+        });
+        let AgentResponse::RunnerInventory(live) = core
+            .handle_command(AgentCommand::GetRunnerInventory { directory: false })
+            .unwrap()
+        else {
+            panic!("inventory response");
+        };
+        assert_eq!(live.scanned_at_unix_ms, Some(150));
+        assert!(live
+            .retried_sources
+            .contains_key(&InventorySource::Processes));
+        assert_eq!(
+            live.process_observation,
+            DiscoveryEnumerationStatus::Incomplete
+        );
+        assert_eq!(
+            live.full_scan_statuses[&InventorySource::Services],
+            DiscoveryEnumerationStatus::Ok
+        );
+    }
+
+    #[test]
+    fn inventory_cache_save_failure_keeps_live_result() {
+        let root = std::env::temp_dir().join(format!(
+            "runnermesh-inventory-save-fail-{}-{}",
+            process::id(),
+            crate::runner_inventory::unix_ms()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        // Point the cache path through a regular file so atomic_write cannot create it.
+        let blocker = root.join("not-a-directory");
+        fs::write(&blocker, b"block").unwrap();
+        let mut core = AgentCore::new(
+            QueueObserver::new(vec![healthy_observation()]),
+            RecordingReconciler::default(),
+            MemoryConfigStore::default(),
+            build(),
+        )
+        .unwrap();
+        core.bind_inventory_cache(&blocker);
+        let mut inventory = crate::RunnerInventory::from_report(&DiscoveryReport::empty_ok());
+        inventory.entries = vec![inventory_entry("windows-service", "seed")];
+        core.seed_inventory_for_test(inventory);
+
+        let input = core.inventory_discovery_input().unwrap();
+        let mut inventory = input.previous.clone();
+        inventory.scanned_at_unix_ms = Some(300);
+        inventory.entries = vec![inventory_entry("windows-service", "live")];
+        assert_eq!(
+            core.finish_inventory_scan(crate::runner_inventory::InventoryScan {
+                generation: input.generation,
+                discovery: DiscoveryReport::empty_ok(),
+                inventory,
+            }),
+            crate::runner_inventory::InventoryScanOutcome::Applied
+        );
+        let AgentResponse::RunnerInventory(live) = core
+            .handle_command(AgentCommand::GetRunnerInventory { directory: false })
+            .unwrap()
+        else {
+            panic!("inventory response");
+        };
+        assert!(live.cache_write_failed);
+        assert_eq!(live.scanned_at_unix_ms, Some(300));
+        assert_eq!(live.entries[0].candidate.local_discovery_key, "live");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn startup_cache_reload_marks_entries_stale_without_enrollment_authority() {
+        let root = std::env::temp_dir().join(format!(
+            "runnermesh-inventory-startup-{}-{}",
+            process::id(),
+            crate::runner_inventory::unix_ms()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let cache = root.join("runner-inventory.json");
+        let mut inventory = crate::RunnerInventory::from_report(&DiscoveryReport::empty_ok());
+        inventory.entries = vec![inventory_entry("user-session", "cached")];
+        inventory.scanned_at_unix_ms = Some(40);
+        inventory.save(&cache).unwrap();
+
+        let mut core = AgentCore::new(
+            QueueObserver::new(vec![healthy_observation()]),
+            RecordingReconciler::default(),
+            MemoryConfigStore::default(),
+            build(),
+        )
+        .unwrap();
+        core.bind_inventory_cache(&root);
+        let AgentResponse::RunnerInventory(live) = core
+            .handle_command(AgentCommand::GetRunnerInventory { directory: false })
+            .unwrap()
+        else {
+            panic!("inventory response");
+        };
+        assert_eq!(live.scanned_at_unix_ms, Some(40));
+        assert!(live.entries[0].stale);
+        assert!(!live.entries[0].candidate.enrollment_eligible);
+        // Stale membership remains, but status reads still attempt verification
+        // before any scheduled full scan.
+        let AgentResponse::InventoryStatuses(statuses) = core
+            .handle_command(AgentCommand::GetInventoryStatuses { directory: false })
+            .unwrap()
+        else {
+            panic!("status response");
+        };
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(statuses[0].key, "cached");
+        assert_ne!(
+            statuses[0].reason.as_deref(),
+            Some("inventory-evidence-stale")
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    fn session_candidate(home: &std::path::Path, key: &str, runner_id: u64) -> DiscoveredRunner {
+        DiscoveredRunner {
+            local_discovery_key: key.to_owned(),
+            disposition: DiscoveryDisposition::ObservedOnly,
+            refusal: None,
+            backend: RunnerBackendKind::UserSession,
+            identity: DiscoveredRunnerIdentity {
+                registration_scope: Some(RegistrationScope::Repository {
+                    owner: "fixture-owner".to_owned(),
+                    repository: format!("fixture-repo-{key}"),
+                }),
+                runner_id: Some(runner_id),
+                expected_runner_name: Some(key.to_owned()),
+                runner_home: home.to_path_buf(),
+                work_root: Some(home.join("_work")),
+                execution_identity_ref: Some(
+                    OpaqueIdentityReference::new(
+                        WINDOWS_SID_SHA256_IDENTITY_PROVIDER,
+                        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    )
+                    .unwrap(),
+                ),
+            },
+            service: None,
+            session: Some(crate::DiscoveredSessionBinding {
+                current_user_owned: true,
+                listener_present: true,
+                worker_present: false,
+            }),
+            capabilities: DiscoveryCapabilities {
+                service_control_contract: false,
+                user_session_control_contract: true,
+                enrollment_eligible: true,
+            },
+            same_scope_collision: false,
+            observed_lifecycle: DiscoveredLifecycle::Listening,
+        }
+    }
+
+    fn core_with_registry_store(
+        store: Box<dyn RegistryStore>,
+    ) -> AgentCore<QueueObserver, RecordingReconciler, MemoryConfigStore> {
+        AgentCore::with_registry_store(
+            QueueObserver::new(vec![healthy_observation(); 8]),
+            RecordingReconciler::default(),
+            MemoryConfigStore::default(),
+            build(),
+            store,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn session_enroll_forget_invalidate_inflight_scan_and_keep_retry() {
+        use crate::runner_inventory::{InventoryScan, InventoryScanOutcome, ProcessRetryEvidence};
+
+        let root = std::env::temp_dir().join(format!(
+            "runnermesh-session-scan-scope-{}-{}",
+            process::id(),
+            crate::runner_inventory::unix_ms()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let home = root.join("session-home");
+        fs::create_dir_all(home.join("_work")).unwrap();
+        let registry_path = root.join("registry.json");
+
+        let mut core = core_with_registry_store(Box::new(FileRegistryStore::new(&registry_path)));
+        core.seed_inventory_for_test({
+            let mut inventory = crate::RunnerInventory::from_report(&DiscoveryReport::empty_ok());
+            inventory.scanned_at_unix_ms = Some(10);
+            inventory
+        });
+        let inflight = core.inventory_discovery_input().unwrap();
+        assert!(core.session_homes_for_test().is_empty());
+        core.commit_process_retry_for_test(ProcessRetryEvidence {
+            candidates: 1,
+            verified: 0,
+            reason_counts: BTreeMap::from([("process-state-unverified".into(), 1)]),
+        });
+        let generation_after_retry = core.discovery_generation_for_test();
+
+        core.set_last_discovery_for_test(DiscoveryReport {
+            schema_version: crate::RUNNER_DISCOVERY_SCHEMA_VERSION,
+            read_only: true,
+            exhaustive: false,
+            service_enumeration: DiscoveryEnumerationStatus::Ok,
+            session_enumeration: DiscoveryEnumerationStatus::Ok,
+            process_observation: DiscoveryEnumerationStatus::Ok,
+            candidates: vec![session_candidate(&home, "session-a", 42)],
+        });
+        let enrolled = core
+            .handle_command(AgentCommand::RunnersEnroll {
+                local_runner_key: "session-a".to_owned(),
+                prepare_only: false,
+            })
+            .unwrap();
+        assert!(matches!(enrolled, AgentResponse::Runners(_)));
+        assert_eq!(core.session_homes_for_test(), vec![home.clone()]);
+        assert!(core.discovery_generation_for_test() > generation_after_retry);
+        assert_eq!(
+            core.finish_inventory_scan(InventoryScan {
+                generation: inflight.generation,
+                discovery: DiscoveryReport::empty_ok(),
+                inventory: {
+                    let mut obsolete =
+                        crate::RunnerInventory::from_report(&DiscoveryReport::empty_ok());
+                    obsolete.scanned_at_unix_ms = Some(1);
+                    obsolete.entries = vec![inventory_entry("user-session", "stale-overwrite")];
+                    obsolete
+                },
+            }),
+            InventoryScanOutcome::Superseded
+        );
+
+        let rescan = core.inventory_discovery_input().unwrap();
+        assert_eq!(rescan.session_homes, vec![home.clone()]);
+        assert!(rescan
+            .previous
+            .retry_results
+            .contains_key(&InventorySource::Processes));
+
+        // Disabled enroll of a second home also changes scope.
+        let home_b = root.join("session-home-b");
+        fs::create_dir_all(home_b.join("_work")).unwrap();
+        let before_disabled = core.discovery_generation_for_test();
+        core.set_last_discovery_for_test(DiscoveryReport {
+            schema_version: crate::RUNNER_DISCOVERY_SCHEMA_VERSION,
+            read_only: true,
+            exhaustive: false,
+            service_enumeration: DiscoveryEnumerationStatus::Ok,
+            session_enumeration: DiscoveryEnumerationStatus::Ok,
+            process_observation: DiscoveryEnumerationStatus::Ok,
+            candidates: vec![
+                session_candidate(&home, "session-a", 42),
+                session_candidate(&home_b, "session-b", 43),
+            ],
+        });
+        let disabled = core
+            .handle_command(AgentCommand::RunnersEnrollDisabled {
+                local_runner_key: "session-b".to_owned(),
+                prepare_only: false,
+            })
+            .unwrap();
+        let AgentResponse::Runners(disabled_report) = disabled else {
+            panic!("disabled enroll must apply: {disabled:?}");
+        };
+        assert!(disabled_report.applied);
+        assert!(core.discovery_generation_for_test() > before_disabled);
+        let mut homes = core.session_homes_for_test();
+        homes.sort();
+        let mut expected = vec![home.clone(), home_b.clone()];
+        expected.sort();
+        assert_eq!(homes, expected);
+
+        let before_forget = core.discovery_generation_for_test();
+        let forget_inflight = core.inventory_discovery_input().unwrap();
+        core.handle_command(AgentCommand::RunnersForget {
+            local_runner_key: "session-b".to_owned(),
+            prepare_only: false,
+        })
+        .unwrap();
+        assert!(core.discovery_generation_for_test() > before_forget);
+        assert_eq!(core.session_homes_for_test(), vec![home.clone()]);
+        assert_eq!(
+            core.finish_inventory_scan(InventoryScan {
+                generation: forget_inflight.generation,
+                discovery: DiscoveryReport::empty_ok(),
+                inventory: crate::RunnerInventory::from_report(&DiscoveryReport::empty_ok()),
+            }),
+            InventoryScanOutcome::Superseded
+        );
+        let after_forget = core.inventory_discovery_input().unwrap();
+        assert_eq!(after_forget.session_homes, vec![home]);
+        assert!(after_forget
+            .previous
+            .retry_results
+            .contains_key(&InventorySource::Processes));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn session_enroll_persist_failure_rolls_back_scan_scope() {
+        let root = std::env::temp_dir().join(format!(
+            "runnermesh-session-scan-rollback-{}-{}",
+            process::id(),
+            crate::runner_inventory::unix_ms()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let home = root.join("session-home");
+        fs::create_dir_all(home.join("_work")).unwrap();
+        // Registry path parent is a file so persist fails after in-memory enroll.
+        let blocker = root.join("registry-parent");
+        fs::write(&blocker, b"block").unwrap();
+        let registry_path = blocker.join("registry.json");
+
+        let mut core = core_with_registry_store(Box::new(FileRegistryStore::new(&registry_path)));
+        core.set_last_discovery_for_test(DiscoveryReport {
+            schema_version: crate::RUNNER_DISCOVERY_SCHEMA_VERSION,
+            read_only: true,
+            exhaustive: false,
+            service_enumeration: DiscoveryEnumerationStatus::Ok,
+            session_enumeration: DiscoveryEnumerationStatus::Ok,
+            process_observation: DiscoveryEnumerationStatus::Ok,
+            candidates: vec![session_candidate(&home, "session-a", 42)],
+        });
+        let generation = core.discovery_generation_for_test();
+        let result = core.handle_command(AgentCommand::RunnersEnroll {
+            local_runner_key: "session-a".to_owned(),
+            prepare_only: false,
+        });
+        assert!(result.is_err());
+        assert!(core.session_homes_for_test().is_empty());
+        assert_eq!(core.discovery_generation_for_test(), generation);
+        let _ = fs::remove_dir_all(root);
     }
 }
