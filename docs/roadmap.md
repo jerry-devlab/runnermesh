@@ -21,11 +21,11 @@ Never use the word `FULL`, `DRAINED`, `THROTTLED`, or `Stopped` as a substitute 
 
 Accepted source includes the Agent Core, Named Pipe IPC, CLI, native Tray and CN/EN/theme preferences, probes and Auto Lite, exact-runner observation, dynamic native-label admission and two-phase withdrawal, H1 real qualification, and G12-G15 autostart/immutable-install/update/rollback/packaging foundations. The original G11 design was superseded by ADR 0004; the exact reserved selector is `runnermesh-admit`.
 
-The public ledger continues to show a real H2 cutover failure with successful restoration, a superseded G15R RC, and **requalification required**. The narrow BOM compatibility fix was merged as PR #49 on the planned baseline, but that is not a fresh integrated RC or H2 PASS.
+The [execution ledger](../goals/RM-V0_1-EXECUTION-STATUS.md) records G15R requalification after the BOM compatibility fix and successful restoration from the prior H2 attempt. A new H2 cutover is waiting for Owner authorization.
 
 Remaining authoritative sequence (F3-F5, not a reopened architecture effort):
 
-- [ ] Requalify one immutable integrated G15R RC and bind its exact HEAD/checksum/provenance.
+- [x] Requalify one immutable integrated G15R RC and bind its exact HEAD/checksum/provenance.
 - [ ] Perform an explicitly Owner-authorized H2 real cutover and independently prove restoration when needed.
 - [ ] Complete at least 24 hours of normal workstation dogfood.
 - [ ] Complete G17 RC/release closeout; publish `v0.1.0` at an explicit H3 Owner gate.
@@ -37,7 +37,7 @@ No multi-runner service management, general Windows Service helper, real Job Obj
 
 ### v0.2-A — RM-LOCAL-RUNNER-MANAGER-001 (highest-priority new user value)
 
-**Intent:** a single workstation may contain multiple already-registered official GitHub self-hosted runners. Give the owner explicit independent per-runner enabled/disabled state, safe drain then stop, persistent startup policy, and lower idle Listener overhead. **Not yet implemented.**
+A single workstation may contain multiple registered official GitHub self-hosted runners. LRM gives the owner per-Runner enabled/disabled state, safe drain and stop, and persistent startup policy. The [v0.2.0-rc.2 pre-release](https://github.com/jerry-devlab/runnermesh/releases/tag/v0.2.0-rc.2) records the scope qualified on its candidate. The [Windows desktop roadmap](lrm-windows-desktop.md) tracks the backend-first route to an integrated desktop candidate. The following items describe the intended LRM scope.
 
 - [ ] Exact read-only inventory and explicit enrollment for service-backed and owned user-session runners; no opportunistic adoption of foreign instances.
 - [ ] Versioned local registry and per-runner desired/observed/achieved state without changing the v0.1 release contract.
@@ -48,7 +48,7 @@ No multi-runner service management, general Windows Service helper, real Job Obj
 - [ ] Persist disablement across restart, regardless of Auto/Force-CI/Zen exit; do not unregister or kill an active Worker.
 - [ ] Synthetic multi-runner tests, selected real Owner-gated qualification, restoration and dogfood.
 
-Source-only discovery/contract work may be prepared in parallel with v0.1 closeout **in an isolated Draft PR**. No live Service/GitHub mutation is implied.
+Prepare source and sandbox changes in an isolated LRM worktree and focused Draft PR while v0.1 closes out. Follow the [desktop train](../goals/RM-LRM-WINDOWS-DESKTOP.md) and the existing LRM merge and Owner gates.
 
 ### v0.2-B — Native Windows resource coexistence
 
