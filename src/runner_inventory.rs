@@ -14,6 +14,7 @@ use crate::{
     DiscoveredLifecycle, DiscoveryEnumerationStatus as Status, DiscoveryReport,
 };
 
+#[cfg(windows)]
 pub(crate) const DISCOVERY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 const SCHEMA_VERSION: u32 = 1;
 const MAX_CACHE_BYTES: u64 = 2 * 1024 * 1024;

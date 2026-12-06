@@ -2283,6 +2283,7 @@ where
         self.runner_discovery_override = true;
     }
 
+    #[cfg(windows)]
     pub(crate) fn bind_inventory_cache(&mut self, state: &std::path::Path) {
         let path = state.join("runner-inventory.json");
         self.inventory = crate::RunnerInventory::read(&path).unwrap_or_default();

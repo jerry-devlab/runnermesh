@@ -93,9 +93,15 @@ pub(crate) fn registered_service_entrypoint(service: &str, home: &Path) -> Optio
 }
 
 fn collect_discovery(mut session_homes: Vec<PathBuf>, home: Option<&Path>) -> DiscoveryReport {
+    #[cfg(windows)]
     let service = WindowsServiceDiscoverySource {
         home: home.map(Path::to_path_buf),
         ..Default::default()
+    };
+    #[cfg(not(windows))]
+    let service = {
+        let _ = home;
+        WindowsServiceDiscoverySource::default()
     };
     let facts = service.list_service_candidates();
     let status = service.enumeration_status();
@@ -992,6 +998,7 @@ fn scope_from_github_url(url: &str) -> Option<RegistrationScope> {
 /// Live Windows Service enumerator for official runner service names.
 #[derive(Clone, Debug, Default)]
 pub struct WindowsServiceDiscoverySource {
+    #[cfg(windows)]
     home: Option<PathBuf>,
     last_status: std::sync::Arc<Mutex<DiscoveryEnumerationStatus>>,
 }
