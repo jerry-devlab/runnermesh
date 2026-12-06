@@ -6367,12 +6367,13 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         let home = root.join("session-home");
         fs::create_dir_all(home.join("_work")).unwrap();
-        // Registry path parent is a file so persist fails after in-memory enroll.
-        let blocker = root.join("registry-parent");
-        fs::write(&blocker, b"block").unwrap();
-        let registry_path = blocker.join("registry.json");
-
+        let registry_parent = root.join("registry-parent");
+        fs::create_dir(&registry_parent).unwrap();
+        let registry_path = registry_parent.join("registry.json");
         let mut core = core_with_registry_store(Box::new(FileRegistryStore::new(&registry_path)));
+        // Introduce the write failure after the initial registry load succeeds.
+        fs::remove_dir(&registry_parent).unwrap();
+        fs::write(&registry_parent, b"block").unwrap();
         core.set_last_discovery_for_test(DiscoveryReport {
             schema_version: crate::RUNNER_DISCOVERY_SCHEMA_VERSION,
             read_only: true,
