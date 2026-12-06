@@ -441,6 +441,16 @@ impl RunnerRegistryEditor {
         credential_ref: Option<CredentialReference>,
         managed_admission: bool,
     ) -> Result<&RunnerRecord, RegistryError> {
+        self.enroll_with_intent(candidate, credential_ref, managed_admission, true)
+    }
+
+    pub(crate) fn enroll_with_intent(
+        &mut self,
+        candidate: &DiscoveredRunner,
+        credential_ref: Option<CredentialReference>,
+        managed_admission: bool,
+        desired_enabled: bool,
+    ) -> Result<&RunnerRecord, RegistryError> {
         if candidate.disposition != DiscoveryDisposition::ObservedOnly
             || !candidate.capabilities.enrollment_eligible
         {
@@ -491,7 +501,7 @@ impl RunnerRegistryEditor {
             work_root,
             execution_identity_ref,
             backend,
-            desired_enabled: true,
+            desired_enabled,
             enrollment_state: EnrollmentState::Enrolled,
             credential_ref,
             managed_admission,

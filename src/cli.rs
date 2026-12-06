@@ -307,6 +307,9 @@ fn request_snapshot(
         AgentResponse::Rejected { reason_code } => Err(CliError::AgentRejected(reason_code)),
         AgentResponse::Doctor(_)
         | AgentResponse::Runners(_)
+        | AgentResponse::RunnerLocations(_)
+        | AgentResponse::RunnerInventory(_)
+        | AgentResponse::InventoryStatuses(_)
         | AgentResponse::OwnerAuthorization(_) => Err(CliError::UnexpectedResponse(
             "a doctor/runners/owner-auth response for a snapshot command",
         )),
@@ -323,6 +326,9 @@ fn request_runners(
         AgentResponse::Snapshot(_)
         | AgentResponse::Accepted { .. }
         | AgentResponse::Doctor(_)
+        | AgentResponse::RunnerLocations(_)
+        | AgentResponse::RunnerInventory(_)
+        | AgentResponse::InventoryStatuses(_)
         | AgentResponse::OwnerAuthorization(_) => Err(CliError::UnexpectedResponse(
             "a non-runners response for a runners command",
         )),
@@ -337,6 +343,9 @@ fn request_doctor(transport: &impl AgentTransport) -> Result<DoctorReport, CliEr
         AgentResponse::Snapshot(_)
         | AgentResponse::Accepted { .. }
         | AgentResponse::Runners(_)
+        | AgentResponse::RunnerLocations(_)
+        | AgentResponse::RunnerInventory(_)
+        | AgentResponse::InventoryStatuses(_)
         | AgentResponse::OwnerAuthorization(_) => Err(CliError::UnexpectedResponse(
             "a snapshot/runners/owner-auth response for a doctor command",
         )),

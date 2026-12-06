@@ -1,7 +1,7 @@
 //! Windows read-only discovery adapters for official GitHub Actions runners.
 //!
-//! Enumerates `actions.runner.*` Windows Services and observes explicitly
-//! configured session homes. Never starts/stops services, never mutates
+//! Enumerates `actions.runner.*` Windows Services and observes configured homes
+//! or Listener images attributed to the current user session. Never starts/stops services, never mutates
 //! registration, and never reads credential files.
 
 use std::path::{Path, PathBuf};
@@ -22,20 +22,367 @@ const SERVICE_ACCOUNT_IDENTITY_PROVIDER: &str = "windows-service-account-sha256-
 
 /// Runs the pure inventory over live Service enumeration plus optional session homes.
 pub fn discover_local_runners_read_only(session_homes: Vec<PathBuf>) -> DiscoveryReport {
-    let service = WindowsServiceDiscoverySource::default();
+    collect_discovery(session_homes, None)
+}
+
+pub(crate) fn discover_runner_directory(home: PathBuf) -> DiscoveryReport {
+    collect_discovery(vec![home.clone()], Some(&home))
+}
+
+pub(crate) fn retry_service_discovery() -> DiscoveryReport {
+    RunnerDiscoveryInventory::new(
+        WindowsServiceDiscoverySource::default(),
+        crate::EmptySessionDiscoverySource,
+        EmptyUnsupportedDiscoverySource,
+        DiscoveryIdentityFilter::default(),
+    )
+    .discover()
+}
+
+pub(crate) fn retry_session_discovery(
+    mut homes: Vec<PathBuf>,
+    inventory: &crate::RunnerInventory,
+) -> DiscoveryReport {
+    #[cfg(windows)]
+    let Some(discovered) = running_current_session_homes() else {
+        return DiscoveryReport {
+            session_enumeration: DiscoveryEnumerationStatus::Unavailable,
+            ..DiscoveryReport::empty_ok()
+        };
+    };
+    #[cfg(windows)]
+    homes.extend(discovered);
+    homes.retain(|home| {
+        !inventory.entries.iter().any(|entry| {
+            entry.candidate.backend_kind == "windows-service"
+                && normalize_path_key(&entry.locations.runner_home) == normalize_path_key(home)
+        })
+    });
+    homes.sort_by_key(|home| normalize_path_key(home));
+    homes.dedup_by(|a, b| normalize_path_key(a) == normalize_path_key(b));
+    RunnerDiscoveryInventory::new(
+        crate::EmptyServiceDiscoverySource,
+        ConfiguredSessionDiscoverySource::new(homes),
+        EmptyUnsupportedDiscoverySource,
+        DiscoveryIdentityFilter::default(),
+    )
+    .discover()
+}
+
+pub(crate) fn registered_service_entrypoint(service: &str, home: &Path) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        use std::ptr;
+        use windows_sys::Win32::System::Services::{
+            CloseServiceHandle, OpenSCManagerW, SC_MANAGER_CONNECT,
+        };
+        let scm = unsafe { OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_CONNECT) };
+        if scm.is_null() {
+            return None;
+        }
+        let fact =
+            service_fact_from_scm(scm, service, None, DiscoveredLifecycle::Unknown, Some(home));
+        unsafe { CloseServiceHandle(scm) };
+        fact.flatten().and_then(|fact| fact.image_path)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (service, home);
+        None
+    }
+}
+
+fn collect_discovery(mut session_homes: Vec<PathBuf>, home: Option<&Path>) -> DiscoveryReport {
+    #[cfg(windows)]
+    let service = WindowsServiceDiscoverySource {
+        home: home.map(Path::to_path_buf),
+        ..Default::default()
+    };
+    #[cfg(not(windows))]
+    let service = {
+        let _ = home;
+        WindowsServiceDiscoverySource::default()
+    };
+    let facts = service.list_service_candidates();
+    let status = service.enumeration_status();
+    #[cfg(windows)]
+    let processes_available = if home.is_none() {
+        match running_current_session_homes() {
+            Some(homes) => {
+                session_homes.extend(homes);
+                true
+            }
+            None => false,
+        }
+    } else {
+        true
+    };
+    session_homes.retain(|home| {
+        !facts
+            .iter()
+            .any(|fact| normalize_path_key(&fact.runner_home) == normalize_path_key(home))
+    });
+    session_homes.sort_by_key(|home| normalize_path_key(home));
+    session_homes.dedup_by(|a, b| normalize_path_key(a) == normalize_path_key(b));
     let session = ConfiguredSessionDiscoverySource::new(session_homes);
     // Do not force current-user identity onto Service runners: their execution
     // identity is the service account. Session homes already carry current-user
     // opaque refs when available.
     let inventory = RunnerDiscoveryInventory::new(
-        service,
+        ServiceDiscoverySnapshot { facts, status },
         session,
         EmptyUnsupportedDiscoverySource,
         DiscoveryIdentityFilter {
             expected_execution_identity: None,
         },
     );
-    inventory.discover()
+    let report = inventory.discover();
+    #[cfg(windows)]
+    if !processes_available {
+        return DiscoveryReport {
+            process_observation: DiscoveryEnumerationStatus::Unavailable,
+            ..report
+        };
+    }
+    report
+}
+
+struct ServiceDiscoverySnapshot {
+    facts: Vec<ServiceCandidateFact>,
+    status: DiscoveryEnumerationStatus,
+}
+
+/// Observes only already inventoried installations. This read never enumerates SCM
+/// candidates or updates discovery membership.
+pub(crate) fn observe_inventory_statuses(
+    entries: &[crate::InventoryEntry],
+    #[cfg(windows)] counters: &mut crate::service_inventory::ServiceCounters,
+) -> Vec<crate::InventoryStatus> {
+    let checked_at_unix_ms = crate::runner_inventory::unix_ms();
+    #[cfg(windows)]
+    let images = if entries
+        .iter()
+        .any(|entry| entry.candidate.backend_kind == "user-session")
+    {
+        inventory_session_images()
+    } else {
+        None
+    };
+    #[cfg(windows)]
+    let services = entries
+        .iter()
+        .any(|entry| entry.candidate.backend_kind == "windows-service")
+        .then(crate::service_inventory::ServiceSnapshot::read)
+        .flatten();
+    entries
+        .iter()
+        .map(|entry| {
+            #[cfg(windows)]
+            if entry.candidate.backend_kind == "windows-service" {
+                if let Some(services) = &services {
+                    if let Ok((lifecycle, service_state, resources)) =
+                        services.observe(&entry.locations, counters)
+                    {
+                        return crate::InventoryStatus {
+                            key: entry.candidate.local_discovery_key.clone(),
+                            lifecycle,
+                            checked_at_unix_ms,
+                            reason: (lifecycle == DiscoveredLifecycle::Unknown)
+                                .then(|| "process-state-unverified".to_owned()),
+                            service_state: Some(service_state),
+                            resources,
+                        };
+                    }
+                }
+            }
+            #[cfg(windows)]
+            let result = observe_inventory_entry(entry, images.as_deref());
+            #[cfg(not(windows))]
+            let result: Result<
+                (DiscoveredLifecycle, Option<crate::InventoryServiceState>),
+                &str,
+            > = Err("process-observation-unavailable");
+            let (lifecycle, service_state, reason) = match result {
+                Ok((DiscoveredLifecycle::Unknown, service_state)) => (
+                    DiscoveredLifecycle::Unknown,
+                    service_state,
+                    Some("process-state-unverified".to_owned()),
+                ),
+                Ok((state, service_state)) => (state, service_state, None),
+                Err(reason) => (DiscoveredLifecycle::Unknown, None, Some(reason.to_owned())),
+            };
+            crate::InventoryStatus {
+                key: entry.candidate.local_discovery_key.clone(),
+                lifecycle,
+                checked_at_unix_ms,
+                reason,
+                service_state,
+                resources: Vec::new(),
+            }
+        })
+        .collect()
+}
+
+#[cfg(windows)]
+fn observe_inventory_entry(
+    entry: &crate::InventoryEntry,
+    images: Option<&[crate::process_snapshot::ProcessImage]>,
+) -> Result<(DiscoveredLifecycle, Option<crate::InventoryServiceState>), &'static str> {
+    use crate::windows_scm_executor::{opaque_image_token, ScmControlBackend};
+    let location = &entry.locations;
+    match entry.candidate.backend_kind.as_str() {
+        "windows-service" => {
+            let service = location
+                .service_name
+                .as_deref()
+                .ok_or("service-binding-missing")?;
+            let image = location
+                .entrypoint
+                .as_deref()
+                .and_then(Path::to_str)
+                .ok_or("service-binding-missing")?;
+            let snapshot = crate::WindowsScmBackend::mutation_inert()
+                .query_exact(service)
+                .map_err(|error| error.as_str())?;
+            if snapshot.image_token != opaque_image_token(image)
+                || !snapshot.observation.ownership_verified
+            {
+                return Err("service-binding-changed");
+            }
+            Ok((
+                snapshot.observation.state,
+                query_inventory_service_state(service),
+            ))
+        }
+        "user-session" => {
+            let home = &location.runner_home;
+            crate::installation::guard_existing_directories(home)
+                .map_err(|_| "runner-path-unavailable")?;
+            let name = location
+                .runner_name
+                .as_deref()
+                .ok_or("runner-identity-unverified")?;
+            if read_runner_metadata(home)
+                .as_ref()
+                .and_then(|metadata| metadata.agent_name.as_deref())
+                != Some(name)
+                || crate::runner_observer::current_user_owns_path(home) != Ok(true)
+            {
+                return Err("runner-identity-unverified");
+            }
+            let images = images.ok_or("process-observation-unavailable")?;
+            let observed = observe_runner_processes_with_pids_from_images(home, images);
+            if !observed.evidence_complete {
+                return Err("process-state-unverified");
+            }
+            let state = if observed.worker_present {
+                DiscoveredLifecycle::Busy
+            } else if observed.listener_present {
+                DiscoveredLifecycle::Listening
+            } else {
+                DiscoveredLifecycle::Stopped
+            };
+            Ok((state, None))
+        }
+        _ => Err("runner-backend-unsupported"),
+    }
+}
+
+#[cfg(windows)]
+fn query_inventory_service_state(service: &str) -> Option<crate::InventoryServiceState> {
+    use crate::InventoryServiceState;
+    use std::ptr;
+    use windows_sys::Win32::System::Services::{
+        CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatus, SC_MANAGER_CONNECT,
+        SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_STATUS, SERVICE_STOPPED,
+    };
+    let name: Vec<u16> = service.encode_utf16().chain([0]).collect();
+    unsafe {
+        let scm = OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_CONNECT);
+        if scm.is_null() {
+            return None;
+        }
+        let handle = OpenServiceW(scm, name.as_ptr(), SERVICE_QUERY_STATUS);
+        CloseServiceHandle(scm);
+        if handle.is_null() {
+            return None;
+        }
+        let mut status = SERVICE_STATUS::default();
+        let ok = QueryServiceStatus(handle, &mut status);
+        CloseServiceHandle(handle);
+        (ok != 0).then_some(match status.dwCurrentState {
+            SERVICE_RUNNING => InventoryServiceState::Running,
+            SERVICE_STOPPED => InventoryServiceState::Stopped,
+            _ => InventoryServiceState::Transitioning,
+        })
+    }
+}
+
+#[cfg(windows)]
+fn process_session_id(pid: u32) -> Option<u32> {
+    use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+    let mut session = 0;
+    (unsafe { ProcessIdToSessionId(pid, &mut session) } != 0).then_some(session)
+}
+
+#[cfg(windows)]
+fn inventory_session_images() -> Option<Vec<crate::process_snapshot::ProcessImage>> {
+    let session = process_session_id(std::process::id())?;
+    let mut images = crate::process_snapshot::executable_images().ok()?;
+    // A known other identity or session cannot affect this user-session
+    // observation. Missing ownership and session evidence still fails closed.
+    images.retain(|image| {
+        (image
+            .executable_name
+            .eq_ignore_ascii_case("Runner.Listener.exe")
+            || image
+                .executable_name
+                .eq_ignore_ascii_case("Runner.Worker.exe"))
+            && image.user_matches_current != Some(false)
+            && process_session_id(image.process_id).is_none_or(|observed| observed == session)
+    });
+    Some(images)
+}
+
+impl ServiceDiscoverySource for ServiceDiscoverySnapshot {
+    fn list_service_candidates(&self) -> Vec<ServiceCandidateFact> {
+        self.facts.clone()
+    }
+
+    fn enumeration_status(&self) -> DiscoveryEnumerationStatus {
+        self.status
+    }
+}
+
+#[cfg(windows)]
+fn running_current_session_homes() -> Option<Vec<PathBuf>> {
+    let current = process_session_id(std::process::id())?;
+    let images = crate::process_snapshot::executable_images().ok()?;
+    Some(
+        images
+            .into_iter()
+            .filter_map(|image| {
+                if image.user_matches_current != Some(true)
+                    || !image
+                        .executable_name
+                        .eq_ignore_ascii_case("Runner.Listener.exe")
+                {
+                    return None;
+                }
+                if process_session_id(image.process_id) != Some(current) {
+                    return None;
+                }
+                let image = image.executable_path?;
+                let bin = image.parent()?;
+                if !bin.file_name()?.to_str()?.eq_ignore_ascii_case("bin") {
+                    return None;
+                }
+                let home = bin.parent()?;
+                crate::installation::guard_existing_directories(home).ok()?;
+                Some(home.to_path_buf())
+            })
+            .collect(),
+    )
 }
 
 /// Privacy-safe summary of a live discovery pass. Never includes paths, names,
@@ -424,6 +771,27 @@ pub fn observe_runner_processes_with_pids(runner_home: &Path) -> DiscoveredRunne
     }
 }
 
+/// Resource attribution requires positive process ownership and image evidence.
+/// Lifecycle observation intentionally counts uninspectable Workers as busy;
+/// their PIDs must not leak into another runner's resource report.
+pub(crate) fn sampleable_runner_images() -> Vec<crate::process_snapshot::ProcessImage> {
+    #[cfg(windows)]
+    {
+        let mut images = match crate::process_snapshot::executable_images() {
+            Ok(images) => images,
+            Err(_) => return Vec::new(),
+        };
+        images.retain(|image| {
+            image.user_matches_current == Some(true) && image.executable_path.is_some()
+        });
+        images
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
 pub fn observe_runner_processes_for_home(runner_home: &Path) -> (bool, bool, bool) {
     let p = observe_runner_processes_with_pids(runner_home);
     (p.listener_present, p.worker_present, p.evidence_complete)
@@ -480,9 +848,14 @@ pub fn observe_runner_processes_for_service(
     (p.listener_present, p.worker_present, p.evidence_complete)
 }
 
-fn normalize_path_key(path: &Path) -> String {
-    path.to_string_lossy()
-        .replace('/', "\\")
+pub(crate) fn normalize_path_key(path: &Path) -> String {
+    let path = path.to_string_lossy().replace('/', "\\");
+    let comparison = path.strip_prefix(r"\\?\").filter(|name| {
+        let bytes = name.as_bytes();
+        bytes.first().is_some_and(u8::is_ascii_alphabetic) && bytes.get(1..3) == Some(b":\\")
+    });
+    comparison
+        .unwrap_or(&path)
         .trim_end_matches('\\')
         .to_ascii_lowercase()
 }
@@ -509,8 +882,45 @@ struct RunnerMetadataLite {
 }
 
 fn read_runner_metadata(runner_home: &Path) -> Option<RunnerMetadataLite> {
+    use std::io::Read;
+    const LIMIT: usize = 64 * 1024;
     let path = runner_home.join(".runner");
-    let bytes = std::fs::read(&path).ok()?;
+    let _directories = crate::installation::guard_existing_directories(runner_home).ok()?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    #[cfg(not(windows))]
+    if std::fs::symlink_metadata(&path)
+        .ok()?
+        .file_type()
+        .is_symlink()
+    {
+        return None;
+    }
+    let file = options.open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > LIMIT as u64 {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes()
+            & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+            != 0
+        {
+            return None;
+        }
+    }
+    let mut bytes = Vec::new();
+    file.take((LIMIT + 1) as u64).read_to_end(&mut bytes).ok()?;
+    if bytes.len() > LIMIT {
+        return None;
+    }
     let json = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
     let value: serde_json::Value = serde_json::from_slice(json).ok()?;
     let agent_id = value
@@ -588,6 +998,8 @@ fn scope_from_github_url(url: &str) -> Option<RegistrationScope> {
 /// Live Windows Service enumerator for official runner service names.
 #[derive(Clone, Debug, Default)]
 pub struct WindowsServiceDiscoverySource {
+    #[cfg(windows)]
+    home: Option<PathBuf>,
     last_status: std::sync::Arc<Mutex<DiscoveryEnumerationStatus>>,
 }
 
@@ -595,7 +1007,7 @@ impl ServiceDiscoverySource for WindowsServiceDiscoverySource {
     fn list_service_candidates(&self) -> Vec<ServiceCandidateFact> {
         #[cfg(windows)]
         {
-            let (status, facts) = enumerate_actions_runner_services();
+            let (status, facts) = enumerate_actions_runner_services(self.home.as_deref());
             *self
                 .last_status
                 .lock()
@@ -621,7 +1033,9 @@ impl ServiceDiscoverySource for WindowsServiceDiscoverySource {
 }
 
 #[cfg(windows)]
-fn enumerate_actions_runner_services() -> (DiscoveryEnumerationStatus, Vec<ServiceCandidateFact>) {
+fn enumerate_actions_runner_services(
+    home: Option<&Path>,
+) -> (DiscoveryEnumerationStatus, Vec<ServiceCandidateFact>) {
     use std::ptr;
     use windows_sys::Win32::{
         Foundation::ERROR_MORE_DATA,
@@ -694,8 +1108,9 @@ fn enumerate_actions_runner_services() -> (DiscoveryEnumerationStatus, Vec<Servi
             }
             let display = wide_to_string(entry.lpDisplayName);
             let state = map_service_state(entry.ServiceStatusProcess);
-            match service_fact_from_scm(scm, &name, Some(display), state) {
-                Some(fact) => out.push(fact),
+            match service_fact_from_scm(scm, &name, Some(display), state, home) {
+                Some(Some(fact)) => out.push(fact),
+                Some(None) => {}
                 None => incomplete = true,
             }
         }
@@ -715,7 +1130,8 @@ fn service_fact_from_scm(
     service_name: &str,
     display_name: Option<String>,
     state: DiscoveredLifecycle,
-) -> Option<ServiceCandidateFact> {
+    home: Option<&Path>,
+) -> Option<Option<ServiceCandidateFact>> {
     use std::ptr;
     use windows_sys::Win32::System::Services::{
         CloseServiceHandle, OpenServiceW, QueryServiceConfigW, QUERY_SERVICE_CONFIGW,
@@ -757,6 +1173,10 @@ fn service_fact_from_scm(
         let image_path = PathBuf::from(service_image_path_token(&image)?);
         let runner_home = runner_home_from_image(&image_path)
             .unwrap_or_else(|| image_path.parent().unwrap_or(Path::new(".")).to_path_buf());
+        if home.is_some_and(|home| normalize_path_key(home) != normalize_path_key(&runner_home)) {
+            return Some(None);
+        }
+        crate::installation::guard_existing_directories(&runner_home).ok()?;
         if crate::installation::is_reparse_point(&runner_home).unwrap_or(true) {
             return None;
         }
@@ -802,7 +1222,7 @@ fn service_fact_from_scm(
         // When the service account cannot be hashed, leave identity missing
         // rather than inventing current-user ownership for a Service runner.
         let execution_identity_ref = opaque_from_account_name(&start_name);
-        Some(ServiceCandidateFact {
+        Some(Some(ServiceCandidateFact {
             service_name: service_name.to_owned(),
             display_name,
             image_path: Some(image_path),
@@ -813,7 +1233,7 @@ fn service_fact_from_scm(
             expected_runner_name: meta.as_ref().and_then(|m| m.agent_name.clone()),
             execution_identity_ref,
             state,
-        })
+        }))
     }
 }
 

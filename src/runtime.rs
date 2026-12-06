@@ -519,10 +519,30 @@ pub enum AgentCommand {
     GetVersion,
     RunnersList,
     RunnersDiscover,
+    RunnersDiscoverAt {
+        runner_home: std::path::PathBuf,
+    },
+    GetRunnerInventory {
+        directory: bool,
+    },
+    GetInventoryStatuses {
+        directory: bool,
+    },
+    GetRegisteredServiceStatuses,
+    RetryInventorySource {
+        source: crate::InventorySource,
+    },
+    RunnersLocations {
+        local_runner_key: String,
+    },
     RunnersInspect {
         local_runner_key: String,
     },
     RunnersEnroll {
+        local_runner_key: String,
+        prepare_only: bool,
+    },
+    RunnersEnrollDisabled {
         local_runner_key: String,
         prepare_only: bool,
     },
@@ -568,6 +588,17 @@ pub struct OwnerAuthorizationReport {
     pub reason_code: Option<ReasonCode>,
 }
 
+/// Explicit same-user inspection. Paths are kept out of the ordinary runner
+/// status and discovery reports, and no credentials are returned.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct RunnerLocations {
+    pub runner_name: Option<String>,
+    pub runner_home: std::path::PathBuf,
+    pub work_root: Option<std::path::PathBuf>,
+    pub entrypoint: Option<std::path::PathBuf>,
+    pub service_name: Option<String>,
+}
+
 /// Typed response from the Agent. Errors use stable machine reason codes so
 /// that frontends retain presentation-only localization.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -578,6 +609,9 @@ pub enum AgentResponse {
     Accepted { snapshot: AgentSnapshot },
     Rejected { reason_code: ReasonCode },
     Runners(crate::RunnerCommandReport),
+    RunnerLocations(RunnerLocations),
+    RunnerInventory(crate::RunnerInventory),
+    InventoryStatuses(Vec<crate::InventoryStatus>),
     OwnerAuthorization(OwnerAuthorizationReport),
 }
 

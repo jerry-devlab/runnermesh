@@ -244,7 +244,7 @@ pub fn handle_runners_command(
             Vec::new(),
             0,
         )),
-        crate::AgentCommand::RunnersDiscover => {
+        crate::AgentCommand::RunnersDiscover | crate::AgentCommand::RunnersDiscoverAt { .. } => {
             let report = discovery.cloned().unwrap_or_else(DiscoveryReport::empty_ok);
             Ok(RunnerCommandReport {
                 schema_version: crate::RUNNER_REGISTRY_SCHEMA_VERSION,
@@ -338,6 +338,10 @@ pub fn handle_runners_command(
         crate::AgentCommand::RunnersEnroll {
             local_runner_key,
             prepare_only,
+        }
+        | crate::AgentCommand::RunnersEnrollDisabled {
+            local_runner_key,
+            prepare_only,
         } => {
             let report = discovery.ok_or(RegistryError::NotFound)?;
             if report.process_observation != DiscoveryEnumerationStatus::Ok {
@@ -365,7 +369,8 @@ pub fn handle_runners_command(
                     usize::from(candidate.same_scope_collision),
                 ));
             }
-            editor.enroll_from_discovery(candidate, None, false)?;
+            let desired_enabled = matches!(command, crate::AgentCommand::RunnersEnroll { .. });
+            editor.enroll_with_intent(candidate, None, false, desired_enabled)?;
             Ok(RunnerCommandReport::from_registry(
                 editor.registry(),
                 false,
@@ -590,7 +595,9 @@ fn static_reason(code: &str) -> ReasonCode {
     ReasonCode::new(code.to_owned()).expect("runners reason codes are static kebab tokens")
 }
 
-fn discovered_candidate_view(candidate: &crate::DiscoveredRunner) -> DiscoveredCandidateView {
+pub(crate) fn discovered_candidate_view(
+    candidate: &crate::DiscoveredRunner,
+) -> DiscoveredCandidateView {
     DiscoveredCandidateView {
         local_discovery_key: candidate.local_discovery_key.clone(),
         backend_kind: match candidate.backend {

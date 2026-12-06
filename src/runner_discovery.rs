@@ -163,7 +163,8 @@ pub struct DiscoveredRunner {
 
 /// Host-side enumeration health. Empty candidate lists are only trustworthy
 /// when every related status is `Ok`.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum DiscoveryEnumerationStatus {
     /// Enumeration completed; zero candidates may be a true empty inventory.
     #[default]
