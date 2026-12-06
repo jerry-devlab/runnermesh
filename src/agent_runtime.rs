@@ -839,7 +839,12 @@ pub(crate) fn spawn_periodic_loop(
 pub fn start_installed_agent_sandbox(
     config: InstalledAgentSandboxConfig,
 ) -> Result<RunningInstalledAgentSandbox, String> {
-    start_agent_sandbox(config, crate::runner_inventory::DISCOVERY_INTERVAL, false)
+    start_agent_sandbox(
+        config,
+        crate::runner_inventory::DISCOVERY_INTERVAL,
+        false,
+        RuntimeObserver::new(None, Vec::new()),
+    )
 }
 
 /// Runs read-only live inventory against a new sandbox root. The ordinary
@@ -875,6 +880,7 @@ pub fn start_inventory_observation_sandbox(
         },
         discovery_interval,
         true,
+        RuntimeObserver::new(None, Vec::new()),
     )
 }
 
@@ -882,6 +888,7 @@ fn start_agent_sandbox(
     config: InstalledAgentSandboxConfig,
     discovery_interval: Duration,
     inventory_cache: bool,
+    observer: RuntimeObserver,
 ) -> Result<RunningInstalledAgentSandbox, String> {
     let state_root = config.install_root.join("agent_state");
     fs::create_dir_all(&state_root).map_err(|error| error.to_string())?;
@@ -893,7 +900,6 @@ fn start_agent_sandbox(
         let _ = fs::remove_file(&seed_cache);
     }
 
-    let observer = RuntimeObserver::new(None, Vec::new());
     let reconciler = RuntimeReconciler::Unconfigured(NoRunnerControl::new());
     let mut core = assemble_installed_core(
         config_path,
@@ -1874,6 +1880,8 @@ pub struct RuntimeObserver {
     pub(crate) process_list: ProcessListProbe<WindowsProcessSource>,
     pub(crate) runner_home: Option<PathBuf>,
     pub(crate) exact_runner_source: Option<WindowsRunnerSource>,
+    #[cfg(test)]
+    fixture_host: Option<crate::HostEvidence>,
 }
 
 impl RuntimeObserver {
@@ -1885,6 +1893,8 @@ impl RuntimeObserver {
             process_list: ProcessListProbe::new(WindowsProcessSource, process_probe_names),
             runner_home,
             exact_runner_source: None,
+            #[cfg(test)]
+            fixture_host: None,
         }
     }
 
@@ -1900,13 +1910,22 @@ impl RuntimeObserver {
             process_list: ProcessListProbe::new(WindowsProcessSource, process_probe_names),
             runner_home: Some(local.runner_home.clone()),
             exact_runner_source: Some(WindowsRunnerSource::for_exact_binding(local, admission)),
+            #[cfg(test)]
+            fixture_host: None,
         }
     }
 }
 
 impl AgentObserver for RuntimeObserver {
     fn observe(&mut self) -> Result<AgentObservation, String> {
-        let host = HostSnapshot::from_evidence(self.host.collect());
+        #[cfg(not(test))]
+        let evidence = self.host.collect();
+        #[cfg(test)]
+        let evidence = self
+            .fixture_host
+            .clone()
+            .unwrap_or_else(|| self.host.collect());
+        let host = HostSnapshot::from_evidence(evidence);
         let (runner_phase, execution_identity, work_root, links) = match &self.runner_home {
             Some(home) => {
                 let source = self
@@ -2297,3 +2316,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod lifecycle_tests;

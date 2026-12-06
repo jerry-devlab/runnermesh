@@ -1434,6 +1434,13 @@ pub struct RunnerTargetRegistration {
     pub service_name: Option<String>,
     pub runner_home: Option<PathBuf>,
     pub is_user_session: bool,
+    expected_service: Option<RegisteredServiceIdentity>,
+}
+
+#[derive(Clone, Debug)]
+struct RegisteredServiceIdentity {
+    image_token: String,
+    execution_identity_token: String,
 }
 
 type RunnerAdmissionMap =
@@ -1638,6 +1645,7 @@ impl<B: ScmControlBackend + Send + Sync + 'static> MultiRunnerLifecycleBackend
                     service_name: service_name.map(|s| s.to_string()),
                     runner_home: runner_home.map(|p| p.to_path_buf()),
                     is_user_session,
+                    expected_service: None,
                 },
             );
     }
@@ -1651,14 +1659,23 @@ impl<B: ScmControlBackend + Send + Sync + 'static> MultiRunnerLifecycleBackend
             _ => None,
         };
         let is_user_session = matches!(&record.backend, RegistryBackendBinding::UserSession);
-        self.register_runner_target_detailed(
-            &record.local_runner_key,
-            record.registration_scope.clone(),
-            record.runner_id,
-            service_name,
-            Some(&record.runner_home),
-            is_user_session,
-        );
+        self.runner_targets
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(
+                record.local_runner_key.clone(),
+                RunnerTargetRegistration {
+                    scope: record.registration_scope.clone(),
+                    runner_id: record.runner_id,
+                    service_name: service_name.map(str::to_owned),
+                    runner_home: Some(record.runner_home.clone()),
+                    is_user_session,
+                    expected_service: service_name.map(|_| RegisteredServiceIdentity {
+                        image_token: crate::runner_service_image_token(&record.runner_home),
+                        execution_identity_token: record.execution_identity_ref.key.clone(),
+                    }),
+                },
+            );
         if record.managed_admission {
             let coord = if let Some(ref factory) = self.coordinator_factory {
                 factory(record)
@@ -1768,9 +1785,23 @@ impl<B: ScmControlBackend + Send + Sync + 'static> MultiRunnerLifecycleBackend
                 match snap {
                     Ok(s) => {
                         let busy = matches!(s.observation.state, DiscoveredLifecycle::Busy);
+                        // Refuse drift while planning, before the Agent can write the
+                        // selector or request a change through the SCM helper.
+                        let binding_matches = target_reg
+                            .and_then(|target| target.expected_service.as_ref())
+                            .is_none_or(|expected| {
+                                s.observation
+                                    .service_name
+                                    .eq_ignore_ascii_case(service_query)
+                                    && s.image_token.eq_ignore_ascii_case(&expected.image_token)
+                                    && s.execution_identity_token
+                                        .eq_ignore_ascii_case(&expected.execution_identity_token)
+                            });
                         (
                             s.observation.state,
-                            s.observation.ownership_verified && s.observation.image_path_matches,
+                            s.observation.ownership_verified
+                                && s.observation.image_path_matches
+                                && binding_matches,
                             busy,
                         )
                     }
