@@ -1,0 +1,11 @@
+{
+  "productName": "RunnerMesh",
+  "version": "0.2.0-rc.2.desktop.8",
+  "identifier": "dev.jerry.runnermesh.desktop",
+  "build": { "frontendDist": "../dist" },
+  "app": {
+    "windows": [{ "label": "main", "title": "RunnerMesh", "width": 1000, "height": 680, "minWidth": 480, "minHeight": 420, "decorations": false, "center": true, "visible": false }],
+    "security": { "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost; img-src 'self' data:; style-src 'self'" }
+  },
+  "bundle": { "active": false, "icon": ["icons/icon.ico"] }
+}

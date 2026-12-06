@@ -12,6 +12,7 @@ use crate::{
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TrayMenuId {
     Version,
+    OpenDesktop,
     AgentHealth,
     Capacity,
     RunnerPhase,
@@ -43,6 +44,7 @@ impl TrayMenuId {
     pub fn stable_id(&self) -> String {
         match self {
             Self::Version => "status.version".to_owned(),
+            Self::OpenDesktop => "action.open-desktop".to_owned(),
             Self::AgentHealth => "status.agent-health".to_owned(),
             Self::Capacity => "status.capacity".to_owned(),
             Self::RunnerPhase => "status.runner-phase".to_owned(),
@@ -310,7 +312,10 @@ impl<T: AgentTransport> NativeTrayEventLoop<T> {
                 }
                 Ok(TrayActionResult::Runners(Box::new(report)))
             }
-            AgentResponse::OwnerAuthorization(_) => Ok(TrayActionResult::NoOp),
+            AgentResponse::OwnerAuthorization(_)
+            | AgentResponse::RunnerLocations(_)
+            | AgentResponse::RunnerInventory(_)
+            | AgentResponse::InventoryStatuses(_) => Ok(TrayActionResult::NoOp),
         }
     }
 
@@ -418,6 +423,7 @@ fn command_for(
         TrayMenuId::CheckForUpdates => Some(AgentCommand::CheckForUpdates),
         TrayMenuId::ExitAfterDrain => Some(AgentCommand::ExitAfterDrain),
         TrayMenuId::Version
+        | TrayMenuId::OpenDesktop
         | TrayMenuId::AgentHealth
         | TrayMenuId::Capacity
         | TrayMenuId::RunnerPhase
@@ -483,6 +489,17 @@ fn render(snapshot: &AgentSnapshot, runners: Option<&RunnerCommandReport>) -> Tr
             snapshot.user_mode
         ),
         entries: vec![
+            item(
+                TrayMenuId::OpenDesktop,
+                if language == LanguagePreference::ZhCn {
+                    "打开 RunnerMesh"
+                } else {
+                    "Open RunnerMesh"
+                }
+                .to_owned(),
+                None,
+                true,
+            ),
             item(
                 TrayMenuId::Version,
                 format!(

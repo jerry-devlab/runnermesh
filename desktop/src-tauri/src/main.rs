@@ -1,0 +1,270 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
+use runnermesh::{
+    AgentCommand, AgentResponse, InventorySource, IpcClient, IpcEndpoint, IpcRequest,
+    IpcResponseBody, ProbeId, UiPreferences, UserMode, ZenOverride,
+};
+use serde::Deserialize;
+use std::{path::PathBuf, time::Duration};
+use tauri::Manager;
+
+mod host_metrics;
+mod tray;
+/// WebView commands are intentionally narrower than the Agent IPC protocol.
+/// Owner authorization, service vouchers, and shell execution are absent.
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "kebab-case", deny_unknown_fields)]
+enum DesktopAction {
+    Snapshot,
+    Doctor,
+    Registry,
+    Runners,
+    Discover { runner_home: Option<PathBuf> },
+    Inventory { directory: bool },
+    InventoryStatuses { directory: bool },
+    RegisteredServiceStatuses,
+    RetryInventorySource { source: InventorySource },
+    Locations { key: String },
+    Enroll { key: String, prepare: bool },
+    Enable { key: String },
+    Disable { key: String },
+    DisableAll,
+    Reconcile { key: String },
+    Forget { key: String },
+    Mode { mode: UserMode },
+    Zen { zen: ZenOverride },
+    Probe { probe_id: ProbeId, enabled: bool },
+    Preferences { ui_preferences: UiPreferences },
+    StartOnLogin { enabled: bool },
+    IdleThreshold { seconds: u64 },
+    UpdateChecks { enabled: bool },
+    CheckUpdates,
+    OpenConfig,
+    OpenData,
+    OpenLogs,
+    ExitAfterDrain,
+}
+
+impl From<DesktopAction> for AgentCommand {
+    fn from(action: DesktopAction) -> Self {
+        match action {
+            DesktopAction::Snapshot => Self::GetSnapshot,
+            DesktopAction::Doctor => Self::RunDoctor,
+            DesktopAction::Registry => Self::RunnersList,
+            DesktopAction::Runners => Self::RunnersStatus {
+                local_runner_key: None,
+            },
+            DesktopAction::Discover { runner_home: None } => Self::RunnersDiscover,
+            DesktopAction::Discover {
+                runner_home: Some(runner_home),
+            } => Self::RunnersDiscoverAt { runner_home },
+            DesktopAction::Inventory { directory } => Self::GetRunnerInventory { directory },
+            DesktopAction::InventoryStatuses { directory } => {
+                Self::GetInventoryStatuses { directory }
+            }
+            DesktopAction::RegisteredServiceStatuses => Self::GetRegisteredServiceStatuses,
+            DesktopAction::RetryInventorySource { source } => Self::RetryInventorySource { source },
+            DesktopAction::Locations { key } => Self::RunnersLocations {
+                local_runner_key: key,
+            },
+            DesktopAction::Enroll { key, prepare } => Self::RunnersEnrollDisabled {
+                local_runner_key: key,
+                prepare_only: prepare,
+            },
+            DesktopAction::Enable { key } => Self::RunnersEnable {
+                local_runner_key: key,
+                prepare_only: false,
+            },
+            DesktopAction::Disable { key } => Self::RunnersDisable {
+                local_runner_key: key,
+                when_idle: true,
+                prepare_only: false,
+            },
+            DesktopAction::DisableAll => Self::RunnersDisableAll {
+                when_idle: true,
+                prepare_only: false,
+            },
+            DesktopAction::Reconcile { key } => Self::RunnersReconcile {
+                local_runner_key: key,
+                prepare_only: false,
+            },
+            DesktopAction::Forget { key } => Self::RunnersForget {
+                local_runner_key: key,
+                prepare_only: false,
+            },
+            DesktopAction::Mode { mode } => Self::SetMode { mode },
+            DesktopAction::Zen { zen } => Self::SetZen { zen },
+            DesktopAction::Probe { probe_id, enabled } => {
+                Self::SetProbeEnabled { probe_id, enabled }
+            }
+            DesktopAction::Preferences { ui_preferences } => {
+                Self::SetUiPreferences { ui_preferences }
+            }
+            DesktopAction::StartOnLogin { enabled } => Self::SetStartOnLoginPreference { enabled },
+            DesktopAction::IdleThreshold { seconds } => Self::SetAutoIdleThreshold { seconds },
+            DesktopAction::UpdateChecks { enabled } => Self::SetUpdateChecksEnabled { enabled },
+            DesktopAction::CheckUpdates => Self::CheckForUpdates,
+            DesktopAction::OpenConfig => Self::OpenConfig,
+            DesktopAction::OpenData => Self::OpenDataDirectory,
+            DesktopAction::OpenLogs => Self::OpenLogs,
+            DesktopAction::ExitAfterDrain => Self::ExitAfterDrain,
+        }
+    }
+}
+
+struct DesktopConnection {
+    endpoint: Option<IpcEndpoint>,
+    sandbox: bool,
+    start_in_tray: bool,
+}
+
+impl DesktopConnection {
+    fn from_args() -> Result<Self, &'static str> {
+        let mut args = std::env::args().skip(1);
+        if let Some(flag) = args.next() {
+            if flag == "--start-in-tray" && args.next().is_none() {
+                return Ok(Self {
+                    endpoint: None,
+                    sandbox: false,
+                    start_in_tray: true,
+                });
+            }
+            if cfg!(debug_assertions) && flag == "--sandbox" {
+                let scope = args.next().ok_or("missing sandbox ID")?;
+                if scope.len() == 32
+                    && scope.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    && args.next().is_none()
+                {
+                    return Ok(Self {
+                        endpoint: Some(IpcEndpoint::for_test_scope(format!(
+                            "rm-ui-fixture-{scope}"
+                        ))),
+                        sandbox: true,
+                        start_in_tray: false,
+                    });
+                }
+            }
+            return Err("unexpected RunnerMesh Desktop arguments");
+        }
+        Ok(Self {
+            endpoint: None,
+            sandbox: false,
+            start_in_tray: false,
+        })
+    }
+}
+
+#[tauri::command]
+fn is_sandbox(connection: tauri::State<'_, DesktopConnection>) -> bool {
+    connection.sandbox
+}
+
+#[tauri::command]
+async fn cached_inventory(
+    connection: tauri::State<'_, DesktopConnection>,
+) -> Result<runnermesh::RunnerInventory, String> {
+    if connection.sandbox {
+        return Ok(runnermesh::RunnerInventory::default());
+    }
+    tauri::async_runtime::spawn_blocking(runnermesh::RunnerInventory::load_installed_cache)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn agent(
+    action: DesktopAction,
+    connection: tauri::State<'_, DesktopConnection>,
+) -> Result<AgentResponse, String> {
+    let endpoint = connection.resolve_endpoint()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let timeout = if matches!(
+            &action,
+            DesktopAction::Discover { .. }
+                | DesktopAction::RetryInventorySource { .. }
+                | DesktopAction::InventoryStatuses { .. }
+                | DesktopAction::RegisteredServiceStatuses
+        ) {
+            15
+        } else {
+            3
+        };
+        request_agent(&endpoint, action.into(), Duration::from_secs(timeout))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+impl DesktopConnection {
+    fn resolve_endpoint(&self) -> Result<IpcEndpoint, String> {
+        self.endpoint.clone().map_or_else(
+            || IpcEndpoint::for_current_user().map_err(|error| error.to_string()),
+            Ok,
+        )
+    }
+}
+
+fn request_agent(
+    endpoint: &IpcEndpoint,
+    command: AgentCommand,
+    timeout: Duration,
+) -> Result<AgentResponse, String> {
+    let client = IpcClient::new(endpoint.clone(), timeout);
+    let request = IpcRequest::new(command);
+    let request_id = request.request_id;
+    let response = client.call(request).map_err(|error| error.to_string())?;
+    if response.request_id != request_id {
+        return Err("unexpected Agent reply correlation".into());
+    }
+    match response.body {
+        IpcResponseBody::Success(response) => Ok(*response),
+        IpcResponseBody::Failure(error) => Err(error.reason_code.to_string()),
+    }
+}
+
+fn main() {
+    let connection = DesktopConnection::from_args().expect("valid desktop arguments");
+    let mut builder = tauri::Builder::default();
+    if !connection.sandbox {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _| {
+            if !args.iter().skip(1).any(|arg| arg == "--start-in-tray") {
+                let _ = tray::show_main(app, None);
+            }
+        }));
+    }
+    builder
+        .manage(connection)
+        .manage(tray::TrayState::default())
+        .manage(host_metrics::HostMetricsSource::default())
+        .setup(|app| {
+            tray::create_tray(app.handle())?;
+            if !app.state::<DesktopConnection>().start_in_tray {
+                tray::show_main(app.handle(), None)?;
+            }
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if window.label() == "main" {
+                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                    if !window.state::<DesktopConnection>().sandbox {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    }
+                }
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            agent,
+            is_sandbox,
+            cached_inventory,
+            host_metrics::host_metrics,
+            tray::tray_snapshot,
+            tray::open_tray_destination,
+            tray::take_navigation,
+            tray::tray_bounds,
+            tray::fit_tray,
+            tray::close_tray
+        ])
+        .run(tauri::generate_context!())
+        .expect("start RunnerMesh desktop");
+}

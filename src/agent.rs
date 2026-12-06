@@ -1901,6 +1901,13 @@ pub struct AgentCore<O, R, S> {
     runner_registry: RunnerRegistryEditor,
     registry_store: Box<dyn RegistryStore>,
     last_runner_discovery: Option<DiscoveryReport>,
+    inventory: crate::RunnerInventory,
+    directory_inventory: crate::RunnerInventory,
+    inventory_cache: Option<std::path::PathBuf>,
+    discovery_generation: u64,
+    #[cfg(windows)]
+    service_inventory_counters: crate::service_inventory::ServiceCounters,
+    runner_discovery_override: bool,
     multi_runner_backend: Option<Arc<dyn MultiRunnerLifecycleBackend>>,
     last_runner_reports: Vec<PrivilegedScmReport>,
     owner_authorization_ledger_path: Option<std::path::PathBuf>,
@@ -1973,6 +1980,13 @@ where
             runner_registry,
             registry_store,
             last_runner_discovery: None,
+            inventory: crate::RunnerInventory::default(),
+            directory_inventory: crate::RunnerInventory::default(),
+            inventory_cache: None,
+            discovery_generation: 0,
+            #[cfg(windows)]
+            service_inventory_counters: crate::service_inventory::ServiceCounters::default(),
+            runner_discovery_override: false,
             multi_runner_backend: None,
             last_runner_reports: Vec::new(),
             owner_authorization_ledger_path: None,
@@ -2264,7 +2278,160 @@ where
     /// Injects a read-only discovery report for subsequent enroll/inspect flows.
     /// Discovery itself remains non-mutating.
     pub fn set_runner_discovery(&mut self, report: DiscoveryReport) {
+        self.inventory = crate::RunnerInventory::from_report(&report);
         self.last_runner_discovery = Some(report);
+        self.runner_discovery_override = true;
+    }
+
+    pub(crate) fn bind_inventory_cache(&mut self, state: &std::path::Path) {
+        let path = state.join("runner-inventory.json");
+        self.inventory = crate::RunnerInventory::read(&path).unwrap_or_default();
+        self.inventory_cache = Some(path);
+    }
+
+    fn inventory_session_homes(&self) -> Vec<std::path::PathBuf> {
+        self.runner_registry
+            .registry()
+            .records
+            .iter()
+            .filter(|record| {
+                record.is_active_enrollment()
+                    && matches!(record.backend, RegistryBackendBinding::UserSession)
+            })
+            .map(|record| record.runner_home.clone())
+            .collect()
+    }
+
+    pub(crate) fn inventory_discovery_input(
+        &self,
+    ) -> Option<crate::runner_inventory::InventoryScanInput> {
+        (!self.runner_discovery_override).then(|| crate::runner_inventory::InventoryScanInput {
+            generation: self.discovery_generation,
+            session_homes: self.inventory_session_homes(),
+            previous: self.inventory.clone(),
+        })
+    }
+
+    pub(crate) fn finish_inventory_scan(&mut self, scan: crate::runner_inventory::InventoryScan) {
+        if self.runner_discovery_override || scan.generation != self.discovery_generation {
+            return;
+        }
+        let mut inventory = scan.inventory;
+        if let Some(path) = &self.inventory_cache {
+            // An unwritable cache must not discard a valid live read.
+            inventory.cache_write_failed = inventory.save(path).is_err();
+        }
+        self.discovery_generation = self.discovery_generation.wrapping_add(1);
+        self.inventory = inventory;
+        self.last_runner_discovery = Some(scan.discovery);
+    }
+
+    fn refresh_runner_discovery(&mut self) {
+        if let Some(input) = self.inventory_discovery_input() {
+            self.finish_inventory_scan(input.collect());
+        }
+    }
+
+    fn retry_inventory_source(&mut self, source: crate::InventorySource) -> AgentResponse {
+        use crate::InventorySource;
+        if self.runner_discovery_override {
+            return AgentResponse::Rejected {
+                reason_code: static_reason("inventory-retry-unavailable"),
+            };
+        }
+        if source == InventorySource::Processes {
+            let evidence = crate::runner_inventory::ProcessRetryEvidence::observe(
+                &self.inventory.entries,
+                #[cfg(windows)]
+                &mut self.service_inventory_counters,
+            );
+            self.inventory
+                .record_process_retry(evidence.status(), Some(evidence));
+        } else {
+            let report = if source == InventorySource::Services {
+                crate::windows_runner_discovery::retry_service_discovery()
+            } else {
+                crate::windows_runner_discovery::retry_session_discovery(
+                    self.inventory_session_homes(),
+                    &self.inventory,
+                )
+            };
+            self.inventory
+                .merge_retry(source, crate::RunnerInventory::from_report(&report));
+            self.last_runner_discovery = None;
+        }
+        self.discovery_generation = self.discovery_generation.wrapping_add(1);
+        if let Some(path) = &self.inventory_cache {
+            self.inventory.cache_write_failed = self.inventory.save(path).is_err();
+        }
+        AgentResponse::RunnerInventory(self.inventory.clone())
+    }
+
+    fn inventory_statuses(&mut self, directory: bool) -> Vec<crate::InventoryStatus> {
+        let inventory = if directory {
+            &self.directory_inventory
+        } else {
+            &self.inventory
+        };
+        crate::windows_runner_discovery::observe_inventory_statuses(
+            &inventory.entries,
+            #[cfg(windows)]
+            &mut self.service_inventory_counters,
+        )
+    }
+
+    fn registered_service_statuses(&mut self) -> Vec<crate::InventoryStatus> {
+        #[cfg(windows)]
+        {
+            let records = &self.runner_registry.registry().records;
+            if !records.iter().any(|record| {
+                record.is_active_enrollment()
+                    && matches!(
+                        record.backend,
+                        RegistryBackendBinding::WindowsService { .. }
+                    )
+            }) {
+                return Vec::new();
+            }
+            let Some(snapshot) = crate::service_inventory::ServiceSnapshot::read() else {
+                return Vec::new();
+            };
+            records
+                .iter()
+                .filter(|record| record.is_active_enrollment())
+                .filter_map(|record| {
+                    let RegistryBackendBinding::WindowsService { service_name } = &record.backend
+                    else {
+                        return None;
+                    };
+                    let location = crate::runtime::RunnerLocations {
+                        runner_name: Some(record.expected_runner_name.clone()),
+                        runner_home: record.runner_home.clone(),
+                        work_root: Some(record.work_root.clone()),
+                        entrypoint: Some(record.runner_home.join("bin").join("RunnerService.exe")),
+                        service_name: Some(service_name.clone()),
+                    };
+                    let (lifecycle, service_state, resources) = snapshot
+                        .observe_bound(
+                            &location,
+                            &record.execution_identity_ref,
+                            &mut self.service_inventory_counters,
+                        )
+                        .ok()?;
+                    Some(crate::InventoryStatus {
+                        key: record.local_runner_key.clone(),
+                        lifecycle,
+                        checked_at_unix_ms: crate::runner_inventory::unix_ms(),
+                        reason: (lifecycle == DiscoveredLifecycle::Unknown)
+                            .then(|| "process-state-unverified".to_owned()),
+                        service_state: Some(service_state),
+                        resources,
+                    })
+                })
+                .collect()
+        }
+        #[cfg(not(windows))]
+        Vec::new()
     }
 
     pub fn runner_registry(&self) -> &RunnerRegistry {
@@ -2540,10 +2707,27 @@ where
             | AgentCommand::ExitAfterDrain => Ok(AgentResponse::Rejected {
                 reason_code: static_reason("not-implemented"),
             }),
+            AgentCommand::RunnersLocations { local_runner_key } => {
+                Ok(self.runner_locations(&local_runner_key))
+            }
+            AgentCommand::GetRunnerInventory { directory } => Ok(AgentResponse::RunnerInventory(
+                self.inventory_for(directory).clone(),
+            )),
+            AgentCommand::GetInventoryStatuses { directory } => Ok(
+                AgentResponse::InventoryStatuses(self.inventory_statuses(directory)),
+            ),
+            AgentCommand::GetRegisteredServiceStatuses => Ok(AgentResponse::InventoryStatuses(
+                self.registered_service_statuses(),
+            )),
+            AgentCommand::RetryInventorySource { source } => {
+                Ok(self.retry_inventory_source(source))
+            }
             AgentCommand::RunnersList
             | AgentCommand::RunnersDiscover
+            | AgentCommand::RunnersDiscoverAt { .. }
             | AgentCommand::RunnersInspect { .. }
             | AgentCommand::RunnersEnroll { .. }
+            | AgentCommand::RunnersEnrollDisabled { .. }
             | AgentCommand::RunnersEnable { .. }
             | AgentCommand::RunnersDisable { .. }
             | AgentCommand::RunnersDisableAll { .. }
@@ -2826,25 +3010,37 @@ where
         &mut self,
         command: AgentCommand,
     ) -> Result<AgentResponse, AgentCoreError> {
-        if matches!(command, AgentCommand::RunnersDiscover) {
-            // Refresh from the host read-only adapter when no fixture was injected.
-            // Still non-exhaustive and never mutates Services/labels.
-            if self.last_runner_discovery.is_none()
-                || self
-                    .last_runner_discovery
-                    .as_ref()
-                    .is_some_and(|report| report.candidates.is_empty())
-            {
-                self.last_runner_discovery =
-                    Some(crate::discover_local_runners_read_only(Vec::new()));
+        let directory_report = match &command {
+            AgentCommand::RunnersDiscover => {
+                self.refresh_runner_discovery();
+                None
             }
-        }
+            AgentCommand::RunnersDiscoverAt { runner_home } => {
+                if self.runner_discovery_override || !is_explicit_runner_home(runner_home) {
+                    return Ok(AgentResponse::Rejected {
+                        reason_code: static_reason("runners-discovery-invalid-home"),
+                    });
+                }
+                let mut report =
+                    crate::windows_runner_discovery::discover_runner_directory(runner_home.clone());
+                for candidate in &mut report.candidates {
+                    // Exact directory inspection cannot establish host-wide
+                    // uniqueness for admission.
+                    candidate.capabilities.enrollment_eligible = false;
+                }
+                self.directory_inventory = crate::RunnerInventory::from_report(&report);
+                Some(report)
+            }
+            _ => None,
+        };
         // Snapshot intent before mutation so a failed disk write cannot leave
         // memory pretending the change was durable.
         let registry_before = self.runner_registry.clone();
         match handle_runners_command(
             &mut self.runner_registry,
-            self.last_runner_discovery.as_ref(),
+            directory_report
+                .as_ref()
+                .or(self.last_runner_discovery.as_ref()),
             &command,
         ) {
             Ok(mut report) => {
@@ -2854,6 +3050,9 @@ where
                         return Err(error);
                     }
                     if let AgentCommand::RunnersEnroll {
+                        local_runner_key, ..
+                    }
+                    | AgentCommand::RunnersEnrollDisabled {
                         local_runner_key, ..
                     } = &command
                     {
@@ -2948,11 +3147,19 @@ where
                             String,
                             Vec<crate::runner_resource::RunnerResourceSample>,
                         )> = Vec::new();
-                        for record in self.runner_registry.registry().records.iter() {
-                            let procs =
-                                crate::windows_runner_discovery::observe_runner_processes_with_pids(
-                                    &record.runner_home,
-                                );
+                        let images = if keys.is_empty() {
+                            Vec::new()
+                        } else {
+                            crate::windows_runner_discovery::sampleable_runner_images()
+                        };
+                        for record in keys
+                            .iter()
+                            .filter_map(|key| self.runner_registry.registry().get(key))
+                        {
+                            let procs = crate::observe_runner_processes_with_pids_from_images(
+                                &record.runner_home,
+                                &images,
+                            );
                             let mut samples = Vec::new();
                             if procs.listener_present {
                                 let working_set = procs
@@ -3033,6 +3240,76 @@ where
             Err(_) => Ok(AgentResponse::Rejected {
                 reason_code: static_reason("runners-command-failed"),
             }),
+        }
+    }
+
+    fn runner_locations(&self, key: &str) -> AgentResponse {
+        use crate::runtime::RunnerLocations;
+        let discovered = self.last_runner_discovery.as_ref();
+        if let Some(record) = self.runner_registry.registry().get(key) {
+            let (entrypoint, service_name) = match &record.backend {
+                RegistryBackendBinding::UserSession => {
+                    (Some(record.runner_home.join("run.cmd")), None)
+                }
+                RegistryBackendBinding::WindowsService { service_name } => {
+                    let image = crate::windows_runner_discovery::registered_service_entrypoint(
+                        service_name,
+                        &record.runner_home,
+                    );
+                    (image, Some(service_name.clone()))
+                }
+            };
+            return AgentResponse::RunnerLocations(RunnerLocations {
+                runner_name: Some(record.expected_runner_name.clone()),
+                runner_home: record.runner_home.clone(),
+                work_root: Some(record.work_root.clone()),
+                entrypoint,
+                service_name,
+            });
+        }
+        if let Some(candidate) = discovered.and_then(|report| {
+            report
+                .candidates
+                .iter()
+                .find(|candidate| candidate.local_discovery_key == key)
+        }) {
+            let (entrypoint, service_name) = if let Some(service) = &candidate.service {
+                (
+                    service.image_path.clone(),
+                    Some(service.service_name.clone()),
+                )
+            } else if candidate.session.is_some() {
+                (Some(candidate.identity.runner_home.join("run.cmd")), None)
+            } else {
+                (None, None)
+            };
+            return AgentResponse::RunnerLocations(RunnerLocations {
+                runner_name: candidate.identity.expected_runner_name.clone(),
+                runner_home: candidate.identity.runner_home.clone(),
+                work_root: candidate.identity.work_root.clone(),
+                entrypoint,
+                service_name,
+            });
+        }
+        if let Some(entry) = self
+            .directory_inventory
+            .entries
+            .iter()
+            .chain(&self.inventory.entries)
+            .find(|entry| entry.candidate.local_discovery_key == key)
+        {
+            return AgentResponse::RunnerLocations(entry.locations.clone());
+        }
+        AgentResponse::Rejected {
+            reason_code: static_reason("runners-not-found"),
+        }
+    }
+
+    fn inventory_for(&self, directory: bool) -> &crate::RunnerInventory {
+        if directory {
+            &self.directory_inventory
+        } else {
+            &self.inventory
         }
     }
 
@@ -3167,6 +3444,26 @@ fn decide(config: &AgentConfig, observation: &AgentObservation) -> AdmissionDeci
         observation.hard_safety,
         &probes,
     )
+}
+
+#[cfg(windows)]
+fn is_explicit_runner_home(path: &std::path::Path) -> bool {
+    use std::path::{Component, Prefix};
+    if !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
+        return false;
+    }
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return false;
+    };
+    if !matches!(prefix.kind(), Prefix::Disk(_)) {
+        return false;
+    }
+    path.is_dir() && crate::installation::guard_existing_directories(path).is_ok()
+}
+
+#[cfg(not(windows))]
+fn is_explicit_runner_home(_path: &std::path::Path) -> bool {
+    false
 }
 
 fn static_reason(value: &'static str) -> ReasonCode {

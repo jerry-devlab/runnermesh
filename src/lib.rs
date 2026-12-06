@@ -25,6 +25,13 @@ mod qualification;
 mod resource_policy_probe;
 mod runner_commands;
 mod runner_discovery;
+mod runner_inventory;
+#[cfg(windows)]
+mod service_inventory;
+pub use runner_inventory::{
+    InventoryEntry, InventoryResource, InventoryRetryResult, InventoryServiceState,
+    InventorySource, InventoryStatus, ProcessRetryEvidence, RunnerInventory,
+};
 mod runner_observer;
 mod runner_reconcile;
 mod runner_registry;

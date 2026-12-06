@@ -14,13 +14,13 @@ use std::{
         Arc, Mutex,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use serde::Serialize;
 use tray_icon::{
     menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu},
-    Icon, TrayIcon, TrayIconBuilder,
+    Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
 };
 
 use crate::{
@@ -46,6 +46,7 @@ use crate::{
 struct RuntimeEvidence {
     development_test_runtime: bool,
     installed_runtime: bool,
+    desktop_tray_external: bool,
     native_tray_initialized: bool,
     native_icon_registered: bool,
     native_event_loop_alive: bool,
@@ -62,6 +63,7 @@ struct RuntimeEvidence {
 /// Agent's doctor output. These facts never grant runner-control authority.
 struct RuntimeReadiness {
     native_tray_ready: AtomicBool,
+    desktop_tray_external: bool,
     runner_observer_configured: bool,
     supervisor_adapter_ready: bool,
     runner_control_configured: bool,
@@ -76,6 +78,7 @@ impl RuntimeReadiness {
         });
         Self {
             native_tray_ready: AtomicBool::new(false),
+            desktop_tray_external: false,
             runner_observer_configured,
             supervisor_adapter_ready,
             runner_control_configured,
@@ -267,8 +270,6 @@ pub fn assemble_installed_core(
         core.set_execution_context(ctx);
     }
 
-    // Best-effort read-only host discovery at startup (never mutates Services).
-    core.set_runner_discovery(crate::discover_local_runners_read_only(Vec::new()));
     if let Some(backend) = multi_runner_backend {
         core.set_multi_runner_backend(backend);
     }
@@ -767,15 +768,43 @@ pub(crate) fn spawn_periodic_loop(
     core: Arc<Mutex<RuntimeCore>>,
     exit: Arc<RuntimeExitState>,
     interval: Duration,
+    discovery_interval: Duration,
     snapshot_sender: Option<Sender<AgentSnapshot>>,
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
+        let mut next_scan = Instant::now() + discovery_interval;
+        let mut scan = None;
         while !exit.requested.load(Ordering::Acquire) {
             thread::sleep(interval);
             if exit.requested.load(Ordering::Acquire) {
                 break;
             }
             if let Ok(mut core) = core.lock() {
+                if let Some(receiver) = &scan {
+                    match mpsc::Receiver::try_recv(receiver) {
+                        Ok(result) => {
+                            core.finish_inventory_scan(result);
+                            scan = None;
+                        }
+                        Err(mpsc::TryRecvError::Disconnected) => scan = None,
+                        Err(mpsc::TryRecvError::Empty) => {}
+                    }
+                }
+                if Instant::now() >= next_scan && scan.is_none() {
+                    next_scan = Instant::now() + discovery_interval;
+                    if let Some(input) = core.inventory_discovery_input() {
+                        let (sender, receiver) = mpsc::channel();
+                        if thread::Builder::new()
+                            .name("runner-inventory".into())
+                            .spawn(move || {
+                                let _ = sender.send(input.collect());
+                            })
+                            .is_ok()
+                        {
+                            scan = Some(receiver);
+                        }
+                    }
+                }
                 if let Ok(snapshot) = core.observe_decide_reconcile() {
                     if exit.after_drain.load(Ordering::Acquire)
                         && snapshot.achieved_node_state == Some(crate::NodeState::Drained)
@@ -802,6 +831,42 @@ pub(crate) fn spawn_periodic_loop(
 pub fn start_installed_agent_sandbox(
     config: InstalledAgentSandboxConfig,
 ) -> Result<RunningInstalledAgentSandbox, String> {
+    start_agent_sandbox(config, crate::runner_inventory::DISCOVERY_INTERVAL, false)
+}
+
+/// Runs read-only live inventory against a new sandbox root. The ordinary
+/// user's runtime keeps its normal discovery interval and IPC endpoint.
+pub fn start_inventory_observation_sandbox(
+    install_root: PathBuf,
+    ipc_endpoint: IpcEndpoint,
+    discovery_interval: Duration,
+) -> Result<RunningInstalledAgentSandbox, String> {
+    if fs::read_dir(&install_root)
+        .map_err(|error| error.to_string())?
+        .next()
+        .is_some()
+    {
+        return Err("inventory observation requires a new empty sandbox root".into());
+    }
+    start_agent_sandbox(
+        InstalledAgentSandboxConfig {
+            install_root,
+            ipc_endpoint,
+            multi_runner_backend: None,
+            discovery_report: None,
+            poll_interval: Duration::from_millis(250),
+            enable_periodic_scheduler: true,
+        },
+        discovery_interval,
+        true,
+    )
+}
+
+fn start_agent_sandbox(
+    config: InstalledAgentSandboxConfig,
+    discovery_interval: Duration,
+    inventory_cache: bool,
+) -> Result<RunningInstalledAgentSandbox, String> {
     let state_root = config.install_root.join("agent_state");
     fs::create_dir_all(&state_root).map_err(|error| error.to_string())?;
     let config_path = config.install_root.join("config.json");
@@ -815,6 +880,9 @@ pub fn start_installed_agent_sandbox(
         config.multi_runner_backend,
     )?;
     core.bind_owner_authorization_ledger(&state_root);
+    if inventory_cache {
+        core.bind_inventory_cache(&state_root);
+    }
     if let Some(discovery) = config.discovery_report {
         core.set_runner_discovery(discovery);
     }
@@ -849,6 +917,7 @@ pub fn start_installed_agent_sandbox(
             Arc::clone(&core),
             Arc::clone(&exit),
             config.poll_interval,
+            discovery_interval,
             None,
         ))
     } else {
@@ -908,12 +977,14 @@ pub fn run_agent_with_shutdown_timeout(
         .map_err(|error| AgentRunError::Startup(error.to_string()))?;
     let runner_home = observer.runner_home.as_deref().map(Path::to_path_buf);
     let runner_control_configured = matches!(&reconciler, RuntimeReconciler::Configured(_));
-    let readiness = Arc::new(RuntimeReadiness::from_runner_home(
-        runner_home.as_deref(),
-        runner_control_configured,
-    ));
+    let mut readiness =
+        RuntimeReadiness::from_runner_home(runner_home.as_deref(), runner_control_configured);
+    readiness.desktop_tray_external =
+        !development_controls && desktop_tray_selected(&runtime_state_root);
+    let readiness = Arc::new(readiness);
     let mut core = assemble_installed_core(config_path, observer, reconciler, multi_runner_backend)
         .map_err(AgentRunError::Startup)?;
+    core.bind_inventory_cache(&runtime_state_root);
     core.bind_owner_authorization_ledger(&runtime_state_root);
     if let Some(binding) = runtime_binding {
         core.migrate_v01_binding_if_needed(binding, None)
@@ -948,6 +1019,7 @@ pub fn run_agent_with_shutdown_timeout(
         Arc::clone(&core),
         Arc::clone(&exit),
         Duration::from_secs(1),
+        crate::runner_inventory::DISCOVERY_INTERVAL,
         Some(snapshot_sender),
     );
 
@@ -961,15 +1033,71 @@ pub fn run_agent_with_shutdown_timeout(
         pipe_native_handle,
     );
 
-    let result = run_native_tray_loop(
-        &runtime_state_root,
-        initial_snapshot,
-        snapshot_receiver,
-        Arc::clone(&exit),
-        readiness,
-        development_controls,
-    );
+    let result = if readiness.desktop_tray_external {
+        run_external_tray_loop(
+            &runtime_state_root,
+            &initial_snapshot,
+            snapshot_receiver,
+            &exit,
+        )
+    } else {
+        run_native_tray_loop(
+            &runtime_state_root,
+            initial_snapshot,
+            snapshot_receiver,
+            Arc::clone(&exit),
+            readiness,
+            development_controls,
+        )
+    };
     finish_agent_session(session, result, shutdown_timeout)
+}
+
+fn desktop_tray_selected(root: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+    let path = root.join("desktop-tray.enabled");
+    let expected = b"runnermesh-tauri-tray-v1\n";
+    fs::symlink_metadata(&path).is_ok_and(|metadata| {
+        metadata.is_file()
+            && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+            && metadata.len() == expected.len() as u64
+            && fs::read(path).is_ok_and(|bytes| bytes == expected)
+    })
+}
+
+fn run_external_tray_loop(
+    root: &Path,
+    initial_snapshot: &AgentSnapshot,
+    snapshots: Receiver<AgentSnapshot>,
+    exit: &RuntimeExitState,
+) -> Result<(), String> {
+    write_runtime_evidence(root, initial_snapshot, 0, false)?;
+    write_runtime_stage(root, "runtime-ready")?;
+    let mut preferences = (
+        initial_snapshot.ui_preferences.clone(),
+        initial_snapshot.effective_ui_preferences,
+    );
+    while !exit.requested.load(Ordering::Acquire) {
+        match snapshots.recv_timeout(Duration::from_millis(200)) {
+            Ok(snapshot) => {
+                let next = (
+                    snapshot.ui_preferences.clone(),
+                    snapshot.effective_ui_preferences,
+                );
+                if next != preferences {
+                    write_runtime_evidence(root, &snapshot, 0, false)?;
+                    preferences = next;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err("Agent snapshot producers disconnected".into());
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -1118,6 +1246,12 @@ fn run_native_tray_loop(
         current_snapshot.effective_ui_preferences.theme,
         current_snapshot.ui_preferences.theme != ThemePreference::System,
     )?;
+    let desktop_shortcut = (!development_controls)
+        .then(find_desktop_shortcut)
+        .flatten();
+    if desktop_shortcut.is_some() {
+        native.tray.set_show_menu_on_left_click(false);
+    }
     write_runtime_stage(runtime_state_root, "tray-backend-ready")?;
     readiness.native_tray_ready.store(true, Ordering::Release);
     // UISettings.ColorValuesChanged runs outside the tray ownership boundary.
@@ -1234,10 +1368,31 @@ fn run_native_tray_loop(
             )?;
         }
 
+        while let Ok(event) = TrayIconEvent::receiver().try_recv() {
+            if let TrayIconEvent::Click {
+                id,
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                if id == *native.tray.id() {
+                    if let Some(shortcut) = &desktop_shortcut {
+                        open_desktop(shortcut);
+                    }
+                }
+            }
+        }
         while let Ok(event) = MenuEvent::receiver().try_recv() {
             let Some(action) = native.action(event.id.as_ref()).cloned() else {
                 continue;
             };
+            if action == TrayMenuId::OpenDesktop {
+                if let Some(shortcut) = find_desktop_shortcut().filter(|_| !development_controls) {
+                    open_desktop(&shortcut);
+                }
+                continue;
+            }
             match frontend
                 .activate(&action, &current_snapshot)
                 .map_err(|error| error.to_string())?
@@ -1281,18 +1436,60 @@ fn run_native_tray_loop(
     Ok(())
 }
 
+fn find_desktop_shortcut() -> Option<PathBuf> {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt, ptr};
+    use windows_sys::Win32::{
+        System::Com::CoTaskMemFree,
+        UI::Shell::{FOLDERID_Programs, SHGetKnownFolderPath},
+    };
+    let mut raw = ptr::null_mut();
+    // The shell returns a NUL-terminated path allocated with CoTaskMemAlloc.
+    let result = unsafe { SHGetKnownFolderPath(&FOLDERID_Programs, 0, ptr::null_mut(), &mut raw) };
+    if result < 0 || raw.is_null() {
+        return None;
+    }
+    let directory = unsafe {
+        let length = (0..).take_while(|&index| *raw.add(index) != 0).count();
+        let path = OsString::from_wide(std::slice::from_raw_parts(raw, length));
+        CoTaskMemFree(raw.cast());
+        PathBuf::from(path)
+    };
+    let shortcut = directory.join("RunnerMesh Desktop.lnk");
+    (shortcut.is_file() && !crate::installation::is_reparse_point(&shortcut).unwrap_or(true))
+        .then_some(shortcut)
+}
+
+fn open_desktop(shortcut: &Path) {
+    use std::{os::windows::ffi::OsStrExt, ptr};
+    use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+    let path: Vec<_> = shortcut.as_os_str().encode_wide().chain([0]).collect();
+    // The shortcut is the current user's installed Start Menu entry.
+    unsafe {
+        ShellExecuteW(
+            ptr::null_mut(),
+            ptr::null(),
+            path.as_ptr(),
+            ptr::null(),
+            ptr::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
 fn write_runtime_evidence(
     runtime_state_root: &Path,
     snapshot: &AgentSnapshot,
     tray_refreshes: u64,
     development_controls: bool,
 ) -> Result<(), String> {
+    let native = tray_refreshes > 0;
     let evidence = RuntimeEvidence {
         development_test_runtime: development_controls,
         installed_runtime: !development_controls,
-        native_tray_initialized: true,
-        native_icon_registered: true,
-        native_event_loop_alive: true,
+        desktop_tray_external: !native,
+        native_tray_initialized: native,
+        native_icon_registered: native,
+        native_event_loop_alive: native,
         pipe_server_reachable: true,
         tray_refreshes,
         theme: snapshot.ui_preferences.theme,
@@ -1801,7 +1998,8 @@ fn append_runtime_doctor_checks(
     } else {
         DoctorStatus::Warn
     };
-    let runtime_ready = readiness.native_tray_ready.load(Ordering::Acquire) && probes_ready;
+    let native_tray_ready = readiness.native_tray_ready.load(Ordering::Acquire);
+    let runtime_ready = (native_tray_ready || readiness.desktop_tray_external) && probes_ready;
     let control_status = if readiness.runner_control_configured {
         admission_control_doctor_status(snapshot.admission_control.lifecycle)
     } else {
@@ -1827,13 +2025,17 @@ fn append_runtime_doctor_checks(
     report.checks.extend([
         check("agent-runtime", DoctorStatus::Pass, None),
         check(
-            "native-tray",
-            if readiness.native_tray_ready.load(Ordering::Acquire) {
+            if readiness.desktop_tray_external {
+                "external-desktop-tray"
+            } else {
+                "native-tray"
+            },
+            if native_tray_ready || readiness.desktop_tray_external {
                 DoctorStatus::Pass
             } else {
                 DoctorStatus::Warn
             },
-            (!readiness.native_tray_ready.load(Ordering::Acquire))
+            (!native_tray_ready && !readiness.desktop_tray_external)
                 .then_some("native-tray-starting"),
         ),
         check("local-ipc", DoctorStatus::Pass, None),
@@ -1912,6 +2114,58 @@ mod tests {
         AdmissionLifecycleState, DoctorStatus, HardSafetyState, HostEvidence, HostSnapshot,
         SessionState, TrayIconGlyph,
     };
+
+    #[test]
+    fn periodic_inventory_waits_for_its_first_tick_and_refreshes_without_desktop() {
+        use super::*;
+        let root = std::env::temp_dir().join(format!(
+            "runnermesh-periodic-inventory-{}-{}",
+            std::process::id(),
+            crate::runner_inventory::unix_ms()
+        ));
+        fs::create_dir(&root).unwrap();
+        let cache = root.join("runner-inventory.json");
+        let mut core = assemble_installed_core(
+            root.join("config.json"),
+            RuntimeObserver::new(None, Vec::new()),
+            RuntimeReconciler::Unconfigured(NoRunnerControl),
+            None,
+        )
+        .unwrap();
+        core.bind_inventory_cache(&root);
+        assert!(!cache.exists());
+        let exit = Arc::new(RuntimeExitState::default());
+        let polling = spawn_periodic_loop(
+            Arc::new(Mutex::new(core)),
+            Arc::clone(&exit),
+            Duration::from_millis(20),
+            Duration::from_millis(500),
+            None,
+        );
+        thread::sleep(Duration::from_millis(80));
+        let early = cache.exists();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut first = None;
+        let mut repeated = false;
+        while Instant::now() < deadline && !repeated {
+            if let Some(time) = crate::RunnerInventory::read(&cache)
+                .and_then(|inventory| inventory.scanned_at_unix_ms)
+            {
+                if let Some(first) = first {
+                    repeated = time > first;
+                } else {
+                    first = Some(time);
+                }
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        exit.requested.store(true, Ordering::Release);
+        polling.join().unwrap();
+        assert!(!early);
+        assert!(repeated);
+        fs::remove_file(cache).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
 
     #[test]
     fn deterministic_icons_cover_every_capacity_glyph() {
