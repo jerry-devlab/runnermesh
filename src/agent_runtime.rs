@@ -783,8 +783,16 @@ pub(crate) fn spawn_periodic_loop(
                 if let Some(receiver) = &scan {
                     match mpsc::Receiver::try_recv(receiver) {
                         Ok(result) => {
-                            core.finish_inventory_scan(result);
+                            let outcome = core.finish_inventory_scan(result);
                             scan = None;
+                            if matches!(
+                                outcome,
+                                crate::runner_inventory::InventoryScanOutcome::Superseded
+                            ) {
+                                // A retry or candidate-set change discarded this
+                                // generation; collect again on the next tick.
+                                next_scan = Instant::now();
+                            }
                         }
                         Err(mpsc::TryRecvError::Disconnected) => scan = None,
                         Err(mpsc::TryRecvError::Empty) => {}
@@ -841,12 +849,20 @@ pub fn start_inventory_observation_sandbox(
     ipc_endpoint: IpcEndpoint,
     discovery_interval: Duration,
 ) -> Result<RunningInstalledAgentSandbox, String> {
-    if fs::read_dir(&install_root)
+    let mut entries = fs::read_dir(&install_root)
         .map_err(|error| error.to_string())?
-        .next()
-        .is_some()
-    {
-        return Err("inventory observation requires a new empty sandbox root".into());
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| error.to_string())?;
+    entries.sort_by_key(|entry| entry.file_name());
+    let seed_only = matches!(
+        entries.as_slice(),
+        [entry] if entry.file_name() == *"seed-runner-inventory.json" && entry.path().is_file()
+    );
+    if !entries.is_empty() && !seed_only {
+        return Err(
+            "inventory observation requires a new empty sandbox root or only seed-runner-inventory.json"
+                .into(),
+        );
     }
     start_agent_sandbox(
         InstalledAgentSandboxConfig {
@@ -870,6 +886,12 @@ fn start_agent_sandbox(
     let state_root = config.install_root.join("agent_state");
     fs::create_dir_all(&state_root).map_err(|error| error.to_string())?;
     let config_path = config.install_root.join("config.json");
+    let seed_cache = config.install_root.join("seed-runner-inventory.json");
+    if inventory_cache && seed_cache.is_file() {
+        fs::copy(&seed_cache, state_root.join("runner-inventory.json"))
+            .map_err(|error| error.to_string())?;
+        let _ = fs::remove_file(&seed_cache);
+    }
 
     let observer = RuntimeObserver::new(None, Vec::new());
     let reconciler = RuntimeReconciler::Unconfigured(NoRunnerControl::new());
@@ -2114,6 +2136,51 @@ mod tests {
         AdmissionLifecycleState, DoctorStatus, HardSafetyState, HostEvidence, HostSnapshot,
         SessionState, TrayIconGlyph,
     };
+
+    #[test]
+    fn superseded_inventory_scan_is_rescheduled_on_the_next_tick() {
+        use super::*;
+        use crate::runner_inventory::{
+            InventoryScan, InventoryScanOutcome, ProcessRetryEvidence, RunnerInventory,
+        };
+        use crate::DiscoveryReport;
+        use std::collections::BTreeMap;
+
+        let root = std::env::temp_dir().join(format!(
+            "runnermesh-inventory-reschedule-{}-{}",
+            std::process::id(),
+            crate::runner_inventory::unix_ms()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let mut core = assemble_installed_core(
+            root.join("config.json"),
+            RuntimeObserver::new(None, Vec::new()),
+            RuntimeReconciler::Unconfigured(NoRunnerControl),
+            None,
+        )
+        .unwrap();
+        core.bind_inventory_cache(&root);
+        let input = core.inventory_discovery_input().expect("scan input");
+        core.commit_process_retry_for_test(ProcessRetryEvidence {
+            candidates: 1,
+            verified: 0,
+            reason_counts: BTreeMap::from([("process-state-unverified".into(), 1)]),
+        });
+        let outcome = core.finish_inventory_scan(InventoryScan {
+            generation: input.generation,
+            discovery: DiscoveryReport::empty_ok(),
+            inventory: RunnerInventory::from_report(&DiscoveryReport::empty_ok()),
+        });
+        assert_eq!(outcome, InventoryScanOutcome::Superseded);
+        let retry_generation = core.discovery_generation_for_test();
+        let rescheduled = core.inventory_discovery_input().expect("reschedule input");
+        assert_eq!(rescheduled.generation, retry_generation);
+        assert!(rescheduled
+            .previous
+            .retry_results
+            .contains_key(&crate::InventorySource::Processes));
+        let _ = std::fs::remove_dir_all(root);
+    }
 
     #[test]
     fn periodic_inventory_waits_for_its_first_tick_and_refreshes_without_desktop() {

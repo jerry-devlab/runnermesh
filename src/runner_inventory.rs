@@ -14,7 +14,7 @@ use crate::{
     DiscoveredLifecycle, DiscoveryEnumerationStatus as Status, DiscoveryReport,
 };
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 pub(crate) const DISCOVERY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 const SCHEMA_VERSION: u32 = 1;
 const MAX_CACHE_BYTES: u64 = 2 * 1024 * 1024;
@@ -126,7 +126,7 @@ impl RunnerInventory {
         }
     }
 
-    fn record_full_scan_process_evidence(
+    pub(crate) fn record_full_scan_process_evidence(
         &mut self,
         evidence: ProcessRetryEvidence,
         clean_empty_scan: bool,
@@ -301,6 +301,17 @@ pub(crate) struct InventoryScan {
     pub generation: u64,
     pub discovery: DiscoveryReport,
     pub inventory: RunnerInventory,
+}
+
+/// Settlement of a background full scan against the live Agent generation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum InventoryScanOutcome {
+    /// The scan matched the current generation and replaced inventory.
+    Applied,
+    /// A newer retry or candidate-set change invalidated this result; reschedule.
+    Superseded,
+    /// Discovery override or another non-retryable ignore path.
+    Ignored,
 }
 
 impl InventoryScanInput {
@@ -605,5 +616,166 @@ mod tests {
         assert!(!reloaded.entries[0].candidate.enrollment_eligible);
         fs::remove_file(cache).unwrap();
         fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn unreadable_and_oversized_caches_fail_closed_to_empty_inventory() {
+        let root = std::env::temp_dir().join(format!(
+            "runnermesh-inventory-bad-{}-{}",
+            std::process::id(),
+            unix_ms()
+        ));
+        fs::create_dir(&root).unwrap();
+        let corrupt = root.join("corrupt.json");
+        fs::write(&corrupt, b"{not-json").unwrap();
+        assert!(RunnerInventory::read(&corrupt).is_none());
+
+        let oversized = root.join("oversized.json");
+        fs::write(&oversized, vec![b'x'; (MAX_CACHE_BYTES as usize) + 8]).unwrap();
+        assert!(RunnerInventory::read(&oversized).is_none());
+
+        let wrong_schema = root.join("schema.json");
+        fs::write(
+            &wrong_schema,
+            serde_json::json!({
+                "schema_version": 99,
+                "scanned_at_unix_ms": 1,
+                "service_enumeration": "ok",
+                "session_enumeration": "ok",
+                "process_observation": "ok",
+                "cache_write_failed": false,
+                "entries": [],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(RunnerInventory::read(&wrong_schema).is_none());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn one_of_three_verified_is_partial_with_stable_reason_counts() {
+        let statuses = [
+            InventoryStatus {
+                key: "verified".into(),
+                lifecycle: DiscoveredLifecycle::Listening,
+                checked_at_unix_ms: 1,
+                reason: None,
+                service_state: Some(InventoryServiceState::Running),
+                resources: Vec::new(),
+            },
+            InventoryStatus {
+                key: "unverified".into(),
+                lifecycle: DiscoveredLifecycle::Unknown,
+                checked_at_unix_ms: 1,
+                reason: Some("process-state-unverified".into()),
+                service_state: None,
+                resources: Vec::new(),
+            },
+            InventoryStatus {
+                key: "stale".into(),
+                lifecycle: DiscoveredLifecycle::Unknown,
+                checked_at_unix_ms: 1,
+                reason: Some("inventory-evidence-stale".into()),
+                service_state: None,
+                resources: Vec::new(),
+            },
+        ];
+        let evidence = ProcessRetryEvidence::from_statuses(&statuses);
+        assert_eq!(evidence.candidates, 3);
+        assert_eq!(evidence.verified, 1);
+        assert_eq!(evidence.status(), Status::Incomplete);
+        assert_eq!(evidence.reason_counts["process-state-unverified"], 1);
+        assert_eq!(evidence.reason_counts["inventory-evidence-stale"], 1);
+    }
+
+    #[test]
+    fn missing_resource_samples_stay_distinguishable_from_unknown_lifecycle() {
+        let status = InventoryStatus {
+            key: "listener-only".into(),
+            lifecycle: DiscoveredLifecycle::Listening,
+            checked_at_unix_ms: 1,
+            reason: None,
+            service_state: Some(InventoryServiceState::Running),
+            resources: Vec::new(),
+        };
+        let evidence = ProcessRetryEvidence::from_statuses(std::slice::from_ref(&status));
+        assert_eq!(evidence.verified, 1);
+        assert!(status.resources.is_empty());
+        assert!(status.reason.is_none());
+    }
+
+    #[test]
+    fn ipc_response_samples_cover_completed_partial_unavailable_and_stale() {
+        #[derive(Deserialize)]
+        struct LegacyInventoryView {
+            scanned_at_unix_ms: Option<u64>,
+            service_enumeration: Status,
+            session_enumeration: Status,
+            process_observation: Status,
+            cache_write_failed: bool,
+            entries: Vec<serde_json::Value>,
+        }
+
+        let samples: serde_json::Value =
+            serde_json::from_str(include_str!("../examples/inventory_scan_evidence_ipc.json"))
+                .unwrap();
+        for key in [
+            "legacy_client_inventory_subset",
+            "completed_full_scan",
+            "partial_one_of_three_verified",
+            "unavailable_process_observation",
+            "stale_entries_after_incomplete_rescan",
+        ] {
+            let response = &samples[key];
+            let inventory: RunnerInventory =
+                serde_json::from_value(response["payload"].clone()).unwrap();
+            let encoded =
+                serde_json::to_value(crate::AgentResponse::RunnerInventory(inventory.clone()))
+                    .unwrap();
+            assert_eq!(encoded["type"], "runner-inventory");
+            let legacy: LegacyInventoryView =
+                serde_json::from_value(encoded["payload"].clone()).unwrap();
+            assert_eq!(legacy.scanned_at_unix_ms, inventory.scanned_at_unix_ms);
+            assert_eq!(legacy.service_enumeration, inventory.service_enumeration);
+            assert_eq!(legacy.session_enumeration, inventory.session_enumeration);
+            assert_eq!(legacy.process_observation, inventory.process_observation);
+            assert_eq!(legacy.entries.len(), inventory.entries.len());
+            assert_eq!(legacy.cache_write_failed, inventory.cache_write_failed);
+        }
+
+        let partial: RunnerInventory =
+            serde_json::from_value(samples["partial_one_of_three_verified"]["payload"].clone())
+                .unwrap();
+        let evidence = partial.full_scan_process_evidence.as_ref().unwrap();
+        assert_eq!(evidence.candidates, 3);
+        assert_eq!(evidence.verified, 1);
+        assert_eq!(partial.process_observation, Status::Incomplete);
+        assert!(partial
+            .retry_results
+            .contains_key(&InventorySource::Processes));
+        assert!(partial.entries.iter().any(|entry| entry.stale));
+
+        let statuses: Vec<InventoryStatus> = serde_json::from_value(
+            samples["inventory_statuses_mixed_visibility"]["payload"].clone(),
+        )
+        .unwrap();
+        assert_eq!(statuses.len(), 3);
+        assert_eq!(statuses[0].lifecycle, DiscoveredLifecycle::Listening);
+        assert_eq!(
+            statuses[1].reason.as_deref(),
+            Some("process-state-unverified")
+        );
+        assert_eq!(
+            statuses[2].reason.as_deref(),
+            Some("process-state-unverified")
+        );
+        assert!(statuses[1].resources.is_empty());
+        assert!(!statuses[0].resources.is_empty());
+    }
+
+    #[test]
+    fn discovery_interval_is_fifteen_minutes() {
+        assert_eq!(DISCOVERY_INTERVAL, std::time::Duration::from_secs(15 * 60));
     }
 }
