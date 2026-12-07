@@ -102,6 +102,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         resource_aggregate: None,
         partial_failure: false,
         discovered_candidates: Vec::new(),
+        sealed_handoff: None,
     };
     let reason = ReasonCode::new("isolated-fleet-fixture")?;
     let snapshot = AgentSnapshot {

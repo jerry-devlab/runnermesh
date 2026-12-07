@@ -150,6 +150,11 @@ fn parse_runners_cli(arguments: &[String]) -> Result<CliCommand, CliError> {
             local_runner_key: (*key).to_owned(),
             prepare_only,
         },
+        ["runners", "handoff-release", key, controller_id] => AgentCommand::RunnersHandoffRelease {
+            local_runner_key: (*key).to_owned(),
+            controller_id: (*controller_id).to_owned(),
+            prepare_only,
+        },
         ["runners", "status"] => AgentCommand::RunnersStatus {
             local_runner_key: None,
         },
@@ -267,7 +272,7 @@ impl fmt::Display for CliError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Usage => formatter.write_str(
-                "usage: status [--json] | doctor [--json] | mode <mode> | zen <on|off> | probe <list|enable|disable> | runner status | runners <list|discover|inspect|enroll|enable|disable|reconcile|forget|status> | version",
+                "usage: status [--json] | doctor [--json] | mode <mode> | zen <on|off> | probe <list|enable|disable> | runner status | runners <list|discover|inspect|enroll|enable|disable|reconcile|forget|handoff-release|status> | version",
             ),
             Self::InvalidMode(error) => write!(formatter, "invalid mode: {error}"),
             Self::InvalidProbeId(error) => write!(formatter, "invalid probe ID: {error}"),
@@ -700,6 +705,7 @@ mod tests {
                 enrollment_eligible: true,
                 same_scope_collision: false,
             }],
+            sealed_handoff: None,
         };
 
         // Test runners status --json
@@ -932,6 +938,7 @@ mod tests {
                 enrollment_eligible: true,
                 same_scope_collision: false,
             }],
+            sealed_handoff: None,
         };
         let runners_text = render_runners_text(&report);
         assert!(runners_text.contains("partial_failure=true"));

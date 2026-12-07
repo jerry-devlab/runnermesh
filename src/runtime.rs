@@ -570,6 +570,31 @@ pub enum AgentCommand {
         local_runner_key: String,
         prepare_only: bool,
     },
+    /// Release exclusive control of one enrolled Runner for reversible handoff.
+    RunnersHandoffRelease {
+        local_runner_key: String,
+        controller_id: String,
+        prepare_only: bool,
+    },
+    /// Acquire exclusive control from a sealed handoff ticket.
+    RunnersHandoffAcquire {
+        package: Box<crate::SealedRunnerHandoff>,
+        controller_id: String,
+        prepare_only: bool,
+    },
+    /// Return exclusive control toward the original controller.
+    RunnersHandoffReturn {
+        local_runner_key: String,
+        package: Box<crate::SealedRunnerHandoff>,
+        controller_id: String,
+        prepare_only: bool,
+    },
+    /// Original controller resumes exclusive control from a returning ticket.
+    RunnersHandoffReacquire {
+        package: Box<crate::SealedRunnerHandoff>,
+        controller_id: String,
+        prepare_only: bool,
+    },
     RunnersStatus {
         local_runner_key: Option<String>,
     },
