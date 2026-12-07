@@ -1325,6 +1325,7 @@ mod tests {
             }),
             partial_failure: false,
             discovered_candidates: Vec::new(),
+            sealed_handoff: None,
         };
         let english_snapshot = sample_snapshot();
         let mut chinese_snapshot = sample_snapshot();
@@ -1409,6 +1410,7 @@ mod tests {
             resource_aggregate: None,
             partial_failure: false,
             discovered_candidates: Vec::new(),
+            sealed_handoff: None,
         };
 
         let english_snapshot = sample_snapshot();
@@ -1521,6 +1523,7 @@ mod tests {
             resource_aggregate: None,
             partial_failure: true,
             discovered_candidates: Vec::new(),
+            sealed_handoff: None,
         };
 
         let english_snapshot = sample_snapshot();

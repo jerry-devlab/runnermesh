@@ -2818,6 +2818,10 @@ where
             | AgentCommand::RunnersEnableAll { .. }
             | AgentCommand::RunnersReconcile { .. }
             | AgentCommand::RunnersForget { .. }
+            | AgentCommand::RunnersHandoffRelease { .. }
+            | AgentCommand::RunnersHandoffAcquire { .. }
+            | AgentCommand::RunnersHandoffReturn { .. }
+            | AgentCommand::RunnersHandoffReacquire { .. }
             | AgentCommand::RunnersStatus { .. } => self.handle_runners_command(command),
             AgentCommand::AuthorizeOwnerMutation { request } => {
                 self.handle_authorize_owner_mutation(request)

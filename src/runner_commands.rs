@@ -7,9 +7,11 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    aggregate_runner_memory, DiscoveredLifecycle, DiscoveryEnumerationStatus, DiscoveryReport,
-    EnrollmentState, ReasonCode, RegistryError, RunnerMemorySample, RunnerRecord, RunnerRegistry,
-    RunnerRegistryEditor, RunnerResourceAggregate,
+    acquire_runner_control, aggregate_runner_memory, now_epoch_ms, reacquire_runner_control,
+    release_runner_control, return_runner_control, ControllerId, DiscoveredLifecycle,
+    DiscoveryEnumerationStatus, DiscoveryReport, EnrollmentState, HandoffError, HandoffSafetyGate,
+    ReasonCode, RegistryError, RunnerMemorySample, RunnerRecord, RunnerRegistry,
+    RunnerRegistryEditor, RunnerResourceAggregate, DEFAULT_HANDOFF_TTL_MS,
 };
 
 /// Presentation vocabulary for Tray/CLI. Stable non-localized values.
@@ -79,6 +81,7 @@ impl From<&RunnerRecord> for RunnerRecordView {
 fn presentation_status_for(record: &RunnerRecord) -> RunnerPresentationStatus {
     match record.enrollment_state {
         EnrollmentState::Forgotten => RunnerPresentationStatus::Stopped,
+        EnrollmentState::ReleasedForHandoff => RunnerPresentationStatus::Stopped,
         EnrollmentState::Enrolled if record.desired_enabled => RunnerPresentationStatus::Enabled,
         EnrollmentState::Enrolled => RunnerPresentationStatus::Disabled,
     }
@@ -116,6 +119,9 @@ pub struct RunnerCommandReport {
     /// Optional privacy-safe discovery rows (present on discover responses).
     #[serde(default)]
     pub discovered_candidates: Vec<DiscoveredCandidateView>,
+    /// Optional sealed handoff ticket produced by release/return.
+    #[serde(default)]
+    pub sealed_handoff: Option<Box<crate::SealedRunnerHandoff>>,
 }
 
 impl RunnerCommandReport {
@@ -145,7 +151,13 @@ impl RunnerCommandReport {
             resource_aggregate: None,
             partial_failure: false,
             discovered_candidates: Vec::new(),
+            sealed_handoff: None,
         }
+    }
+
+    pub fn with_sealed_handoff(mut self, package: crate::SealedRunnerHandoff) -> Self {
+        self.sealed_handoff = Some(Box::new(package));
+        self
     }
 
     /// Attaches synthetic/timestamped resource samples for presentation.
@@ -281,6 +293,7 @@ pub fn handle_runners_command(
                     .iter()
                     .map(discovered_candidate_view)
                     .collect(),
+                sealed_handoff: None,
             })
         }
         crate::AgentCommand::RunnersInspect { local_runner_key } => {
@@ -306,6 +319,7 @@ pub fn handle_runners_command(
                 resource_aggregate: None,
                 partial_failure: false,
                 discovered_candidates: Vec::new(),
+                sealed_handoff: None,
             })
         }
         crate::AgentCommand::RunnersStatus { local_runner_key } => {
@@ -333,6 +347,7 @@ pub fn handle_runners_command(
                 resource_aggregate: None,
                 partial_failure: false,
                 discovered_candidates: Vec::new(),
+                sealed_handoff: None,
             })
         }
         crate::AgentCommand::RunnersEnroll {
@@ -553,7 +568,190 @@ pub fn handle_runners_command(
                 0,
             ))
         }
+        crate::AgentCommand::RunnersHandoffRelease {
+            local_runner_key,
+            controller_id,
+            prepare_only,
+        } => {
+            let caller = ControllerId::new(controller_id.clone()).map_err(handoff_to_registry)?;
+            if *prepare_only {
+                let _ = editor
+                    .registry()
+                    .get(local_runner_key)
+                    .ok_or(RegistryError::NotFound)?;
+                return Ok(RunnerCommandReport::from_registry(
+                    editor.registry(),
+                    false,
+                    true,
+                    false,
+                    Some(static_reason("runners-handoff-release-prepared")),
+                    vec![local_runner_key.clone()],
+                    0,
+                ));
+            }
+            let package = release_runner_control(
+                editor,
+                local_runner_key,
+                &caller,
+                HandoffSafetyGate {
+                    worker_busy: false,
+                    identity_verified: true,
+                },
+                now_epoch_ms(),
+                DEFAULT_HANDOFF_TTL_MS,
+            )
+            .map_err(handoff_to_registry)?;
+            Ok(RunnerCommandReport::from_registry(
+                editor.registry(),
+                false,
+                false,
+                true,
+                Some(static_reason("runners-handoff-released")),
+                vec![local_runner_key.clone()],
+                0,
+            )
+            .with_sealed_handoff(package))
+        }
+        crate::AgentCommand::RunnersHandoffAcquire {
+            package,
+            controller_id,
+            prepare_only,
+        } => {
+            let caller = ControllerId::new(controller_id.clone()).map_err(handoff_to_registry)?;
+            let key = package.enrollment.local_runner_key.clone();
+            if *prepare_only {
+                return Ok(RunnerCommandReport::from_registry(
+                    editor.registry(),
+                    false,
+                    true,
+                    false,
+                    Some(static_reason("runners-handoff-acquire-prepared")),
+                    vec![key],
+                    0,
+                ));
+            }
+            let acquired = acquire_runner_control(editor, package.as_ref(), &caller, now_epoch_ms())
+                .map_err(handoff_to_registry)?;
+            Ok(RunnerCommandReport::from_registry(
+                editor.registry(),
+                false,
+                false,
+                true,
+                Some(static_reason("runners-handoff-acquired")),
+                vec![key],
+                0,
+            )
+            .with_sealed_handoff(acquired))
+        }
+        crate::AgentCommand::RunnersHandoffReturn {
+            local_runner_key,
+            package,
+            controller_id,
+            prepare_only,
+        } => {
+            let caller = ControllerId::new(controller_id.clone()).map_err(handoff_to_registry)?;
+            if *prepare_only {
+                let _ = editor
+                    .registry()
+                    .get(local_runner_key)
+                    .ok_or(RegistryError::NotFound)?;
+                return Ok(RunnerCommandReport::from_registry(
+                    editor.registry(),
+                    false,
+                    true,
+                    false,
+                    Some(static_reason("runners-handoff-return-prepared")),
+                    vec![local_runner_key.clone()],
+                    0,
+                ));
+            }
+            let returning = return_runner_control(
+                editor,
+                local_runner_key,
+                package.as_ref(),
+                &caller,
+                HandoffSafetyGate {
+                    worker_busy: false,
+                    identity_verified: true,
+                },
+                now_epoch_ms(),
+                DEFAULT_HANDOFF_TTL_MS,
+            )
+            .map_err(handoff_to_registry)?;
+            Ok(RunnerCommandReport::from_registry(
+                editor.registry(),
+                false,
+                false,
+                true,
+                Some(static_reason("runners-handoff-returning")),
+                vec![local_runner_key.clone()],
+                0,
+            )
+            .with_sealed_handoff(returning))
+        }
+        crate::AgentCommand::RunnersHandoffReacquire {
+            package,
+            controller_id,
+            prepare_only,
+        } => {
+            let caller = ControllerId::new(controller_id.clone()).map_err(handoff_to_registry)?;
+            let key = package.enrollment.local_runner_key.clone();
+            if *prepare_only {
+                return Ok(RunnerCommandReport::from_registry(
+                    editor.registry(),
+                    false,
+                    true,
+                    false,
+                    Some(static_reason("runners-handoff-reacquire-prepared")),
+                    vec![key],
+                    0,
+                ));
+            }
+            let returned =
+                reacquire_runner_control(editor, package.as_ref(), &caller, now_epoch_ms())
+                    .map_err(handoff_to_registry)?;
+            Ok(RunnerCommandReport::from_registry(
+                editor.registry(),
+                false,
+                false,
+                true,
+                Some(static_reason("runners-handoff-returned")),
+                vec![key],
+                0,
+            )
+            .with_sealed_handoff(returned))
+        }
         _ => Err(RegistryError::InvalidRecord("not a runners command")),
+    }
+}
+
+fn handoff_to_registry(error: HandoffError) -> RegistryError {
+    match error {
+        HandoffError::Registry(error) => error,
+        HandoffError::InvalidControllerId => {
+            RegistryError::InvalidRecord("invalid handoff controller id")
+        }
+        HandoffError::NotHeldByCaller => RegistryError::InvalidRecord("runner not held by caller"),
+        HandoffError::AlreadyReleased => {
+            RegistryError::InvalidRecord("runner already released for handoff")
+        }
+        HandoffError::NotReleased => RegistryError::InvalidRecord("runner is not released"),
+        HandoffError::TicketMismatch => RegistryError::InvalidRecord("handoff ticket mismatch"),
+        HandoffError::FingerprintMismatch => {
+            RegistryError::InvalidRecord("handoff fingerprint mismatch")
+        }
+        HandoffError::IdentityDrift => RegistryError::InvalidRecord("handoff identity drift"),
+        HandoffError::TicketExpired => RegistryError::InvalidRecord("handoff ticket expired"),
+        HandoffError::TicketConsumed => RegistryError::InvalidRecord("handoff ticket consumed"),
+        HandoffError::StaleAuthority => RegistryError::InvalidRecord("stale handoff authority"),
+        HandoffError::BusyPreserved => RegistryError::InvalidRecord("handoff refused while busy"),
+        HandoffError::PersistenceRequired => {
+            RegistryError::InvalidRecord("handoff persistence required")
+        }
+        HandoffError::InvalidPackage => RegistryError::InvalidRecord("invalid handoff package"),
+        HandoffError::SiblingIsolation => {
+            RegistryError::InvalidRecord("handoff sibling isolation violation")
+        }
     }
 }
 

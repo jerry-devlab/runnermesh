@@ -32,6 +32,7 @@ pub use runner_inventory::{
     InventoryEntry, InventoryResource, InventoryRetryResult, InventoryServiceState,
     InventorySource, InventoryStatus, ProcessRetryEvidence, RunnerInventory,
 };
+mod runner_handoff;
 mod runner_observer;
 mod runner_reconcile;
 mod runner_registry;
@@ -169,6 +170,12 @@ pub use runner_discovery::{
     SessionCandidateFact, SessionDiscoverySource, SyntheticServiceDiscoverySource,
     SyntheticSessionDiscoverySource, SyntheticUnsupportedDiscoverySource, UnsupportedCandidateFact,
     UnsupportedDiscoverySource, RUNNER_DISCOVERY_SCHEMA_VERSION,
+};
+pub use runner_handoff::{
+    acquire_runner_control, now_epoch_ms, reacquire_runner_control, release_runner_control,
+    return_runner_control, ControllerId, HandoffError, HandoffPhase, HandoffSafetyGate,
+    SealedRunnerEnrollment, SealedRunnerHandoff, DEFAULT_HANDOFF_TTL_MS,
+    RUNNER_HANDOFF_SCHEMA_VERSION,
 };
 pub use runner_observer::{
     current_user_owns_path, paths_have_matching_owner, verify_path_and_ancestor_ownership,

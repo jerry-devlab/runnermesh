@@ -29,6 +29,8 @@ pub enum EnrollmentState {
     Enrolled,
     /// Record retained after operator forget without unregistering the official runner.
     Forgotten,
+    /// Control released for reversible handoff; enrollment identity and intent retained.
+    ReleasedForHandoff,
 }
 
 /// Persisted backend binding. Control execution remains out of scope for LRM-02.
@@ -521,8 +523,14 @@ impl RunnerRegistryEditor {
             .registry
             .get_mut(local_runner_key)
             .ok_or(RegistryError::NotFound)?;
-        if record.enrollment_state != EnrollmentState::Enrolled {
-            return Err(RegistryError::Forgotten);
+        match record.enrollment_state {
+            EnrollmentState::Enrolled => {}
+            EnrollmentState::Forgotten => return Err(RegistryError::Forgotten),
+            EnrollmentState::ReleasedForHandoff => {
+                return Err(RegistryError::InvalidRecord(
+                    "runner control is released for handoff",
+                ))
+            }
         }
         record.desired_enabled = desired_enabled;
         self.registry
@@ -538,6 +546,67 @@ impl RunnerRegistryEditor {
         record.enrollment_state = EnrollmentState::Forgotten;
         record.desired_enabled = false;
         record.managed_admission = false;
+        self.registry
+            .get(local_runner_key)
+            .ok_or(RegistryError::NotFound)
+    }
+
+    /// Marks an enrolled record as released for handoff without clearing intent.
+    pub fn release_for_handoff(
+        &mut self,
+        local_runner_key: &str,
+    ) -> Result<&RunnerRecord, RegistryError> {
+        let record = self
+            .registry
+            .get_mut(local_runner_key)
+            .ok_or(RegistryError::NotFound)?;
+        match record.enrollment_state {
+            EnrollmentState::Enrolled => {}
+            EnrollmentState::Forgotten => return Err(RegistryError::Forgotten),
+            EnrollmentState::ReleasedForHandoff => {
+                return Err(RegistryError::InvalidRecord(
+                    "runner is already released for handoff",
+                ))
+            }
+        }
+        record.enrollment_state = EnrollmentState::ReleasedForHandoff;
+        self.registry
+            .get(local_runner_key)
+            .ok_or(RegistryError::NotFound)
+    }
+
+    /// Inserts a sealed handoff enrollment into an empty key slot on this controller.
+    pub fn insert_handoff_record(&mut self, record: RunnerRecord) -> Result<(), RegistryError> {
+        if record.enrollment_state != EnrollmentState::Enrolled {
+            return Err(RegistryError::InvalidRecord(
+                "handoff insert requires enrolled state",
+            ));
+        }
+        self.insert_record(record)
+    }
+
+    /// Restores a released local stub to enrolled using sealed enrollment intent.
+    pub fn resume_from_handoff(
+        &mut self,
+        local_runner_key: &str,
+        desired_enabled: bool,
+        managed_admission: bool,
+        credential_ref: Option<CredentialReference>,
+    ) -> Result<&RunnerRecord, RegistryError> {
+        let record = self
+            .registry
+            .get_mut(local_runner_key)
+            .ok_or(RegistryError::NotFound)?;
+        if record.enrollment_state != EnrollmentState::ReleasedForHandoff {
+            return Err(RegistryError::InvalidRecord(
+                "runner is not released for handoff",
+            ));
+        }
+        record.desired_enabled = desired_enabled;
+        record.managed_admission = managed_admission;
+        record.credential_ref = credential_ref;
+        record.enrollment_state = EnrollmentState::Enrolled;
+        validate_registry(&self.registry)?;
         self.registry
             .get(local_runner_key)
             .ok_or(RegistryError::NotFound)
