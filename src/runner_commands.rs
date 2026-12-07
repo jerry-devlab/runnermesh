@@ -27,6 +27,28 @@ pub enum RunnerPresentationStatus {
     Refused,
 }
 
+/// Independent read-only observation facets for one Runner.
+///
+/// SCM, Listener, Worker, remote admission, and control readiness stay
+/// separate. A missing sample is distinct from zero; a running SCM service is
+/// distinct from a verified Listener.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunnerObservationEvidence {
+    #[serde(default)]
+    pub scm_state: Option<DiscoveredLifecycle>,
+    #[serde(default)]
+    pub listener_state: Option<DiscoveredLifecycle>,
+    pub worker_present: bool,
+    pub ownership_verified: bool,
+    #[serde(default)]
+    pub selector_present: Option<bool>,
+    pub selector_observation_unknown: bool,
+    #[serde(default)]
+    pub reason_code: Option<ReasonCode>,
+    pub observed_at_unix_ms: u64,
+}
+
 /// Stable machine-facing summary of one registry record for IPC/CLI JSON.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -48,6 +70,9 @@ pub struct RunnerRecordView {
     pub item_applied: Option<bool>,
     #[serde(default)]
     pub item_reason_code: Option<ReasonCode>,
+    /// Separated observation facets for Desktop/CLI/tray consumers.
+    #[serde(default)]
+    pub observation: Option<RunnerObservationEvidence>,
 }
 
 fn default_presentation_status() -> RunnerPresentationStatus {
@@ -74,6 +99,7 @@ impl From<&RunnerRecord> for RunnerRecordView {
             resource_samples: Vec::new(),
             item_applied: None,
             item_reason_code: None,
+            observation: None,
         }
     }
 }

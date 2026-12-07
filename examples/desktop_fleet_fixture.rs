@@ -87,6 +87,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 resource_samples: Vec::new(),
                 item_applied: None,
                 item_reason_code: None,
+                observation: None,
             }
         })
         .collect::<Vec<_>>();
