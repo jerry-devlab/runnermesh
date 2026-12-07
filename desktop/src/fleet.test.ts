@@ -1,9 +1,9 @@
-import { fleetBucket } from './fleet'
+import { fleetBucket, fleetOverview } from './fleet'
 import type { InventoryStatus, Runner } from './bridge'
 
-function runner(status: string, desired = true): Runner {
+function runner(status: string, desired = true, key = 'key-a'): Runner {
   return {
-    local_runner_key: 'key-a',
+    local_runner_key: key,
     expected_runner_name: 'fixture',
     runner_id: 1,
     desired_enabled: desired,
@@ -26,9 +26,9 @@ function runner(status: string, desired = true): Runner {
   }
 }
 
-function listeningService(): InventoryStatus {
+function listeningService(key = 'key-a'): InventoryStatus {
   return {
-    key: 'key-a',
+    key,
     lifecycle: 'listening',
     checked_at_unix_ms: 1,
     reason: null,
@@ -55,6 +55,33 @@ for (const [status, expected] of cases) {
 const stopped = fleetBucket(runner('STOPPED', false), undefined)
 if (stopped !== 'stopped') {
   throw new Error(`fleetBucket(STOPPED, disabled) => ${stopped}`)
+}
+
+const statusCycle = ['ENABLED', 'BUSY', 'DRAINING', 'STOPPED', 'REFUSED', 'UNKNOWN'] as const
+for (const count of [0, 1, 32, 64] as const) {
+  const started = performance.now()
+  const records = Array.from({ length: count }, (_, index) => {
+    const status = statusCycle[index % statusCycle.length]
+    const desired = status !== 'STOPPED'
+    return runner(status, desired, `fleet-key-${String(index + 1).padStart(2, '0')}`)
+  })
+  const services = records
+    .filter((row) => row.presentation_status === 'UNKNOWN' || row.presentation_status === 'REFUSED')
+    .map((row) => listeningService(row.local_runner_key))
+  const overview = fleetOverview(records, services, 1)
+  if (overview.fleet.length !== count) {
+    throw new Error(`fleetOverview(${count}) length ${overview.fleet.length}`)
+  }
+  const unknownOrRefused = overview.fleet.filter((row) =>
+    row.runner.presentation_status === 'UNKNOWN' || row.runner.presentation_status === 'REFUSED')
+  if (unknownOrRefused.some((row) => row.bucket !== 'attention')) {
+    throw new Error(`fleetOverview(${count}) leaked inventory Listening over Unknown/Refused`)
+  }
+  const elapsed = performance.now() - started
+  if (elapsed > 50) {
+    throw new Error(`fleetOverview(${count}) took ${elapsed.toFixed(1)}ms (>50ms budget)`)
+  }
+  console.log(`fleetOverview(${count}) ok in ${elapsed.toFixed(2)}ms`)
 }
 
 console.log('fleetBucket authoritative status cases passed')
