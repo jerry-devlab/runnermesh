@@ -27,11 +27,12 @@ const MANIFEST_NAME: &str = "PACKAGE-MANIFEST.json";
 const CHECKSUMS_NAME: &str = "SHA256SUMS";
 const MAX_PACKAGE_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_MEMBER_BYTES: u64 = 64 * 1024 * 1024;
-const RUNTIME_NAMES: [&str; 3] = [
+const CORE_RUNTIME_NAMES: [&str; 3] = [
     "runnermesh.exe",
     "runnermesh-agent.exe",
     "runnermesh-agent.manifest",
 ];
+const DESKTOP_RUNTIME_NAME: &str = "runnermesh-desktop.exe";
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -50,6 +51,8 @@ pub struct PackageInput {
     pub cli_binary: PathBuf,
     pub agent_binary: PathBuf,
     pub agent_manifest: PathBuf,
+    /// When set, the archive is an LRM paired RC that also carries Desktop.
+    pub desktop_binary: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -102,6 +105,12 @@ impl PackageVerifier {
             "runnermesh-agent.manifest".to_owned(),
             read_required_file(&input.agent_manifest)?,
         );
+        if let Some(desktop) = &input.desktop_binary {
+            contents.insert(
+                DESKTOP_RUNTIME_NAME.to_owned(),
+                read_required_file(desktop)?,
+            );
+        }
         let files = contents
             .iter()
             .map(|(name, bytes)| (name.clone(), sha256_bytes(bytes)))
@@ -178,7 +187,8 @@ impl PackageVerifier {
         contents: &BTreeMap<String, Vec<u8>>,
     ) -> Result<PackageManifest, PackageError> {
         let names = contents.keys().cloned().collect::<BTreeSet<_>>();
-        let expected = expected_package_names();
+        let runtime = runtime_names_from_package(&names)?;
+        let expected = expected_package_names_for(&runtime);
         if names != expected {
             return Err(PackageError::UnexpectedArchiveContents);
         }
@@ -194,8 +204,7 @@ impl PackageVerifier {
             ));
         }
         validate_provenance(&manifest.provenance)?;
-        let expected_runtime = RUNTIME_NAMES.into_iter().map(str::to_owned).collect();
-        if manifest.files.keys().cloned().collect::<BTreeSet<_>>() != expected_runtime {
+        if manifest.files.keys().cloned().collect::<BTreeSet<_>>() != runtime {
             return Err(PackageError::MalformedManifest(
                 "content manifest must cover the exact runtime payload".to_owned(),
             ));
@@ -308,7 +317,7 @@ fn extract_verified_runtime(
     ));
     fs::create_dir(&staging).map_err(PackageError::io)?;
     let result = (|| {
-        for name in RUNTIME_NAMES {
+        for name in verified.manifest.files.keys() {
             let path = staging.join(name);
             if path.parent() != Some(staging.as_path()) {
                 return Err(PackageError::UnexpectedArchiveContents);
@@ -596,12 +605,36 @@ fn validate_hash(value: &str) -> Result<(), PackageError> {
     Ok(())
 }
 
-fn expected_package_names() -> BTreeSet<String> {
-    [MANIFEST_NAME, CHECKSUMS_NAME]
-        .into_iter()
-        .chain(RUNTIME_NAMES)
-        .map(str::to_owned)
-        .collect()
+fn core_runtime_names() -> BTreeSet<String> {
+    CORE_RUNTIME_NAMES.into_iter().map(str::to_owned).collect()
+}
+
+fn paired_runtime_names() -> BTreeSet<String> {
+    let mut names = core_runtime_names();
+    names.insert(DESKTOP_RUNTIME_NAME.to_owned());
+    names
+}
+
+fn runtime_names_from_package(
+    package_names: &BTreeSet<String>,
+) -> Result<BTreeSet<String>, PackageError> {
+    let without_meta = package_names
+        .iter()
+        .filter(|name| *name != MANIFEST_NAME && *name != CHECKSUMS_NAME)
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    if without_meta == core_runtime_names() || without_meta == paired_runtime_names() {
+        Ok(without_meta)
+    } else {
+        Err(PackageError::UnexpectedArchiveContents)
+    }
+}
+
+fn expected_package_names_for(runtime: &BTreeSet<String>) -> BTreeSet<String> {
+    let mut names = runtime.clone();
+    names.insert(MANIFEST_NAME.to_owned());
+    names.insert(CHECKSUMS_NAME.to_owned());
+    names
 }
 
 /// Checksums cover every meaningful package member except the checksum file
@@ -631,12 +664,19 @@ fn verify_checksum_file(
             ));
         }
     }
-    let expected = [MANIFEST_NAME]
-        .into_iter()
-        .chain(RUNTIME_NAMES)
-        .map(str::to_owned)
-        .collect::<BTreeSet<_>>();
-    if observed.keys().cloned().collect::<BTreeSet<_>>() != expected {
+    let observed_names = observed.keys().cloned().collect::<BTreeSet<_>>();
+    // SHA256SUMS covers every member except itself.
+    let expected_core = {
+        let mut names = core_runtime_names();
+        names.insert(MANIFEST_NAME.to_owned());
+        names
+    };
+    let expected_paired = {
+        let mut names = paired_runtime_names();
+        names.insert(MANIFEST_NAME.to_owned());
+        names
+    };
+    if observed_names != expected_core && observed_names != expected_paired {
         return Err(PackageError::MalformedManifest(
             "SHA256SUMS coverage differs from package".to_owned(),
         ));
@@ -737,7 +777,7 @@ mod tests {
 
     use zip::{write::SimpleFileOptions, ZipWriter};
 
-    use super::{PackageError, RUNTIME_NAMES, WINDOWS_X64_TARGET};
+    use super::{PackageError, CORE_RUNTIME_NAMES, DESKTOP_RUNTIME_NAME, WINDOWS_X64_TARGET};
     use crate::{
         payload_sha256, AutostartEntry, HealthObservation, Installation, PackageDoctor,
         PackageInput, PackageProvenance, PackageVerifier, ProductizationCheckStatus,
@@ -781,11 +821,40 @@ mod tests {
             cli_binary: source.join("runnermesh.exe"),
             agent_binary: source.join("runnermesh-agent.exe"),
             agent_manifest: source.join("runnermesh-agent.manifest"),
+            desktop_binary: None,
         }
+    }
+
+    fn paired_candidate(root: &Path, version: &str, marker: &str) -> PackageInput {
+        let mut input = candidate(root, version, marker);
+        let desktop = input
+            .cli_binary
+            .parent()
+            .expect("source dir")
+            .join(DESKTOP_RUNTIME_NAME);
+        fs::write(&desktop, format!("desktop-{marker}")).unwrap();
+        input.desktop_binary = Some(desktop);
+        input
     }
 
     fn archive_entries(archive: &Path) -> BTreeMap<String, Vec<u8>> {
         super::read_verified_archive(archive).unwrap().contents
+    }
+
+    #[test]
+    fn paired_desktop_member_creates_verifies_and_extracts() {
+        let root = root("paired");
+        let input = paired_candidate(&root, "0.2.0-rc.2", "desk");
+        let receipt = PackageVerifier::create(&input, &root.join("archives")).unwrap();
+        assert!(receipt.manifest.files.contains_key(DESKTOP_RUNTIME_NAME));
+        assert_eq!(
+            PackageVerifier::verify(&receipt.archive).unwrap(),
+            receipt.manifest
+        );
+        let extracted = root.join("paired-extraction");
+        PackageVerifier::extract_runtime(&receipt.archive, &extracted).unwrap();
+        assert!(extracted.join(DESKTOP_RUNTIME_NAME).is_file());
+        assert!(extracted.join("runnermesh-agent.exe").is_file());
     }
 
     #[test]
@@ -1011,7 +1080,7 @@ mod tests {
         ));
 
         let mut missing = archive_entries(&receipt.archive);
-        missing.remove(RUNTIME_NAMES[0]);
+        missing.remove(CORE_RUNTIME_NAMES[0]);
         let path = root.join("missing.zip");
         super::write_zip(&path, &missing).unwrap();
         assert_eq!(

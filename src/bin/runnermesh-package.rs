@@ -107,29 +107,21 @@ fn run(arguments: &[OsString]) -> Result<Value, String> {
         [command, output, version, commit, channel, cli, agent, manifest]
             if command == "create" =>
         {
-            PackageVerifier::create(
-                &PackageInput {
-                    provenance: PackageProvenance {
-                        version: token(version, "version")?,
-                        commit: token(commit, "commit")?,
-                        channel: token(channel, "channel")?,
-                        target: WINDOWS_X64_TARGET.to_owned(),
-                    },
-                    cli_binary: PathBuf::from(cli),
-                    agent_binary: PathBuf::from(agent),
-                    agent_manifest: PathBuf::from(manifest),
-                },
-                &PathBuf::from(output),
+            create_package(output, version, commit, channel, cli, agent, manifest, None)
+        }
+        [command, output, version, commit, channel, cli, agent, manifest, desktop]
+            if command == "create" =>
+        {
+            create_package(
+                output,
+                version,
+                commit,
+                channel,
+                cli,
+                agent,
+                manifest,
+                Some(desktop),
             )
-            .map(|receipt| {
-                json!({
-                    "result": "created",
-                    "archive": receipt.archive,
-                    "archive_sha256": receipt.archive_sha256,
-                    "provenance": receipt.manifest.provenance,
-                })
-            })
-            .map_err(|error| error.to_string())
         }
         _ => Err(usage().to_owned()),
     }
@@ -480,8 +472,46 @@ fn sha256_bytes(bytes: &[u8]) -> String {
     format!("{:x}", hasher.finalize())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn create_package(
+    output: &OsStr,
+    version: &OsStr,
+    commit: &OsStr,
+    channel: &OsStr,
+    cli: &OsStr,
+    agent: &OsStr,
+    manifest: &OsStr,
+    desktop: Option<&OsStr>,
+) -> Result<Value, String> {
+    PackageVerifier::create(
+        &PackageInput {
+            provenance: PackageProvenance {
+                version: token(version, "version")?,
+                commit: token(commit, "commit")?,
+                channel: token(channel, "channel")?,
+                target: WINDOWS_X64_TARGET.to_owned(),
+            },
+            cli_binary: PathBuf::from(cli),
+            agent_binary: PathBuf::from(agent),
+            agent_manifest: PathBuf::from(manifest),
+            desktop_binary: desktop.map(PathBuf::from),
+        },
+        &PathBuf::from(output),
+    )
+    .map(|receipt| {
+        json!({
+            "result": "created",
+            "archive": receipt.archive,
+            "archive_sha256": receipt.archive_sha256,
+            "provenance": receipt.manifest.provenance,
+            "members": receipt.manifest.files.keys().cloned().collect::<Vec<_>>(),
+        })
+    })
+    .map_err(|error| error.to_string())
+}
+
 fn usage() -> &'static str {
-    "usage: runnermesh-package identity | create <absolute-output-dir> <version> <exact-40-hex-commit> <channel> <absolute-runnermesh.exe> <absolute-runnermesh-agent.exe> <absolute-runnermesh-agent.manifest> | verify <absolute-archive> | extract <absolute-archive> <new-absolute-sandbox-directory> | install <absolute-archive> <accepted-archive-sha256> <new-absolute-staging-directory> <absolute-install-root> | bind <absolute-install-root> <absolute-binding-json> <accepted-binding-sha256> | autostart <enable|disable> <absolute-install-root> | owner-issue (private JSON stdin and stdout) | owner-submit <absolute-archive> <accepted-archive-sha256> <absolute-install-root> (private voucher stdin) | stop-after-drain | uninstall <absolute-install-root>"
+    "usage: runnermesh-package identity | create <absolute-output-dir> <version> <exact-40-hex-commit> <channel> <absolute-runnermesh.exe> <absolute-runnermesh-agent.exe> <absolute-runnermesh-agent.manifest> [absolute-runnermesh-desktop.exe] | verify <absolute-archive> | extract <absolute-archive> <new-absolute-sandbox-directory> | install <absolute-archive> <accepted-archive-sha256> <new-absolute-staging-directory> <absolute-install-root> | bind <absolute-install-root> <absolute-binding-json> <accepted-binding-sha256> | autostart <enable|disable> <absolute-install-root> | owner-issue (private JSON stdin and stdout) | owner-submit <absolute-archive> <accepted-archive-sha256> <absolute-install-root> (private voucher stdin) | stop-after-drain | uninstall <absolute-install-root>"
 }
 
 #[cfg(test)]
