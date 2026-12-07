@@ -3499,11 +3499,9 @@ fn service_snapshot_from_scm_config(
     }
 }
 
-/// Derives the service lifecycle state from low-level SCM service process and discovery observation.
-///
-/// Shared across production SCM query path and regression verification tests to ensure
-/// synthetic tests do not hand-code `Busy` or `Unknown` states without connecting through
-/// actual process observation facts.
+/// True when the SCM image path is an official Actions Runner service/listener/worker binary.
+/// Used only on the Windows SCM query path to gate process-evidence overlays.
+#[cfg(windows)]
 fn is_actions_runner_service_image(image_path: &str) -> bool {
     Path::new(image_path)
         .file_name()
