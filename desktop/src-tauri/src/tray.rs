@@ -582,9 +582,14 @@ mod placement_tests {
 }
 
 fn icon_state(row: &RunnerRecordView, service: Option<&InventoryStatus>) -> IconState {
+    // Authoritative RunnersStatus presentation wins over inventory when the
+    // control plane reports Unknown/Refused/Draining/Busy.
     match row.presentation_status {
         RunnerPresentationStatus::Draining => return IconState::Draining,
-        RunnerPresentationStatus::Refused => return IconState::Attention,
+        RunnerPresentationStatus::Refused | RunnerPresentationStatus::Unknown => {
+            return IconState::Attention;
+        }
+        RunnerPresentationStatus::Busy => return IconState::Busy,
         _ => {}
     }
     if let Some(service) =

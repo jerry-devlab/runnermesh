@@ -29,18 +29,30 @@ export type ResourceSample = {
   confidence: string
 }
 
+export type RunnerObservation = {
+  scm_state?: string | null
+  listener_state?: string | null
+  worker_present: boolean
+  ownership_verified: boolean
+  selector_present?: boolean | null
+  selector_observation_unknown: boolean
+  reason_code?: string | null
+  observed_at_unix_ms: number
+}
+
 export type Runner = {
   local_runner_key: string
   expected_runner_name: string
   runner_id: number
   desired_enabled: boolean
-  enrollment_state: 'enrolled' | 'forgotten'
+  enrollment_state: 'enrolled' | 'forgotten' | 'released-for-handoff'
   managed_admission: boolean
   backend_kind: string
   presentation_status: string
   resource_samples: ResourceSample[]
   item_applied: boolean | null
   item_reason_code: string | null
+  observation?: RunnerObservation | null
 }
 
 export type Candidate = {
