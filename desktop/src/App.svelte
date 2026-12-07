@@ -226,6 +226,10 @@
   }
 
   function runnerState(item: Runner) {
+    if (item.presentation_status === 'UNKNOWN' || item.presentation_status === 'REFUSED'
+      || item.presentation_status === 'DRAINING' || item.presentation_status === 'BUSY') {
+      return item.presentation_status
+    }
     return currentService(item)?.lifecycle.toUpperCase() ?? item.presentation_status
   }
 
@@ -234,6 +238,14 @@
   }
 
   function runnerLabel(item: Runner) {
+    if (item.presentation_status === 'UNKNOWN') {
+      const reason = item.observation?.reason_code ?? item.item_reason_code
+      return reason ? `状态未知 · ${reason}` : format(item.presentation_status)
+    }
+    if (item.presentation_status === 'REFUSED' || item.presentation_status === 'DRAINING'
+      || item.presentation_status === 'BUSY') {
+      return format(item.presentation_status)
+    }
     const observation = currentService(item)
     return observation ? lifeNames[observation.lifecycle] : format(item.presentation_status)
   }
@@ -569,7 +581,7 @@
       <div class="split"><section class="card"><header class="card-head"><h2>Agent 连接</h2></header><div class="detail"><p>{connected ? '本机命名管道已连接' : '等待 Agent 连接'}</p>{#if snapshot}<dl class="facts">{#each snapshot.links as link}<div><dt>{link.kind}</dt><dd>{link.state}{link.reason_code ? ` · ${link.reason_code}` : ''}</dd></div>{/each}</dl>{/if}</div></section><section class="card"><header class="card-head"><h2>诊断结果</h2></header><div class="detail">{#if doctor}<dl class="facts">{#each doctor.checks as check}<div><dt>{check.id}</dt><dd>{check.status}{check.reason_code ? ` · ${check.reason_code}` : ''}</dd></div>{/each}</dl>{:else}<p class="muted">运行诊断以读取结果。</p>{/if}</div></section></div>
     {:else}
       <header class="heading"><div><h1>设置与外观</h1><p>通过 Agent 更新本机偏好。</p></div></header>
-      {#if snapshot}<div class="split"><section class="card"><header class="card-head"><h2>外观</h2></header><div class="detail settings"><label>主题<select value={snapshot.ui_preferences.theme} disabled={!connected || busy} onchange={(event) => changePreference('theme', event.currentTarget.value as UiPreferences['theme'])}><option value="system">跟随系统</option><option value="light">明亮</option><option value="dark">石墨</option></select></label><label class="check"><input type="checkbox" checked={snapshot.ui_preferences.menu_hints_enabled} disabled={!connected || busy} onchange={(event) => changePreference('menu_hints_enabled', event.currentTarget.checked)} />托盘菜单提示</label></div></section><section class="card"><header class="card-head"><h2>维护</h2></header><div class="detail settings"><label class="check"><input type="checkbox" checked={snapshot.start_on_login_preference} disabled={!connected || busy} onchange={(event) => run({ action: 'start-on-login', enabled: event.currentTarget.checked }, '登录启动偏好', 'accepted')} />登录时启动 Agent</label><label class="check"><input type="checkbox" checked={snapshot.update_checks_enabled} disabled={!connected || busy} onchange={(event) => run({ action: 'update-checks', enabled: event.currentTarget.checked }, '更新检查偏好', 'accepted')} />自动检查更新</label><div class="actions"><button disabled={!connected || busy} onclick={() => run({ action: 'check-updates' }, '检查更新', 'accepted')}>检查更新</button><button disabled={!connected || busy} onclick={() => run({ action: 'open-config' }, '打开配置', 'accepted')}>配置文件</button><button disabled={!connected || busy} onclick={() => run({ action: 'open-data' }, '打开数据目录', 'accepted')}>数据目录</button><button disabled={!connected || busy} onclick={() => run({ action: 'open-logs' }, '打开日志', 'accepted')}>日志</button></div></div></section></div>{/if}
+      {#if snapshot}<div class="split"><section class="card"><header class="card-head"><h2>外观</h2></header><div class="detail settings"><label>主题<select value={snapshot.ui_preferences.theme} disabled={!connected || busy} onchange={(event) => changePreference('theme', event.currentTarget.value as UiPreferences['theme'])}><option value="system">跟随系统</option><option value="light">明亮</option><option value="dark">石墨</option></select></label><label class="check"><input type="checkbox" checked={snapshot.ui_preferences.menu_hints_enabled} disabled={!connected || busy} onchange={(event) => changePreference('menu_hints_enabled', event.currentTarget.checked)} />托盘菜单提示</label></div></section><section class="card"><header class="card-head"><h2>维护</h2></header><div class="detail settings"><label class="check"><input type="checkbox" checked={snapshot.start_on_login_preference} disabled={!connected || busy} onchange={(event) => run({ action: 'start-on-login', enabled: event.currentTarget.checked }, '登录启动偏好', 'accepted')} />记住登录启动偏好<small>仅保存偏好，不等于已核验的启动项注册</small></label><label class="check"><input type="checkbox" checked={snapshot.update_checks_enabled} disabled={!connected || busy} onchange={(event) => run({ action: 'update-checks', enabled: event.currentTarget.checked }, '更新检查偏好', 'accepted')} />记住自动更新检查偏好<small>检查动作尚未接入本版 Agent</small></label><p class="muted">配置、数据目录、日志与立即检查更新入口已收起，待 Agent 提供可核验本地目标后再开放。</p></div></section></div>{/if}
     {/if}
     {#if !connected && connectionProblem}<p class="notice" role="alert">{connectionProblem}</p>{:else if problem}<p class="notice" role="alert">{problem}</p>{:else if feed}<p class="notice" role="status">{feed}</p>{/if}
   </main>

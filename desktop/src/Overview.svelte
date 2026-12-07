@@ -90,7 +90,7 @@
     {#if connected && queue.length}
       <div class="attention-list">
         {#each queue as row (row.runner.local_runner_key)}
-          {@const reason = row.service?.reason ?? row.runner.item_reason_code}
+          {@const reason = row.runner.observation?.reason_code ?? row.runner.item_reason_code ?? row.service?.reason}
           <button type="button" class="attention-row" data-overview-runner={row.runner.local_runner_key} onclick={() => onRunners('all', row.runner.local_runner_key)}>
             <span><strong>{row.runner.expected_runner_name}</strong><small>{reason ? reasonText(reason) : row.bucket === 'draining' ? '等待排空' : '需核对当前状态'}</small></span>
             <span class="attention-state">{fleetLabels[row.bucket]}</span>
