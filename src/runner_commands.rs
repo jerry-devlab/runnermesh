@@ -630,8 +630,9 @@ pub fn handle_runners_command(
                     0,
                 ));
             }
-            let acquired = acquire_runner_control(editor, package.as_ref(), &caller, now_epoch_ms())
-                .map_err(handoff_to_registry)?;
+            let acquired =
+                acquire_runner_control(editor, package.as_ref(), &caller, now_epoch_ms())
+                    .map_err(handoff_to_registry)?;
             Ok(RunnerCommandReport::from_registry(
                 editor.registry(),
                 false,
