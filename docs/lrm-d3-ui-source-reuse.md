@@ -1,4 +1,4 @@
-# LRM-D3 Desktop source reuse
+# LRM-D3 UI source reuse
 
 ## Retained, already accepted
 
