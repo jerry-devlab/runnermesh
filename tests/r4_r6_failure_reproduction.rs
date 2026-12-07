@@ -900,6 +900,7 @@ fn regression_c5_lrm_sandbox_package_and_installed_agent_verification() {
         cli_binary: cli_exe,
         agent_binary: agent_exe,
         agent_manifest,
+        desktop_binary: None,
     };
 
     let archives_dir = temp_dir.join("archives");
@@ -4481,6 +4482,7 @@ fn regression_s4_authentic_dual_package_upgrade_rollback() {
             cli_binary,
             agent_binary,
             agent_manifest: manifest_path,
+            desktop_binary: None,
         };
 
         let new_pkg_receipt = runnermesh::PackageVerifier::create(&new_pkg_input, &new_pkg_out)
