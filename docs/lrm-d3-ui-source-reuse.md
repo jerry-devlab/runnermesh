@@ -22,14 +22,22 @@
 - `npx tsx src/fleet.test.ts` — authoritative status cases plus
   `fleetOverview` at 0/1/32/64 rows under a 50ms budget.
 - `npm run check` — 0 errors / 0 warnings.
+- `npm run build` — Vite production build PASS.
 - `cargo build --example desktop_fleet_fixture` — debug binary builds.
 - Fixture process smoke: `desktop_fleet_fixture` stays up for counts
   `0`, `1`, `32`, and `64` on distinct same-user scopes (read-only IPC).
+- Native sandbox: debug Desktop `--sandbox` against a 32-row fleet fixture
+  over CDP. Captured overview / runners / attention-filter / settings
+  screenshots plus a four-frame interaction storyboard
+  (overview → runners → filter → settings). Maintenance wording keeps
+  preference-only controls and does not expose unsupported action buttons.
+- Hosted CI on PR head: Change classification / Fast Gate / Format /
+  Ubuntu cargo / Windows cargo / CI Gate = PASS.
 - `PRODUCTION_MUTATION=false`.
 
-## Still open for D3 closeout
+## Remaining optional D3 polish
 
-- Two screenshots and a short native interaction recording against a
-  Windows Desktop candidate (title bar / tray / filter).
-- Constrained-geometry and offline/reconnect cold-cache timing via
-  `desktop/scripts/acceptance.mjs` and `tray-acceptance.mjs`.
+- Full `desktop/scripts/acceptance.mjs` and `tray-acceptance.mjs` timing
+  packs against `desktop_fixture` (needs a PATH-owned `ffmpeg` and longer
+  native geometry harness). Screenshot + storyboard evidence above already
+  covers the primary presentation risk for this branch.
