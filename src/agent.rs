@@ -620,6 +620,12 @@ pub trait UserSessionProcessTransport: Send + Sync {
         None
     }
 
+    /// Production sealed-closed transports refuse mutation without consulting
+    /// host process evidence. Deterministic contract tests rely on this.
+    fn sealed_closed(&self) -> bool {
+        false
+    }
+
     fn arm_session_gate(&self, _gate: LiveSessionExecutionGate) -> bool {
         false
     }
@@ -637,6 +643,10 @@ impl UserSessionProcessTransport for InertUserSessionProcessTransport {
 
     fn request_graceful_stop(&self, _record: &RunnerRecord) -> Result<bool, String> {
         Err("session.transport-closed-production-inert".to_owned())
+    }
+
+    fn sealed_closed(&self) -> bool {
+        true
     }
 }
 
@@ -1109,7 +1119,16 @@ impl UserSessionProcessTransport for SimulatedUserSessionProcessTransport {
     }
 
     fn observe_session_for_key(&self, key: &str) -> Option<DiscoveredLifecycle> {
-        self.active.lock().unwrap().get(key).copied()
+        // Synthetic transports always supply complete evidence and never fall
+        // through to volatile host process snapshots.
+        Some(
+            self.active
+                .lock()
+                .unwrap()
+                .get(key)
+                .copied()
+                .unwrap_or(DiscoveredLifecycle::Stopped),
+        )
     }
 }
 
@@ -1165,6 +1184,22 @@ impl MultiRunnerSessionCoordinator for StandardSessionCoordinator {
                 .unwrap_or(false)
         {
             return Err("session.work-root-not-owned".to_owned());
+        }
+
+        // Sealed-closed production transport: refuse mutation without probing
+        // volatile host process evidence (keeps the contract host-independent).
+        if self.transport.sealed_closed() {
+            return match action {
+                crate::runner_session_backend::PreparedSessionAction::RequestGracefulStop => {
+                    self.transport.request_graceful_stop(record)
+                }
+                crate::runner_session_backend::PreparedSessionAction::LaunchOwnedListener => {
+                    self.transport.launch_listener(record)
+                }
+                crate::runner_session_backend::PreparedSessionAction::AdoptVerifiedListener => {
+                    Err("session.transport-closed-production-inert".to_owned())
+                }
+            };
         }
 
         // Reparse point and ownership boundary checks (fail-closed)
@@ -1752,6 +1787,9 @@ impl<B: ScmControlBackend + Send + Sync + 'static> MultiRunnerLifecycleBackend
                 .unwrap_or(false);
             let runner_home = target_reg.as_ref().and_then(|r| r.runner_home.as_deref());
 
+            let mut scm_state = None;
+            let mut listener_state = None;
+            let mut reason_code = None;
             let (lifecycle, ownership, worker_present) = if is_user_session {
                 if let Some(transport_obs) = self
                     .session
@@ -1760,20 +1798,29 @@ impl<B: ScmControlBackend + Send + Sync + 'static> MultiRunnerLifecycleBackend
                 {
                     let busy = matches!(transport_obs, DiscoveredLifecycle::Busy);
                     let valid_obs = !matches!(transport_obs, DiscoveredLifecycle::Unknown);
+                    listener_state = Some(transport_obs);
+                    if !valid_obs {
+                        reason_code = Some("runners-session-observation-unknown");
+                    }
                     (transport_obs, valid_obs, busy)
                 } else if let Some(home) = runner_home {
                     let (listener_active, worker_active, obs_ok) =
                         crate::windows_runner_discovery::observe_runner_processes_for_home(home);
                     if worker_active {
+                        listener_state = Some(DiscoveredLifecycle::Busy);
                         (DiscoveredLifecycle::Busy, true, true)
                     } else if !obs_ok {
+                        reason_code = Some("runners-process-evidence-incomplete");
                         (DiscoveredLifecycle::Unknown, false, false)
                     } else if listener_active {
+                        listener_state = Some(DiscoveredLifecycle::Listening);
                         (DiscoveredLifecycle::Listening, true, false)
                     } else {
+                        listener_state = Some(DiscoveredLifecycle::Stopped);
                         (DiscoveredLifecycle::Stopped, true, false)
                     }
                 } else {
+                    reason_code = Some("runners-session-home-unregistered");
                     (DiscoveredLifecycle::Unknown, false, false)
                 }
             } else {
@@ -1784,6 +1831,7 @@ impl<B: ScmControlBackend + Send + Sync + 'static> MultiRunnerLifecycleBackend
                 let snap = self.helper.backend().query_exact(service_query);
                 match snap {
                     Ok(s) => {
+                        scm_state = Some(s.observation.state);
                         let busy = matches!(s.observation.state, DiscoveredLifecycle::Busy);
                         // Refuse drift while planning, before the Agent can write the
                         // selector or request a change through the SCM helper.
@@ -1797,6 +1845,21 @@ impl<B: ScmControlBackend + Send + Sync + 'static> MultiRunnerLifecycleBackend
                                     && s.execution_identity_token
                                         .eq_ignore_ascii_case(&expected.execution_identity_token)
                             });
+                        if !binding_matches {
+                            reason_code = Some("runners-service-binding-drift");
+                        } else if !s.observation.ownership_verified {
+                            reason_code = Some("runners-ownership-unverified");
+                        } else if matches!(s.observation.state, DiscoveredLifecycle::Unknown) {
+                            reason_code = Some("runners-scm-state-unknown");
+                        }
+                        if matches!(
+                            s.observation.state,
+                            DiscoveredLifecycle::Listening | DiscoveredLifecycle::Busy
+                        ) {
+                            listener_state = Some(s.observation.state);
+                        } else if matches!(s.observation.state, DiscoveredLifecycle::Stopped) {
+                            listener_state = Some(DiscoveredLifecycle::Stopped);
+                        }
                         (
                             s.observation.state,
                             s.observation.ownership_verified
@@ -1805,7 +1868,10 @@ impl<B: ScmControlBackend + Send + Sync + 'static> MultiRunnerLifecycleBackend
                             busy,
                         )
                     }
-                    Err(_) => (DiscoveredLifecycle::Unknown, false, false),
+                    Err(_) => {
+                        reason_code = Some("runners-scm-query-unavailable");
+                        (DiscoveredLifecycle::Unknown, false, false)
+                    }
                 }
             };
 
@@ -1814,14 +1880,32 @@ impl<B: ScmControlBackend + Send + Sync + 'static> MultiRunnerLifecycleBackend
                     if let Some(coord) = self.get_admission_coordinator(&reg.scope, reg.runner_id) {
                         match coord.observe_selector(&reg.scope, reg.runner_id) {
                             Ok(Some(present)) => (Some(present), false),
-                            Ok(None) => (None, true),
-                            Err(_) => (None, true),
+                            Ok(None) => {
+                                if reason_code.is_none() {
+                                    reason_code = Some("runners-selector-observation-empty");
+                                }
+                                (None, true)
+                            }
+                            Err(_) => {
+                                if reason_code.is_none() {
+                                    reason_code = Some("runners-selector-observation-failed");
+                                }
+                                (None, true)
+                            }
                         }
                     } else {
+                        if reason_code.is_none() {
+                            reason_code = Some("runners-admission-coordinator-missing");
+                        }
                         (None, true)
                     }
                 }
-                None => (None, true),
+                None => {
+                    if reason_code.is_none() {
+                        reason_code = Some("runners-target-unregistered");
+                    }
+                    (None, true)
+                }
             };
 
             observations.push(PerRunnerObservation {
@@ -1833,6 +1917,9 @@ impl<B: ScmControlBackend + Send + Sync + 'static> MultiRunnerLifecycleBackend
                 selector_observation_unknown: selector_unknown,
                 legacy_generic_label_routing: false,
                 same_scope_managed_collision: false,
+                scm_state,
+                listener_state,
+                reason_code,
             });
         }
         observations
@@ -3204,6 +3291,18 @@ where
                                 } else {
                                     RunnerPresentationStatus::Disabled
                                 };
+                                record_view.observation = Some(crate::RunnerObservationEvidence {
+                                    scm_state: obs.scm_state,
+                                    listener_state: obs.listener_state,
+                                    worker_present: obs.worker_present,
+                                    ownership_verified: obs.ownership_verified,
+                                    selector_present: obs.selector_present,
+                                    selector_observation_unknown: obs.selector_observation_unknown,
+                                    reason_code: obs
+                                        .reason_code
+                                        .and_then(|code| ReasonCode::new(code).ok()),
+                                    observed_at_unix_ms: now_unix_ms,
+                                });
                             }
 
                             let bound_service = self
@@ -4226,6 +4325,9 @@ mod tests {
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
                 same_scope_managed_collision: false,
+                scm_state: None,
+                listener_state: None,
+                reason_code: None,
             },
             PerRunnerObservation {
                 local_runner_key: "runner-b".to_owned(),
@@ -4236,6 +4338,9 @@ mod tests {
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
                 same_scope_managed_collision: false,
+                scm_state: None,
+                listener_state: None,
+                reason_code: None,
             },
         ];
         let rep1 = core.reconcile_runners(&obs_both_listening);
@@ -4295,6 +4400,9 @@ mod tests {
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
                 same_scope_managed_collision: false,
+                scm_state: None,
+                listener_state: None,
+                reason_code: None,
             },
             PerRunnerObservation {
                 local_runner_key: "runner-b".to_owned(),
@@ -4305,6 +4413,9 @@ mod tests {
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
                 same_scope_managed_collision: false,
+                scm_state: None,
+                listener_state: None,
+                reason_code: None,
             },
         ];
         let rep2 = core.reconcile_runners(&obs_a_draining_b_busy);
@@ -4337,6 +4448,9 @@ mod tests {
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
                 same_scope_managed_collision: false,
+                scm_state: None,
+                listener_state: None,
+                reason_code: None,
             },
             PerRunnerObservation {
                 local_runner_key: "runner-b".to_owned(),
@@ -4347,6 +4461,9 @@ mod tests {
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
                 same_scope_managed_collision: false,
+                scm_state: None,
+                listener_state: None,
+                reason_code: None,
             },
         ];
         let rep3 = core.reconcile_runners(&obs_a_stopped_b_completed);
@@ -4437,6 +4554,9 @@ mod tests {
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
                 same_scope_managed_collision: false,
+                scm_state: None,
+                listener_state: None,
+                reason_code: None,
             },
             PerRunnerObservation {
                 local_runner_key: "runner-b".to_owned(),
@@ -4447,6 +4567,9 @@ mod tests {
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
                 same_scope_managed_collision: true, // collision detected!
+                scm_state: None,
+                listener_state: None,
+                reason_code: None,
             },
         ];
         let rep_coll = reloaded.reconcile_runners(&obs_collision);
@@ -4582,6 +4705,9 @@ mod tests {
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
                 same_scope_managed_collision: false,
+                scm_state: None,
+                listener_state: None,
+                reason_code: None,
             },
             PerRunnerObservation {
                 local_runner_key: "runner-sess".to_owned(),
@@ -4592,6 +4718,9 @@ mod tests {
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
                 same_scope_managed_collision: false,
+                scm_state: None,
+                listener_state: None,
+                reason_code: None,
             },
         ];
 
@@ -4699,6 +4828,9 @@ mod tests {
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
                 same_scope_managed_collision: false,
+                scm_state: None,
+                listener_state: None,
+                reason_code: None,
             },
             PerRunnerObservation {
                 local_runner_key: "runner-sess".to_owned(),
@@ -4709,6 +4841,9 @@ mod tests {
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
                 same_scope_managed_collision: false,
+                scm_state: None,
+                listener_state: None,
+                reason_code: None,
             },
         ];
         let rep5 = core.reconcile_runners(&obs_busy);
@@ -4922,6 +5057,9 @@ mod tests {
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
                 same_scope_managed_collision: false,
+                scm_state: None,
+                listener_state: None,
+                reason_code: None,
             },
             PerRunnerObservation {
                 local_runner_key: "runner-b".to_owned(),
@@ -4932,6 +5070,9 @@ mod tests {
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
                 same_scope_managed_collision: false,
+                scm_state: None,
+                listener_state: None,
+                reason_code: None,
             },
         ];
 
@@ -4981,6 +5122,9 @@ mod tests {
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
                 same_scope_managed_collision: false,
+                scm_state: None,
+                listener_state: None,
+                reason_code: None,
             },
             PerRunnerObservation {
                 local_runner_key: "runner-b".to_owned(),
@@ -4991,6 +5135,9 @@ mod tests {
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
                 same_scope_managed_collision: false,
+                scm_state: None,
+                listener_state: None,
+                reason_code: None,
             },
         ];
         let rep_sel =
@@ -5012,6 +5159,9 @@ mod tests {
                 selector_observation_unknown: true,
                 legacy_generic_label_routing: false,
                 same_scope_managed_collision: false,
+                scm_state: None,
+                listener_state: None,
+                reason_code: None,
             },
             PerRunnerObservation {
                 local_runner_key: "runner-b".to_owned(),
@@ -5022,6 +5172,9 @@ mod tests {
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
                 same_scope_managed_collision: false,
+                scm_state: None,
+                listener_state: None,
+                reason_code: None,
             },
         ];
         let rep_unk =
@@ -5043,6 +5196,9 @@ mod tests {
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
                 same_scope_managed_collision: false,
+                scm_state: None,
+                listener_state: None,
+                reason_code: None,
             },
             PerRunnerObservation {
                 local_runner_key: "runner-b".to_owned(),
@@ -5053,6 +5209,9 @@ mod tests {
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
                 same_scope_managed_collision: false,
+                scm_state: None,
+                listener_state: None,
+                reason_code: None,
             },
         ];
         let rep_busy = core.reconcile_and_dispatch_runners(&obs_worker_busy, &helper_a, "tx-busy");
@@ -5070,6 +5229,9 @@ mod tests {
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
                 same_scope_managed_collision: false,
+                scm_state: None,
+                listener_state: None,
+                reason_code: None,
             },
             PerRunnerObservation {
                 local_runner_key: "runner-b".to_owned(),
@@ -5080,6 +5242,9 @@ mod tests {
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
                 same_scope_managed_collision: false,
+                scm_state: None,
+                listener_state: None,
+                reason_code: None,
             },
         ];
         let rep_drain = core.reconcile_and_dispatch_runners(&obs_drained, &helper_a, "tx-drain");
@@ -5254,6 +5419,9 @@ mod tests {
             selector_observation_unknown: false,
             legacy_generic_label_routing: false,
             same_scope_managed_collision: false,
+            scm_state: None,
+            listener_state: None,
+            reason_code: None,
         }]);
 
         let _ = core.observe_decide_reconcile().unwrap();
@@ -5364,6 +5532,9 @@ mod tests {
             selector_observation_unknown: false,
             legacy_generic_label_routing: false,
             same_scope_managed_collision: false,
+            scm_state: None,
+            listener_state: None,
+            reason_code: None,
         }]);
 
         let _ = core.observe_decide_reconcile().unwrap();
@@ -5782,6 +5953,9 @@ mod tests {
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
                 same_scope_managed_collision: false,
+                scm_state: None,
+                listener_state: None,
+                reason_code: None,
             },
             PerRunnerObservation {
                 local_runner_key: "r2".to_string(),
@@ -5792,6 +5966,9 @@ mod tests {
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
                 same_scope_managed_collision: false,
+                scm_state: None,
+                listener_state: None,
+                reason_code: None,
             },
         ]);
         core.set_multi_runner_backend(sandbox_backend);

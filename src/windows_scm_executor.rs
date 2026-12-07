@@ -3441,24 +3441,29 @@ fn windows_query_exact(service_name: &str) -> Result<ScmExactSnapshot, ScmApiErr
         let start_mode = map_start_type(config.dwStartType);
 
         let clean_image = crate::windows_runner_discovery::service_image_path_token(&image);
-        let runner_home = clean_image.and_then(|p| {
-            crate::windows_runner_discovery::runner_home_from_image(Path::new(p))
-                .or_else(|| Path::new(p).parent().map(Path::to_path_buf))
-        });
-        if let Some(home) = runner_home {
-            let service_sid = resolve_service_sid(&start_name, status.dwProcessId);
-            let (listener_present, worker_present, obs_ok) =
-                crate::windows_runner_discovery::observe_runner_processes_for_service(
-                    &home,
-                    service_sid.as_deref(),
+        // Only overlay Actions Runner process evidence onto SCM state for
+        // recognized runner service images. Ordinary Windows services (for
+        // example EventLog/svchost) must keep the SCM dwCurrentState mapping.
+        if clean_image.is_some_and(is_actions_runner_service_image) {
+            let runner_home = clean_image.and_then(|p| {
+                crate::windows_runner_discovery::runner_home_from_image(Path::new(p))
+                    .or_else(|| Path::new(p).parent().map(Path::to_path_buf))
+            });
+            if let Some(home) = runner_home {
+                let service_sid = resolve_service_sid(&start_name, status.dwProcessId);
+                let (listener_present, worker_present, obs_ok) =
+                    crate::windows_runner_discovery::observe_runner_processes_for_service(
+                        &home,
+                        service_sid.as_deref(),
+                    );
+                state = map_service_lifecycle_from_process_observation(
+                    status.dwCurrentState == windows_sys::Win32::System::Services::SERVICE_RUNNING,
+                    status.dwProcessId,
+                    listener_present,
+                    worker_present,
+                    obs_ok,
                 );
-            state = map_service_lifecycle_from_process_observation(
-                status.dwCurrentState == windows_sys::Win32::System::Services::SERVICE_RUNNING,
-                status.dwProcessId,
-                listener_present,
-                worker_present,
-                obs_ok,
-            );
+            }
         }
 
         let _ = ERROR_SERVICE_DOES_NOT_EXIST;
@@ -3499,6 +3504,17 @@ fn service_snapshot_from_scm_config(
 /// Shared across production SCM query path and regression verification tests to ensure
 /// synthetic tests do not hand-code `Busy` or `Unknown` states without connecting through
 /// actual process observation facts.
+fn is_actions_runner_service_image(image_path: &str) -> bool {
+    Path::new(image_path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            name.eq_ignore_ascii_case("RunnerService.exe")
+                || name.eq_ignore_ascii_case("Runner.Listener.exe")
+                || name.eq_ignore_ascii_case("Runner.Worker.exe")
+        })
+}
+
 pub fn map_service_lifecycle_from_process_observation(
     service_is_running: bool,
     service_process_id: u32,

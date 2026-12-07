@@ -377,6 +377,9 @@ fn regression_r6_installed_agent_sandbox_ipc_and_sequential_stop() {
             selector_observation_unknown: false,
             legacy_generic_label_routing: false,
             same_scope_managed_collision: false,
+            scm_state: None,
+            listener_state: None,
+            reason_code: None,
         },
         PerRunnerObservation {
             local_runner_key: "runner-b".to_string(),
@@ -387,6 +390,9 @@ fn regression_r6_installed_agent_sandbox_ipc_and_sequential_stop() {
             selector_observation_unknown: false,
             legacy_generic_label_routing: false,
             same_scope_managed_collision: false,
+            scm_state: None,
+            listener_state: None,
+            reason_code: None,
         },
     ]);
     thread::sleep(Duration::from_millis(100));
@@ -427,6 +433,9 @@ fn regression_r6_installed_agent_sandbox_ipc_and_sequential_stop() {
             selector_observation_unknown: true,
             legacy_generic_label_routing: false,
             same_scope_managed_collision: false,
+            scm_state: None,
+            listener_state: None,
+            reason_code: None,
         },
         PerRunnerObservation {
             local_runner_key: "runner-b".to_string(),
@@ -437,6 +446,9 @@ fn regression_r6_installed_agent_sandbox_ipc_and_sequential_stop() {
             selector_observation_unknown: false,
             legacy_generic_label_routing: false,
             same_scope_managed_collision: false,
+            scm_state: None,
+            listener_state: None,
+            reason_code: None,
         },
     ]);
     thread::sleep(Duration::from_millis(100));
@@ -454,6 +466,9 @@ fn regression_r6_installed_agent_sandbox_ipc_and_sequential_stop() {
             selector_observation_unknown: false,
             legacy_generic_label_routing: false,
             same_scope_managed_collision: false,
+            scm_state: None,
+            listener_state: None,
+            reason_code: None,
         },
         PerRunnerObservation {
             local_runner_key: "runner-b".to_string(),
@@ -464,6 +479,9 @@ fn regression_r6_installed_agent_sandbox_ipc_and_sequential_stop() {
             selector_observation_unknown: false,
             legacy_generic_label_routing: false,
             same_scope_managed_collision: false,
+            scm_state: None,
+            listener_state: None,
+            reason_code: None,
         },
     ]);
     thread::sleep(Duration::from_millis(100));
@@ -482,6 +500,9 @@ fn regression_r6_installed_agent_sandbox_ipc_and_sequential_stop() {
             selector_observation_unknown: false,
             legacy_generic_label_routing: false,
             same_scope_managed_collision: false,
+            scm_state: None,
+            listener_state: None,
+            reason_code: None,
         },
         PerRunnerObservation {
             local_runner_key: "runner-b".to_string(),
@@ -492,6 +513,9 @@ fn regression_r6_installed_agent_sandbox_ipc_and_sequential_stop() {
             selector_observation_unknown: false,
             legacy_generic_label_routing: false,
             same_scope_managed_collision: false,
+            scm_state: None,
+            listener_state: None,
+            reason_code: None,
         },
     ]);
     let start = std::time::Instant::now();
@@ -800,6 +824,9 @@ fn regression_r6_falsifiability_proves_disabled_scheduler_produces_zero_actions(
             selector_observation_unknown: false,
             legacy_generic_label_routing: false,
             same_scope_managed_collision: false,
+            scm_state: None,
+            listener_state: None,
+            reason_code: None,
         },
         PerRunnerObservation {
             local_runner_key: "runner-b".to_string(),
@@ -810,6 +837,9 @@ fn regression_r6_falsifiability_proves_disabled_scheduler_produces_zero_actions(
             selector_observation_unknown: false,
             legacy_generic_label_routing: false,
             same_scope_managed_collision: false,
+            scm_state: None,
+            listener_state: None,
+            reason_code: None,
         },
     ]);
 
