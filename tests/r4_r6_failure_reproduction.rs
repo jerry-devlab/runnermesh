@@ -900,6 +900,7 @@ fn regression_c5_lrm_sandbox_package_and_installed_agent_verification() {
         cli_binary: cli_exe,
         agent_binary: agent_exe,
         agent_manifest,
+        desktop_binary: None,
     };
 
     let archives_dir = temp_dir.join("archives");
@@ -2972,10 +2973,7 @@ fn regression_c5b_immutable_rc_sandbox_install_upgrade_rollback_uninstall() {
             .map(std::path::PathBuf::from)
             .ok(),
         Some(std::path::PathBuf::from(
-            r"..\..\runnermesh-160h-audit\2026-11-15\160H-REMAINING-CLOSEOUT-1e7123b\candidate\runnermesh-0.2.0-rc.2-windows-x64.zip",
-        )),
-        Some(std::path::PathBuf::from(
-            r"target\artifacts\lrm-rc\runnermesh-0.2.0-rc.2-windows-x64.zip",
+            r"target\artifacts\lrm-rc\runnermesh-0.2.0-rc.3-windows-x64.zip",
         )),
     ];
 
@@ -3003,13 +3001,13 @@ fn regression_c5b_immutable_rc_sandbox_install_upgrade_rollback_uninstall() {
         "Authentic archive bytes must be authentic binary size (>1MB), not stub"
     );
 
-    let target_archive = temp_root.join("runnermesh-0.2.0-rc.2-windows-x64.zip");
+    let target_archive = temp_root.join("runnermesh-0.2.0-rc.3-windows-x64.zip");
     std::fs::copy(&rc_archive_source, &target_archive).unwrap();
     let rc_archive = target_archive;
 
     let (manifest, hash) = runnermesh::PackageVerifier::verify_with_hash(&rc_archive).unwrap();
     assert!(!hash.is_empty(), "RC package hash must be non-empty");
-    assert_eq!(manifest.provenance.version, "0.2.0-rc.2");
+    assert_eq!(manifest.provenance.version, "0.2.0-rc.3");
     assert_eq!(manifest.provenance.channel, "rc");
     assert_eq!(manifest.provenance.commit.len(), 40);
 
@@ -3029,22 +3027,32 @@ fn regression_c5b_immutable_rc_sandbox_install_upgrade_rollback_uninstall() {
         files: extracted.files,
     };
     let receipt = installation
-        .install_with_manifest("0.2.0-rc.2", &staging_1, &accepted_members)
+        .install_with_manifest("0.2.0-rc.3", &staging_1, &accepted_members)
         .unwrap();
     assert!(receipt.activated);
-    assert_eq!(receipt.version, "0.2.0-rc.2");
+    assert_eq!(receipt.version, "0.2.0-rc.3");
     assert_eq!(
         installation.active_agent_path().unwrap(),
         install_root
             .join("versions")
-            .join("0.2.0-rc.2")
+            .join("0.2.0-rc.3")
             .join("runnermesh-agent.exe")
     );
+    if accepted_members
+        .files
+        .contains_key("runnermesh-desktop.exe")
+    {
+        assert!(install_root
+            .join("versions")
+            .join("0.2.0-rc.3")
+            .join("runnermesh-desktop.exe")
+            .is_file());
+    }
 
     // Real byte execution proof: execute the extracted authentic PE binary
     let active_cli = install_root
         .join("versions")
-        .join("0.2.0-rc.2")
+        .join("0.2.0-rc.3")
         .join("runnermesh.exe");
     assert!(active_cli.is_file(), "Extracted CLI binary must exist");
     let run_res = std::process::Command::new(&active_cli)
@@ -3061,26 +3069,76 @@ fn regression_c5b_immutable_rc_sandbox_install_upgrade_rollback_uninstall() {
         ver_str.contains("runnermesh"),
         "Execution output must contain runnermesh: {ver_str}"
     );
+    assert!(
+        ver_str.contains("0.2.0-rc.3"),
+        "Execution output must match unified release version 0.2.0-rc.3: {ver_str}"
+    );
 
+    // Refusal proof: missing Desktop or tampered member must never weaken PayloadManifestMismatch.
+    if accepted_members
+        .files
+        .contains_key("runnermesh-desktop.exe")
+    {
+        let missing_desktop = temp_root.join("staging-missing-desktop");
+        std::fs::create_dir_all(&missing_desktop).unwrap();
+        for name in accepted_members
+            .files
+            .keys()
+            .filter(|name| name.as_str() != "runnermesh-desktop.exe")
+        {
+            std::fs::copy(staging_1.join(name), missing_desktop.join(name)).unwrap();
+        }
+        assert_eq!(
+            installation.install_with_manifest(
+                "0.2.0-rc.3-missing-desktop",
+                &missing_desktop,
+                &accepted_members
+            ),
+            Err(runnermesh::InstallError::PayloadManifestMismatch)
+        );
+    }
+
+    // Manifest-driven staging covers both legacy 3-member and paired 4-member verified archives.
     let staging_2 = temp_root.join("staging-2");
     std::fs::create_dir_all(&staging_2).unwrap();
-    for name in [
-        "runnermesh.exe",
-        "runnermesh-agent.exe",
-        "runnermesh-agent.manifest",
-    ] {
-        std::fs::copy(staging_1.join(name), staging_2.join(name)).unwrap();
+    for name in accepted_members.files.keys() {
+        let destination = staging_2.join(name);
+        if let Some(parent) = destination.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::copy(staging_1.join(name), destination).unwrap();
     }
     let receipt_2 = installation
-        .install_with_manifest("0.2.0-rc.3", &staging_2, &accepted_members)
+        .install_with_manifest("0.2.0-rc.4", &staging_2, &accepted_members)
         .unwrap();
     assert!(
         !receipt_2.activated,
         "Second version slot installation must not automatically activate"
     );
-    assert_eq!(receipt_2.version, "0.2.0-rc.3");
+    assert_eq!(receipt_2.version, "0.2.0-rc.4");
 
-    // Upgrade: select active 0.2.0-rc.3
+    // Slot switch: select active 0.2.0-rc.4
+    installation.select_active("0.2.0-rc.4").unwrap();
+    assert_eq!(
+        installation.active_agent_path().unwrap(),
+        install_root
+            .join("versions")
+            .join("0.2.0-rc.4")
+            .join("runnermesh-agent.exe")
+    );
+
+    // Real byte execution proof on switched slot
+    let upgraded_cli = install_root
+        .join("versions")
+        .join("0.2.0-rc.4")
+        .join("runnermesh.exe");
+    let run_upgraded = std::process::Command::new(&upgraded_cli)
+        .arg("version")
+        .output()
+        .expect("Switched binary must execute successfully");
+    assert!(run_upgraded.status.success());
+
+    // Rollback: select active 0.2.0-rc.3
     installation.select_active("0.2.0-rc.3").unwrap();
     assert_eq!(
         installation.active_agent_path().unwrap(),
@@ -3090,31 +3148,10 @@ fn regression_c5b_immutable_rc_sandbox_install_upgrade_rollback_uninstall() {
             .join("runnermesh-agent.exe")
     );
 
-    // Real byte execution proof on upgraded slot
-    let upgraded_cli = install_root
-        .join("versions")
-        .join("0.2.0-rc.3")
-        .join("runnermesh.exe");
-    let run_upgraded = std::process::Command::new(&upgraded_cli)
-        .arg("version")
-        .output()
-        .expect("Upgraded binary must execute successfully");
-    assert!(run_upgraded.status.success());
-
-    // Rollback: select active 0.2.0-rc.2
-    installation.select_active("0.2.0-rc.2").unwrap();
-    assert_eq!(
-        installation.active_agent_path().unwrap(),
-        install_root
-            .join("versions")
-            .join("0.2.0-rc.2")
-            .join("runnermesh-agent.exe")
-    );
-
     // Real byte execution proof on rolled-back slot
     let rolled_back_cli = install_root
         .join("versions")
-        .join("0.2.0-rc.2")
+        .join("0.2.0-rc.3")
         .join("runnermesh.exe");
     let run_rolled_back = std::process::Command::new(&rolled_back_cli)
         .arg("version")
@@ -3134,6 +3171,165 @@ fn regression_c5b_immutable_rc_sandbox_install_upgrade_rollback_uninstall() {
         user_log.exists(),
         "Foreign user log must be preserved on uninstall"
     );
+
+    let _ = std::fs::remove_dir_all(&temp_root);
+}
+
+#[test]
+#[cfg(windows)]
+fn regression_c5b_legacy_paired_and_corruption_refusal() {
+    let temp_root = std::env::temp_dir().join(format!(
+        "rm-c5b-legacy-paired-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&temp_root).unwrap();
+
+    let legacy_src = temp_root.join("legacy-src");
+    std::fs::create_dir_all(&legacy_src).unwrap();
+    std::fs::write(legacy_src.join("runnermesh.exe"), b"legacy-cli-rc2").unwrap();
+    std::fs::write(legacy_src.join("runnermesh-agent.exe"), b"legacy-agent-rc2").unwrap();
+    std::fs::write(
+        legacy_src.join("runnermesh-agent.manifest"),
+        b"<manifest>rc2</manifest>",
+    )
+    .unwrap();
+
+    let paired_src = temp_root.join("paired-src");
+    std::fs::create_dir_all(&paired_src).unwrap();
+    std::fs::write(paired_src.join("runnermesh.exe"), b"paired-cli-rc3").unwrap();
+    std::fs::write(paired_src.join("runnermesh-agent.exe"), b"paired-agent-rc3").unwrap();
+    std::fs::write(
+        paired_src.join("runnermesh-agent.manifest"),
+        b"<manifest>rc3</manifest>",
+    )
+    .unwrap();
+    std::fs::write(
+        paired_src.join("runnermesh-desktop.exe"),
+        b"paired-desktop-rc3",
+    )
+    .unwrap();
+
+    let archives = temp_root.join("archives");
+    let legacy_pkg = runnermesh::PackageVerifier::create(
+        &runnermesh::PackageInput {
+            provenance: runnermesh::PackageProvenance {
+                version: "0.2.0-rc.2".to_owned(),
+                commit: "2".repeat(40),
+                channel: "rc".to_owned(),
+                target: runnermesh::WINDOWS_X64_TARGET.to_owned(),
+            },
+            cli_binary: legacy_src.join("runnermesh.exe"),
+            agent_binary: legacy_src.join("runnermesh-agent.exe"),
+            agent_manifest: legacy_src.join("runnermesh-agent.manifest"),
+            desktop_binary: None,
+        },
+        &archives,
+    )
+    .unwrap();
+
+    let paired_pkg = runnermesh::PackageVerifier::create(
+        &runnermesh::PackageInput {
+            provenance: runnermesh::PackageProvenance {
+                version: "0.2.0-rc.3".to_owned(),
+                commit: "3".repeat(40),
+                channel: "rc".to_owned(),
+                target: runnermesh::WINDOWS_X64_TARGET.to_owned(),
+            },
+            cli_binary: paired_src.join("runnermesh.exe"),
+            agent_binary: paired_src.join("runnermesh-agent.exe"),
+            agent_manifest: paired_src.join("runnermesh-agent.manifest"),
+            desktop_binary: Some(paired_src.join("runnermesh-desktop.exe")),
+        },
+        &archives,
+    )
+    .unwrap();
+
+    let legacy_stage = temp_root.join("stage-legacy");
+    let legacy_manifest = runnermesh::PackageVerifier::extract_runtime_expected(
+        &legacy_pkg.archive,
+        &legacy_stage,
+        &legacy_pkg.manifest.provenance,
+        &legacy_pkg.archive_sha256,
+    )
+    .unwrap();
+    assert_eq!(legacy_manifest.files.len(), 3);
+
+    let paired_stage = temp_root.join("stage-paired");
+    let paired_manifest = runnermesh::PackageVerifier::extract_runtime_expected(
+        &paired_pkg.archive,
+        &paired_stage,
+        &paired_pkg.manifest.provenance,
+        &paired_pkg.archive_sha256,
+    )
+    .unwrap();
+    assert_eq!(paired_manifest.files.len(), 4);
+    assert!(paired_manifest.files.contains_key("runnermesh-desktop.exe"));
+
+    let install_root = temp_root.join("installed");
+    let installation = runnermesh::Installation::new(&install_root);
+
+    let legacy_members = runnermesh::VersionManifest {
+        files: legacy_manifest.files,
+    };
+    let paired_members = runnermesh::VersionManifest {
+        files: paired_manifest.files,
+    };
+    let legacy_receipt = installation
+        .install_with_manifest("0.2.0-rc.2", &legacy_stage, &legacy_members)
+        .unwrap();
+    assert!(legacy_receipt.activated);
+
+    // Truncated paired staging missing runnermesh-desktop.exe must fail closed.
+    let truncated = temp_root.join("stage-truncated");
+    std::fs::create_dir_all(&truncated).unwrap();
+    for name in [
+        "runnermesh.exe",
+        "runnermesh-agent.exe",
+        "runnermesh-agent.manifest",
+    ] {
+        std::fs::copy(paired_stage.join(name), truncated.join(name)).unwrap();
+    }
+    assert_eq!(
+        installation.install_with_manifest("0.2.0-rc.3", &truncated, &paired_members),
+        Err(runnermesh::InstallError::PayloadManifestMismatch)
+    );
+
+    // Corrupted Desktop bytes in staging must fail closed.
+    let corrupted = temp_root.join("stage-corrupted");
+    std::fs::create_dir_all(&corrupted).unwrap();
+    for name in paired_members.files.keys() {
+        std::fs::copy(paired_stage.join(name), corrupted.join(name)).unwrap();
+    }
+    std::fs::write(corrupted.join("runnermesh-desktop.exe"), b"corrupted").unwrap();
+    assert_eq!(
+        installation.install_with_manifest("0.2.0-rc.3", &corrupted, &paired_members),
+        Err(runnermesh::InstallError::PayloadManifestMismatch)
+    );
+
+    // Full paired staging succeeds, upgrades, rolls back to legacy, and uninstalls cleanly.
+    let paired_receipt = installation
+        .install_with_manifest("0.2.0-rc.3", &paired_stage, &paired_members)
+        .unwrap();
+    assert!(!paired_receipt.activated);
+
+    installation.select_active("0.2.0-rc.3").unwrap();
+    assert_eq!(
+        installation.state().unwrap().active_version.as_deref(),
+        Some("0.2.0-rc.3")
+    );
+    installation.select_active("0.2.0-rc.2").unwrap();
+    assert_eq!(
+        installation.state().unwrap().active_version.as_deref(),
+        Some("0.2.0-rc.2")
+    );
+
+    let startup = runnermesh::SandboxAutostartBackend::new(temp_root.join("autostart.json"));
+    let uninst = installation.uninstall(&startup).unwrap();
+    assert_eq!(uninst.removed_versions, 2);
+    assert!(uninst.root_removed);
 
     let _ = std::fs::remove_dir_all(&temp_root);
 }
@@ -4432,7 +4628,7 @@ fn regression_s4_authentic_dual_package_upgrade_rollback() {
     assert_eq!(receipt_1.version, "0.2.0-rc.1");
     assert!(receipt_1.activated, "First slot should be active");
 
-    // 2. Resolve authentic distinct candidate package v0.2.0-rc.2 from explicit inputs only.
+    // 2. Resolve authentic distinct candidate package v0.2.0-rc.3 from explicit inputs only.
     // Arbitrary target searches and obsolete SHA fallbacks are forbidden.
     let new_pkg_source = if let Some(pkg_path) = std::env::var("RUNNERMESH_NEW_RC_PACKAGE_PATH")
         .ok()
@@ -4446,10 +4642,12 @@ fn regression_s4_authentic_dual_package_upgrade_rollback() {
         .filter(|p| p.is_file())
     {
         std::fs::canonicalize(pkg_path).expect("canonicalize RUNNERMESH_RC_PACKAGE_PATH")
-    } else if let Some(pkg_path) = [
-        std::path::PathBuf::from(r"..\..\runnermesh-160h-audit\2026-11-15\160H-REMAINING-CLOSEOUT-1e7123b\candidate\runnermesh-0.2.0-rc.2-windows-x64.zip"),
-        std::path::PathBuf::from(r"target\artifacts\lrm-rc\runnermesh-0.2.0-rc.2-windows-x64.zip"),
-    ].into_iter().find(|p| p.is_file()) {
+    } else if let Some(pkg_path) = [std::path::PathBuf::from(
+        r"target\artifacts\lrm-rc\runnermesh-0.2.0-rc.3-windows-x64.zip",
+    )]
+    .into_iter()
+    .find(|p| p.is_file())
+    {
         std::fs::canonicalize(pkg_path).expect("canonicalize candidate package")
     } else if let (Some(cli_str), Some(agent_str), Some(manifest_str), Some(commit_str)) = (
         std::env::var("RUNNERMESH_CANDIDATE_CLI_PATH").ok(),
@@ -4473,7 +4671,7 @@ fn regression_s4_authentic_dual_package_upgrade_rollback() {
 
         let new_pkg_input = runnermesh::PackageInput {
             provenance: runnermesh::PackageProvenance {
-                version: "0.2.0-rc.2".to_string(),
+                version: "0.2.0-rc.3".to_string(),
                 commit: commit_str,
                 channel: "rc".to_string(),
                 target: env!("RUNNERMESH_BUILD_TARGET").to_string(),
@@ -4481,10 +4679,11 @@ fn regression_s4_authentic_dual_package_upgrade_rollback() {
             cli_binary,
             agent_binary,
             agent_manifest: manifest_path,
+            desktop_binary: None,
         };
 
         let new_pkg_receipt = runnermesh::PackageVerifier::create(&new_pkg_input, &new_pkg_out)
-            .expect("Authentic creation of candidate v0.2.0-rc.2 package");
+            .expect("Authentic creation of candidate v0.2.0-rc.3 package");
         new_pkg_receipt.archive
     } else {
         panic!(
@@ -4494,13 +4693,13 @@ fn regression_s4_authentic_dual_package_upgrade_rollback() {
 
     let (new_manifest, _new_hash) = runnermesh::PackageVerifier::verify_with_hash(&new_pkg_source)
         .expect("Candidate package verification");
-    assert_eq!(new_manifest.provenance.version, "0.2.0-rc.2");
+    assert_eq!(new_manifest.provenance.version, "0.2.0-rc.3");
     assert_eq!(new_manifest.provenance.channel, "rc");
     assert_eq!(new_manifest.provenance.commit.len(), 40);
 
     let staging_2 = temp_root.join("staging-2");
     runnermesh::PackageVerifier::extract_runtime(&new_pkg_source, &staging_2)
-        .expect("extract candidate rc.2 archive");
+        .expect("extract candidate rc.3 archive");
 
     // Real PE execution proof: verify candidate binary identity and version match manifest provenance
     let candidate_cli = staging_2.join("runnermesh.exe");
@@ -4523,15 +4722,15 @@ fn regression_s4_authentic_dual_package_upgrade_rollback() {
         "version output must contain 'runnermesh'"
     );
     assert!(
-        version_str.contains("0.2.0-rc.2"),
-        "version output must contain '0.2.0-rc.2'"
+        version_str.contains("0.2.0-rc.3"),
+        "version output must contain '0.2.0-rc.3'"
     );
 
     let payload_2_hash = runnermesh::payload_sha256(&staging_2).expect("payload 2 sha256");
 
     assert_ne!(
         payload_1_hash, payload_2_hash,
-        "Authentic rc.1 and rc.2 must have distinct payload hashes"
+        "Authentic rc.1 and rc.3 must have distinct payload hashes"
     );
 
     // B10: Setup initial runner config in install_root with a distinct user mode to prove persistence
@@ -4546,15 +4745,15 @@ fn regression_s4_authentic_dual_package_upgrade_rollback() {
     // 3. Exercise full UpdateCoordinator: staging -> safe point deferral -> safe point activation -> rollback
     let update_coordinator = runnermesh::UpdateCoordinator::new(installation.clone());
     let update_req = runnermesh::UpdateRequest {
-        version: "0.2.0-rc.2".to_string(),
+        version: "0.2.0-rc.3".to_string(),
         payload: staging_2.clone(),
         expected_payload_sha256: payload_2_hash,
         compatible: true,
     };
 
-    let tx = update_coordinator.stage(&update_req).expect("stage rc.2");
+    let tx = update_coordinator.stage(&update_req).expect("stage rc.3");
     assert_eq!(tx.phase, runnermesh::UpdatePhase::ReadyToActivate);
-    assert_eq!(tx.requested_version, "0.2.0-rc.2");
+    assert_eq!(tx.requested_version, "0.2.0-rc.3");
     assert_eq!(tx.previous_version, "0.2.0-rc.1");
 
     // Deferral when active bound work is present
@@ -4587,14 +4786,14 @@ fn regression_s4_authentic_dual_package_upgrade_rollback() {
     );
     assert_eq!(
         installation.state().unwrap().active_version.as_deref(),
-        Some("0.2.0-rc.2"),
-        "Active version must advance to rc.2 upon idle activation"
+        Some("0.2.0-rc.3"),
+        "Active version must advance to rc.3 upon idle activation"
     );
     assert!(installation
         .active_agent_path()
         .unwrap()
         .to_string_lossy()
-        .contains("0.2.0-rc.2"));
+        .contains("0.2.0-rc.3"));
 
     // Verify config persists across activation
     assert!(

@@ -110,7 +110,14 @@ jobs:
       - name: Report cache state
         shell: bash
         run: echo "CARGO_CACHE_HIT=${{ steps.cargo-cache.outputs.cache-hit }}"
-      - name: Build release binaries and LRM RC package
+      - name: Setup Node for Desktop frontend
+        if: matrix.os == 'windows-latest'
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      - name: Build release binaries, Desktop, and LRM paired RC package
         if: matrix.os == 'windows-latest'
         shell: pwsh
         env:
@@ -120,22 +127,55 @@ jobs:
           $ErrorActionPreference = 'Stop'
           cargo build --locked --release --target x86_64-pc-windows-msvc --bins
           if ($LASTEXITCODE -ne 0) { throw 'release build failed' }
+
+          Push-Location desktop
+          npm ci
+          if ($LASTEXITCODE -ne 0) { throw 'desktop npm ci failed' }
+          npm run build
+          if ($LASTEXITCODE -ne 0) { throw 'desktop frontend build failed' }
+          Pop-Location
+          cargo build --locked --release --target x86_64-pc-windows-msvc `
+            --manifest-path desktop/src-tauri/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { throw 'desktop release build failed' }
+
           $binaryRoot = Join-Path $PWD 'target\x86_64-pc-windows-msvc\release'
+          $desktopExe = Join-Path $PWD 'desktop\src-tauri\target\x86_64-pc-windows-msvc\release\runnermesh-desktop.exe'
+          if (-not (Test-Path $desktopExe)) {
+            $desktopExe = Join-Path $PWD 'desktop\src-tauri\target\release\runnermesh-desktop.exe'
+          }
+          if (-not (Test-Path $desktopExe)) { throw "desktop binary missing at $desktopExe" }
+
           $pkgOut = Join-Path $PWD 'target\artifacts\lrm-rc'
           New-Item -ItemType Directory -Force -Path $pkgOut | Out-Null
-          Remove-Item -Force (Join-Path $pkgOut 'runnermesh-0.2.0-rc.2-windows-x64.zip') -ErrorAction SilentlyContinue
+          Remove-Item -Force (Join-Path $pkgOut 'runnermesh-0.2.0-rc.3-windows-x64.zip') -ErrorAction SilentlyContinue
           $pkgExe = Join-Path $binaryRoot 'runnermesh-package.exe'
           $cliExe = Join-Path $binaryRoot 'runnermesh.exe'
           $agentExe = Join-Path $binaryRoot 'runnermesh-agent.exe'
           $manifest = Join-Path $PWD 'resources\runnermesh-agent.manifest'
-          & $pkgExe create $pkgOut '0.2.0-rc.2' '${{ needs.classify.outputs.head_sha }}' 'rc' $cliExe $agentExe $manifest
+          $operatorIdentity = (& $pkgExe identity | ConvertFrom-Json)
+          if ($LASTEXITCODE -ne 0 `
+              -or $operatorIdentity.provenance.version -cne '0.2.0-rc.3' `
+              -or $operatorIdentity.provenance.commit -cne '${{ needs.classify.outputs.head_sha }}' `
+              -or $operatorIdentity.provenance.channel -cne 'rc' `
+              -or $operatorIdentity.provenance.target -cne 'x86_64-pc-windows-msvc') {
+            throw 'operator helper provenance does not match unified 0.2.0-rc.3 build identity'
+          }
+          & $pkgExe create $pkgOut '0.2.0-rc.3' '${{ needs.classify.outputs.head_sha }}' 'rc' `
+            $cliExe $agentExe $manifest $desktopExe
           if ($LASTEXITCODE -ne 0) { throw 'LRM RC package creation failed' }
-          $zipPathRc2 = Join-Path $pkgOut 'runnermesh-0.2.0-rc.2-windows-x64.zip'
-          & $pkgExe verify $zipPathRc2
+          $zipPathRc3 = Join-Path $pkgOut 'runnermesh-0.2.0-rc.3-windows-x64.zip'
+          $verified = & $pkgExe verify $zipPathRc3 | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0) { throw 'LRM RC package verification failed' }
+          if ($verified.provenance.version -cne '0.2.0-rc.3' `
+              -or $verified.provenance.commit -cne '${{ needs.classify.outputs.head_sha }}' `
+              -or $verified.provenance.channel -cne 'rc' `
+              -or $verified.provenance.target -cne 'x86_64-pc-windows-msvc') {
+            throw 'paired RC provenance tuple mismatch'
+          }
 
-          echo "RUNNERMESH_NEW_RC_PACKAGE_PATH=$zipPathRc2" >> $env:GITHUB_ENV
-          echo "RUNNERMESH_RC_PACKAGE_PATH=$zipPathRc2" >> $env:GITHUB_ENV
+          echo "RUNNERMESH_NEW_RC_PACKAGE_PATH=$zipPathRc3" >> $env:GITHUB_ENV
+          echo "RUNNERMESH_RC_PACKAGE_PATH=$zipPathRc3" >> $env:GITHUB_ENV
+          echo "RUNNERMESH_DESKTOP_PACKAGE_MEMBER=runnermesh-desktop.exe" >> $env:GITHUB_ENV
       - run: cargo test --all-targets
       - run: cargo clippy --all-targets --all-features -- -D warnings
       - name: Build and execute installed Windows release smoke
