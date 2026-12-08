@@ -1459,12 +1459,17 @@ fn run_native_tray_loop(
         let external_configured =
             select_external_desktop_tray(false, stable_desktop.is_some(), runtime_state_root);
         match try_claim_agent_native_tray(endpoint, controller, external_configured) {
-            AgentNativeTrayClaim::Claimed(guard) => Some(guard),
-            AgentNativeTrayClaim::YieldToDesktop => {
+            Ok(Some(guard)) => Some(guard),
+            Ok(None) => {
                 readiness.native_tray_ready.store(false, Ordering::Release);
                 return Ok(());
             }
-            AgentNativeTrayClaim::Unavailable => None,
+            Err(error) => {
+                readiness.native_tray_ready.store(false, Ordering::Release);
+                return Err(format!(
+                    "could not acquire Agent native tray ownership guard: {error}"
+                ));
+            }
         }
     } else {
         None
@@ -1679,26 +1684,32 @@ fn run_native_tray_loop(
     Ok(())
 }
 
-enum AgentNativeTrayClaim {
-    Claimed(crate::AgentNativeTrayGuard),
-    YieldToDesktop,
-    Unavailable,
-}
-
 fn try_claim_agent_native_tray(
     endpoint: &IpcEndpoint,
     controller: &mut TrayOwnershipController,
     external_configured: bool,
-) -> AgentNativeTrayClaim {
-    let Ok(guard) = crate::AgentNativeTrayGuard::acquire(endpoint) else {
-        return AgentNativeTrayClaim::Unavailable;
-    };
-    if crate::is_desktop_tray_owner_held(endpoint) {
+) -> Result<Option<crate::AgentNativeTrayGuard>, String> {
+    try_claim_agent_native_tray_with(
+        || crate::AgentNativeTrayGuard::acquire(endpoint).map_err(|error| error.to_string()),
+        || crate::is_desktop_tray_owner_held(endpoint),
+        controller,
+        external_configured,
+    )
+}
+
+fn try_claim_agent_native_tray_with<G>(
+    acquire_guard: impl FnOnce() -> Result<G, String>,
+    desktop_held: impl FnOnce() -> bool,
+    controller: &mut TrayOwnershipController,
+    external_configured: bool,
+) -> Result<Option<G>, String> {
+    let guard = acquire_guard()?;
+    if desktop_held() {
         let _ = controller.step(external_configured, true);
         drop(guard);
-        return AgentNativeTrayClaim::YieldToDesktop;
+        return Ok(None);
     }
-    AgentNativeTrayClaim::Claimed(guard)
+    Ok(Some(guard))
 }
 
 fn find_desktop_shortcut() -> Option<PathBuf> {
@@ -2638,7 +2649,7 @@ mod tests {
     #[test]
     fn agent_dekker_recheck_yields_without_creating_native_tray_when_desktop_active() {
         use super::{
-            try_claim_agent_native_tray, AgentNativeTrayClaim, TrayOwnershipController,
+            try_claim_agent_native_tray, try_claim_agent_native_tray_with, TrayOwnershipController,
             TrayOwnershipMode,
         };
 
@@ -2648,17 +2659,30 @@ mod tests {
             .as_nanos();
         let endpoint = crate::IpcEndpoint::for_test_scope(format!("agent-dekker-{nonce}"));
 
-        // Desktop has already published its active event concurrently.
+        // 1. Guard acquisition failure MUST fail closed (Err), never allowing an
+        //    unguarded NativeTrayBackend to be created.
+        let mut fail_ctrl = TrayOwnershipController::new(false, 0);
+        let failed: Result<Option<()>, String> = try_claim_agent_native_tray_with(
+            || Err("CreateEventW failed".to_owned()),
+            || false,
+            &mut fail_ctrl,
+            true,
+        );
+        assert!(
+            failed.is_err(),
+            "unavailable AgentNativeTrayGuard must fail closed instead of creating an unguarded tray"
+        );
+
+        // 2. Desktop has already published its active event concurrently -> yield cleanly.
         let desktop_guard = crate::DesktopTrayOwnerGuard::acquire(&endpoint)
             .unwrap()
             .expect("desktop guard acquires");
         let mut ctrl = TrayOwnershipController::new(false, 0);
         assert_eq!(ctrl.mode(), TrayOwnershipMode::NativeAgent);
 
-        assert!(matches!(
-            try_claim_agent_native_tray(&endpoint, &mut ctrl, true),
-            AgentNativeTrayClaim::YieldToDesktop
-        ));
+        assert!(try_claim_agent_native_tray(&endpoint, &mut ctrl, true)
+            .unwrap()
+            .is_none());
         assert_eq!(ctrl.mode(), TrayOwnershipMode::ExternalDesktop);
         // Agent dropped its guard cleanly so Desktop's wait completes immediately.
         assert!(crate::wait_for_agent_native_tray_release(
@@ -2666,12 +2690,11 @@ mod tests {
             std::time::Duration::from_millis(50)
         ));
 
-        // Once Desktop exits, Agent cleanly claims native tray ownership.
+        // 3. Once Desktop exits, Agent cleanly claims native tray ownership.
         drop(desktop_guard);
-        assert!(matches!(
-            try_claim_agent_native_tray(&endpoint, &mut ctrl, true),
-            AgentNativeTrayClaim::Claimed(_)
-        ));
+        assert!(try_claim_agent_native_tray(&endpoint, &mut ctrl, true)
+            .unwrap()
+            .is_some());
     }
 }
 
