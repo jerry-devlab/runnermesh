@@ -1832,7 +1832,10 @@ impl<B: ScmControlBackend + Send + Sync + 'static> MultiRunnerLifecycleBackend
                 match snap {
                     Ok(s) => {
                         scm_state = Some(s.observation.state);
-                        let busy = matches!(s.observation.state, DiscoveredLifecycle::Busy);
+                        listener_state = s.listener_state;
+                        let effective_lifecycle = s.listener_state.unwrap_or(s.observation.state);
+                        let busy = s.worker_present.unwrap_or(false)
+                            || matches!(effective_lifecycle, DiscoveredLifecycle::Busy);
                         // Refuse drift while planning, before the Agent can write the
                         // selector or request a change through the SCM helper.
                         let binding_matches = target_reg
@@ -1851,17 +1854,11 @@ impl<B: ScmControlBackend + Send + Sync + 'static> MultiRunnerLifecycleBackend
                             reason_code = Some("runners-ownership-unverified");
                         } else if matches!(s.observation.state, DiscoveredLifecycle::Unknown) {
                             reason_code = Some("runners-scm-state-unknown");
-                        }
-                        if matches!(
-                            s.observation.state,
-                            DiscoveredLifecycle::Listening | DiscoveredLifecycle::Busy
-                        ) {
-                            listener_state = Some(s.observation.state);
-                        } else if matches!(s.observation.state, DiscoveredLifecycle::Stopped) {
-                            listener_state = Some(DiscoveredLifecycle::Stopped);
+                        } else if matches!(effective_lifecycle, DiscoveredLifecycle::Unknown) {
+                            reason_code = Some("runners-process-evidence-incomplete");
                         }
                         (
-                            s.observation.state,
+                            effective_lifecycle,
                             s.observation.ownership_verified
                                 && s.observation.image_path_matches
                                 && binding_matches,
@@ -6600,5 +6597,66 @@ mod tests {
         assert!(core.session_homes_for_test().is_empty());
         assert_eq!(core.discovery_generation_for_test(), generation);
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn raw_scm_state_and_independent_listener_observation_stay_distinct() {
+        let scm = crate::MockScmBackend::new();
+        scm.insert(crate::MockServiceRecord {
+            observation: crate::ServiceObservation {
+                service_name: "fixture.scm.split".to_owned(),
+                state: crate::DiscoveredLifecycle::Listening,
+                start_mode: crate::ServiceStartMode::Automatic,
+                image_path_matches: true,
+                ownership_verified: true,
+            },
+            worker_busy: false,
+            image_token: "img-tok".to_owned(),
+            execution_identity_token: "id-tok".to_owned(),
+        });
+        // SCM reports Running (Listening), while independent process observation
+        // reports Listener Stopped (e.g., crashed Listener under running wrapper).
+        scm.set_listener_observation(
+            "fixture.scm.split",
+            Some((crate::DiscoveredLifecycle::Stopped, false)),
+        );
+
+        let helper =
+            crate::PrivilegedScmHelper::new(scm.clone(), crate::LiveScmExecutionGate::CLOSED);
+        let backend = crate::AuthoritativeMultiRunnerLifecycleBackend::new(helper);
+        let scope = crate::RegistrationScope::Repository {
+            owner: "org".to_owned(),
+            repository: "repo".to_owned(),
+        };
+        backend.register_runner_target_with_service(
+            "key-split",
+            scope.clone(),
+            42,
+            Some("fixture.scm.split"),
+        );
+
+        let observations = backend.observe_runners(&["key-split".to_owned()]);
+        assert_eq!(observations.len(), 1);
+        let obs = &observations[0];
+        assert_eq!(obs.scm_state, Some(crate::DiscoveredLifecycle::Listening));
+        assert_eq!(
+            obs.listener_state,
+            Some(crate::DiscoveredLifecycle::Stopped)
+        );
+        assert_eq!(obs.lifecycle, crate::DiscoveredLifecycle::Stopped);
+        assert!(!obs.worker_present);
+
+        // Now SCM stays Listening while independent process observation detects
+        // an active Worker (Busy).
+        scm.set_listener_observation(
+            "fixture.scm.split",
+            Some((crate::DiscoveredLifecycle::Busy, true)),
+        );
+        let busy_observations = backend.observe_runners(&["key-split".to_owned()]);
+        let busy = &busy_observations[0];
+        assert_eq!(busy.scm_state, Some(crate::DiscoveredLifecycle::Listening));
+        assert_eq!(busy.listener_state, Some(crate::DiscoveredLifecycle::Busy));
+        assert_eq!(busy.lifecycle, crate::DiscoveredLifecycle::Busy);
+        assert!(busy.worker_present);
     }
 }

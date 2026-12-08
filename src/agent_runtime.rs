@@ -63,7 +63,7 @@ struct RuntimeEvidence {
 /// Agent's doctor output. These facts never grant runner-control authority.
 struct RuntimeReadiness {
     native_tray_ready: AtomicBool,
-    desktop_tray_external: bool,
+    desktop_tray_external: AtomicBool,
     runner_observer_configured: bool,
     supervisor_adapter_ready: bool,
     runner_control_configured: bool,
@@ -78,7 +78,7 @@ impl RuntimeReadiness {
         });
         Self {
             native_tray_ready: AtomicBool::new(false),
-            desktop_tray_external: false,
+            desktop_tray_external: AtomicBool::new(false),
             runner_observer_configured,
             supervisor_adapter_ready,
             runner_control_configured,
@@ -153,10 +153,10 @@ pub fn run_installed_agent(install_root: PathBuf) -> Result<(), AgentRunError> {
             "installed Agent is not the ledger-owned stable executable".to_owned(),
         ));
     }
-    let desktop_installed = installation
+    let stable_desktop = installation
         .active_desktop_path()
         .map_err(|error| AgentRunError::Startup(error.to_string()))?
-        .is_some();
+        .map(|_| installation.stable_desktop_entry());
     let binding = installation
         .runtime_binding()
         .map_err(|error| AgentRunError::Startup(error.to_string()))?;
@@ -233,7 +233,7 @@ pub fn run_installed_agent(install_root: PathBuf) -> Result<(), AgentRunError> {
         false,
         binding.as_ref(),
         Duration::from_secs(5),
-        desktop_installed,
+        stable_desktop,
     )
 }
 
@@ -1002,15 +1002,18 @@ pub fn run_agent_with_shutdown_timeout(
     runtime_binding: Option<&crate::InstalledRuntimeBinding>,
     shutdown_timeout: Duration,
 ) -> Result<(), AgentRunError> {
-    let desktop_installed = !development_controls
-        && runtime_state_root
+    let stable_desktop = if development_controls {
+        None
+    } else {
+        runtime_state_root
             .parent()
             .and_then(Path::parent)
-            .is_some_and(|root| {
-                let candidate = root.join("bin").join("runnermesh-desktop.exe");
+            .map(|root| root.join("bin").join("runnermesh-desktop.exe"))
+            .filter(|candidate| {
                 candidate.is_file()
-                    && !crate::installation::is_reparse_point(&candidate).unwrap_or(true)
-            });
+                    && !crate::installation::is_reparse_point(candidate).unwrap_or(true)
+            })
+    };
     run_agent_internal(
         config_path,
         runtime_state_root,
@@ -1020,7 +1023,7 @@ pub fn run_agent_with_shutdown_timeout(
         development_controls,
         runtime_binding,
         shutdown_timeout,
-        desktop_installed,
+        stable_desktop,
     )
 }
 
@@ -1034,7 +1037,7 @@ fn run_agent_internal(
     development_controls: bool,
     runtime_binding: Option<&crate::InstalledRuntimeBinding>,
     shutdown_timeout: Duration,
-    desktop_installed: bool,
+    stable_desktop: Option<PathBuf>,
 ) -> Result<(), AgentRunError> {
     // Acquire the user-scoped authority guard before constructing a configured
     // core or performing any observation/reconciliation that could mutate the
@@ -1045,10 +1048,16 @@ fn run_agent_internal(
         .map_err(|error| AgentRunError::Startup(error.to_string()))?;
     let runner_home = observer.runner_home.as_deref().map(Path::to_path_buf);
     let runner_control_configured = matches!(&reconciler, RuntimeReconciler::Configured(_));
-    let mut readiness =
+    let readiness =
         RuntimeReadiness::from_runner_home(runner_home.as_deref(), runner_control_configured);
-    readiness.desktop_tray_external =
-        select_external_desktop_tray(development_controls, desktop_installed, &runtime_state_root);
+    let initial_external = select_external_desktop_tray(
+        development_controls,
+        stable_desktop.is_some(),
+        &runtime_state_root,
+    );
+    readiness
+        .desktop_tray_external
+        .store(initial_external, Ordering::Release);
     let readiness = Arc::new(readiness);
     let mut core = assemble_installed_core(config_path, observer, reconciler, multi_runner_backend)
         .map_err(AgentRunError::Startup)?;
@@ -1101,24 +1110,134 @@ fn run_agent_internal(
         pipe_native_handle,
     );
 
-    let result = if readiness.desktop_tray_external {
-        run_external_tray_loop(
-            &runtime_state_root,
-            &initial_snapshot,
-            snapshot_receiver,
-            &exit,
-        )
-    } else {
-        run_native_tray_loop(
-            &runtime_state_root,
-            initial_snapshot,
-            snapshot_receiver,
-            Arc::clone(&exit),
-            readiness,
-            development_controls,
-        )
-    };
+    let mut controller = TrayOwnershipController::new(initial_external, 5);
+    let mut current_snapshot = initial_snapshot;
+    let mut result = Ok(());
+    while !exit.requested.load(Ordering::Acquire) {
+        match controller.mode() {
+            TrayOwnershipMode::ExternalDesktop => {
+                readiness
+                    .desktop_tray_external
+                    .store(true, Ordering::Release);
+                readiness.native_tray_ready.store(false, Ordering::Release);
+                match run_external_tray_loop(
+                    &runtime_state_root,
+                    &mut current_snapshot,
+                    &snapshot_receiver,
+                    &exit,
+                    stable_desktop.as_deref(),
+                    &mut controller,
+                ) {
+                    Ok(()) => {}
+                    Err(error) => {
+                        result = Err(error);
+                        break;
+                    }
+                }
+            }
+            TrayOwnershipMode::NativeAgent => {
+                readiness
+                    .desktop_tray_external
+                    .store(false, Ordering::Release);
+                match run_native_tray_loop(
+                    &runtime_state_root,
+                    &mut current_snapshot,
+                    &snapshot_receiver,
+                    Arc::clone(&exit),
+                    Arc::clone(&readiness),
+                    development_controls,
+                    stable_desktop.as_deref(),
+                    &mut controller,
+                ) {
+                    Ok(()) => {}
+                    Err(error) => {
+                        result = Err(error);
+                        break;
+                    }
+                }
+            }
+        }
+    }
     finish_agent_session(session, result, shutdown_timeout)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TrayOwnershipMode {
+    NativeAgent,
+    ExternalDesktop,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TrayTransition {
+    None,
+    YieldToExternalDesktop,
+    FallbackToNativeAgent,
+}
+
+/// Deterministic coordinator preventing both duplicate trays (2 trays) and
+/// trayless sessions (0 trays) across Desktop startup, exit, and restart.
+#[derive(Clone, Debug)]
+struct TrayOwnershipController {
+    mode: TrayOwnershipMode,
+    grace_polls_remaining: u8,
+}
+
+impl TrayOwnershipController {
+    fn new(initial_external_configured: bool, startup_grace_polls: u8) -> Self {
+        if initial_external_configured {
+            Self {
+                mode: TrayOwnershipMode::ExternalDesktop,
+                grace_polls_remaining: startup_grace_polls,
+            }
+        } else {
+            Self {
+                mode: TrayOwnershipMode::NativeAgent,
+                grace_polls_remaining: 0,
+            }
+        }
+    }
+
+    fn mode(&self) -> TrayOwnershipMode {
+        self.mode
+    }
+
+    fn step(&mut self, external_configured: bool, desktop_running: bool) -> TrayTransition {
+        if !external_configured {
+            self.grace_polls_remaining = 0;
+            if self.mode == TrayOwnershipMode::ExternalDesktop {
+                self.mode = TrayOwnershipMode::NativeAgent;
+                return TrayTransition::FallbackToNativeAgent;
+            }
+            return TrayTransition::None;
+        }
+        if desktop_running {
+            self.grace_polls_remaining = 0;
+            if self.mode == TrayOwnershipMode::NativeAgent {
+                self.mode = TrayOwnershipMode::ExternalDesktop;
+                return TrayTransition::YieldToExternalDesktop;
+            }
+            return TrayTransition::None;
+        }
+        if self.mode == TrayOwnershipMode::ExternalDesktop {
+            if self.grace_polls_remaining > 0 {
+                self.grace_polls_remaining -= 1;
+                return TrayTransition::None;
+            }
+            self.mode = TrayOwnershipMode::NativeAgent;
+            return TrayTransition::FallbackToNativeAgent;
+        }
+        TrayTransition::None
+    }
+}
+
+fn observe_installed_desktop_running(stable_desktop: Option<&Path>) -> bool {
+    let Some(desktop) = stable_desktop else {
+        return false;
+    };
+    matches!(
+        crate::is_exact_process_image_running(desktop),
+        Ok(crate::ProcessImagePresence::Present)
+    )
 }
 
 fn select_external_desktop_tray(
@@ -1145,31 +1264,46 @@ fn desktop_tray_selected(root: &Path) -> bool {
 
 fn run_external_tray_loop(
     root: &Path,
-    initial_snapshot: &AgentSnapshot,
-    snapshots: Receiver<AgentSnapshot>,
+    current_snapshot: &mut AgentSnapshot,
+    snapshots: &Receiver<AgentSnapshot>,
     exit: &RuntimeExitState,
+    stable_desktop: Option<&Path>,
+    controller: &mut TrayOwnershipController,
 ) -> Result<(), String> {
-    write_runtime_evidence(root, initial_snapshot, 0, false)?;
+    write_runtime_evidence(root, current_snapshot, 0, false)?;
     write_runtime_stage(root, "runtime-ready")?;
     let mut preferences = (
-        initial_snapshot.ui_preferences.clone(),
-        initial_snapshot.effective_ui_preferences,
+        current_snapshot.ui_preferences.clone(),
+        current_snapshot.effective_ui_preferences,
     );
+    let mut last_liveness_check = Instant::now();
     while !exit.requested.load(Ordering::Acquire) {
         match snapshots.recv_timeout(Duration::from_millis(200)) {
             Ok(snapshot) => {
+                *current_snapshot = snapshot;
                 let next = (
-                    snapshot.ui_preferences.clone(),
-                    snapshot.effective_ui_preferences,
+                    current_snapshot.ui_preferences.clone(),
+                    current_snapshot.effective_ui_preferences,
                 );
                 if next != preferences {
-                    write_runtime_evidence(root, &snapshot, 0, false)?;
+                    write_runtime_evidence(root, current_snapshot, 0, false)?;
                     preferences = next;
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 return Err("Agent snapshot producers disconnected".into());
+            }
+        }
+        if last_liveness_check.elapsed() >= Duration::from_secs(1) {
+            last_liveness_check = Instant::now();
+            let external_configured =
+                select_external_desktop_tray(false, stable_desktop.is_some(), root);
+            let desktop_running = observe_installed_desktop_running(stable_desktop);
+            if controller.step(external_configured, desktop_running)
+                == TrayTransition::FallbackToNativeAgent
+            {
+                return Ok(());
             }
         }
     }
@@ -1300,17 +1434,19 @@ fn spawn_pipe_loop(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_native_tray_loop(
     runtime_state_root: &Path,
-    initial_snapshot: AgentSnapshot,
-    snapshots: Receiver<AgentSnapshot>,
+    current_snapshot: &mut AgentSnapshot,
+    snapshots: &Receiver<AgentSnapshot>,
     exit: Arc<RuntimeExitState>,
     readiness: Arc<RuntimeReadiness>,
     development_controls: bool,
+    stable_desktop: Option<&Path>,
+    controller: &mut TrayOwnershipController,
 ) -> Result<(), String> {
     let transport = LocalAgentTransport::new(Duration::from_secs(2));
     let mut frontend = NativeTrayEventLoop::new(transport);
-    let mut current_snapshot = initial_snapshot;
     let initial_render = frontend
         .apply(TrayUiUpdate::Snapshot(current_snapshot.clone()))
         .map_err(|error| error.to_string())?
@@ -1338,13 +1474,14 @@ fn run_native_tray_loop(
     let mut refreshes = 1;
     write_runtime_evidence(
         runtime_state_root,
-        &current_snapshot,
+        current_snapshot,
         refreshes,
         development_controls,
     )?;
     write_runtime_stage(runtime_state_root, "runtime-ready")?;
     write_hint_evidence(runtime_state_root, &mut native)?;
 
+    let mut last_desktop_check = Instant::now();
     while !exit.requested.load(Ordering::Acquire) {
         pump_windows_messages();
         if native.take_dpi_refresh_request() {
@@ -1359,7 +1496,7 @@ fn run_native_tray_loop(
             refreshes += 1;
             write_runtime_evidence(
                 runtime_state_root,
-                &current_snapshot,
+                current_snapshot,
                 refreshes,
                 development_controls,
             )?;
@@ -1377,11 +1514,11 @@ fn run_native_tray_loop(
                 if let Some(snapshot) = maybe_toggle_menu_hints_for_development(
                     runtime_state_root,
                     &mut frontend,
-                    &current_snapshot,
+                    current_snapshot,
                     request_name,
                     enabled,
                 )? {
-                    current_snapshot = snapshot;
+                    *current_snapshot = snapshot;
                     let render = frontend
                         .current_render()
                         .expect("a successful development tray action updates the render");
@@ -1393,7 +1530,7 @@ fn run_native_tray_loop(
                     refreshes += 1;
                     write_runtime_evidence(
                         runtime_state_root,
-                        &current_snapshot,
+                        current_snapshot,
                         refreshes,
                         development_controls,
                     )?;
@@ -1419,14 +1556,14 @@ fn run_native_tray_loop(
             refreshes += 1;
             write_runtime_evidence(
                 runtime_state_root,
-                &current_snapshot,
+                current_snapshot,
                 refreshes,
                 development_controls,
             )?;
         }
 
         while let Ok(snapshot) = snapshots.try_recv() {
-            current_snapshot = snapshot;
+            *current_snapshot = snapshot;
             let render = frontend
                 .apply(TrayUiUpdate::Snapshot(current_snapshot.clone()))
                 .map_err(|error| error.to_string())?;
@@ -1438,7 +1575,7 @@ fn run_native_tray_loop(
             refreshes += 1;
             write_runtime_evidence(
                 runtime_state_root,
-                &current_snapshot,
+                current_snapshot,
                 refreshes,
                 development_controls,
             )?;
@@ -1470,11 +1607,11 @@ fn run_native_tray_loop(
                 continue;
             }
             match frontend
-                .activate(&action, &current_snapshot)
+                .activate(&action, current_snapshot)
                 .map_err(|error| error.to_string())?
             {
                 crate::TrayActionResult::Snapshot(snapshot) => {
-                    current_snapshot = *snapshot;
+                    *current_snapshot = *snapshot;
                     let render = frontend
                         .current_render()
                         .expect("a successful tray action updates the render");
@@ -1486,7 +1623,7 @@ fn run_native_tray_loop(
                     refreshes += 1;
                     write_runtime_evidence(
                         runtime_state_root,
-                        &current_snapshot,
+                        current_snapshot,
                         refreshes,
                         development_controls,
                     )?;
@@ -1504,6 +1641,22 @@ fn run_native_tray_loop(
                 crate::TrayActionResult::Doctor(_)
                 | crate::TrayActionResult::Rejected(_)
                 | crate::TrayActionResult::NoOp => {}
+            }
+        }
+
+        if !development_controls
+            && stable_desktop.is_some()
+            && last_desktop_check.elapsed() >= Duration::from_secs(1)
+        {
+            last_desktop_check = Instant::now();
+            let external_configured =
+                select_external_desktop_tray(false, stable_desktop.is_some(), runtime_state_root);
+            let desktop_running = observe_installed_desktop_running(stable_desktop);
+            if controller.step(external_configured, desktop_running)
+                == TrayTransition::YieldToExternalDesktop
+            {
+                readiness.native_tray_ready.store(false, Ordering::Release);
+                return Ok(());
             }
         }
 
@@ -2088,7 +2241,8 @@ fn append_runtime_doctor_checks(
         DoctorStatus::Warn
     };
     let native_tray_ready = readiness.native_tray_ready.load(Ordering::Acquire);
-    let runtime_ready = (native_tray_ready || readiness.desktop_tray_external) && probes_ready;
+    let desktop_tray_external = readiness.desktop_tray_external.load(Ordering::Acquire);
+    let runtime_ready = (native_tray_ready || desktop_tray_external) && probes_ready;
     let control_status = if readiness.runner_control_configured {
         admission_control_doctor_status(snapshot.admission_control.lifecycle)
     } else {
@@ -2114,18 +2268,17 @@ fn append_runtime_doctor_checks(
     report.checks.extend([
         check("agent-runtime", DoctorStatus::Pass, None),
         check(
-            if readiness.desktop_tray_external {
+            if desktop_tray_external {
                 "external-desktop-tray"
             } else {
                 "native-tray"
             },
-            if native_tray_ready || readiness.desktop_tray_external {
+            if native_tray_ready || desktop_tray_external {
                 DoctorStatus::Pass
             } else {
                 DoctorStatus::Warn
             },
-            (!native_tray_ready && !readiness.desktop_tray_external)
-                .then_some("native-tray-starting"),
+            (!native_tray_ready && !desktop_tray_external).then_some("native-tray-starting"),
         ),
         check("local-ipc", DoctorStatus::Pass, None),
         check(
@@ -2389,6 +2542,41 @@ mod tests {
         assert!(!super::select_external_desktop_tray(false, true, &root));
 
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn tray_ownership_controller_prevents_zero_and_duplicate_trays() {
+        use super::{TrayOwnershipController, TrayOwnershipMode, TrayTransition};
+
+        // 1. Starts in ExternalDesktop with 2-poll startup grace window.
+        let mut ctrl = TrayOwnershipController::new(true, 2);
+        assert_eq!(ctrl.mode(), TrayOwnershipMode::ExternalDesktop);
+        assert_eq!(ctrl.step(true, false), TrayTransition::None);
+        assert_eq!(ctrl.step(true, false), TrayTransition::None);
+        // Desktop did not come up after grace -> fallback to NativeAgent (never 0 trays).
+        assert_eq!(
+            ctrl.step(true, false),
+            TrayTransition::FallbackToNativeAgent
+        );
+        assert_eq!(ctrl.mode(), TrayOwnershipMode::NativeAgent);
+
+        // 2. Desktop launches later -> Agent yields cleanly to ExternalDesktop (never 2 trays).
+        assert_eq!(
+            ctrl.step(true, true),
+            TrayTransition::YieldToExternalDesktop
+        );
+        assert_eq!(ctrl.mode(), TrayOwnershipMode::ExternalDesktop);
+
+        // 3. Desktop exits cleanly or crashes -> immediate fallback (grace already spent).
+        assert_eq!(
+            ctrl.step(true, false),
+            TrayTransition::FallbackToNativeAgent
+        );
+        assert_eq!(ctrl.mode(), TrayOwnershipMode::NativeAgent);
+
+        // 4. Marker disabled while Desktop running -> never yields to Desktop.
+        assert_eq!(ctrl.step(false, true), TrayTransition::None);
+        assert_eq!(ctrl.mode(), TrayOwnershipMode::NativeAgent);
     }
 }
 

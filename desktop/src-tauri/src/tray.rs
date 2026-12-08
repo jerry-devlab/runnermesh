@@ -4,9 +4,8 @@
 use std::{sync::Mutex, time::Duration};
 
 use runnermesh::{
-    AgentCommand, AgentResponse, AgentSnapshot, DiscoveredLifecycle, EnrollmentState,
-    InventoryStatus, IpcEndpoint, RunnerInventory, RunnerPresentationStatus, RunnerRecordView,
-    UserMode, ZenOverride,
+    AgentCommand, AgentResponse, AgentSnapshot, EnrollmentState, InventoryStatus, IpcEndpoint,
+    RunnerInventory, RunnerPresentationStatus, RunnerRecordView, UserMode, ZenOverride,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{
@@ -538,32 +537,19 @@ fn epoch_ms() -> u64 {
         .unwrap_or_default()
 }
 
-fn icon_state(row: &RunnerRecordView, service: Option<&InventoryStatus>) -> IconState {
-    // Authoritative RunnersStatus presentation wins over inventory when the
-    // control plane reports Unknown/Refused/Draining/Busy.
+fn icon_state(row: &RunnerRecordView, _service: Option<&InventoryStatus>) -> IconState {
+    // Authoritative RunnersStatus presentation takes priority over cached
+    // inventory across all states (matching Overview fleetBucket and List).
     match row.presentation_status {
-        RunnerPresentationStatus::Draining => return IconState::Draining,
+        RunnerPresentationStatus::Draining => IconState::Draining,
         RunnerPresentationStatus::Refused | RunnerPresentationStatus::Unknown => {
-            return IconState::Attention;
+            IconState::Attention
         }
-        RunnerPresentationStatus::Busy => return IconState::Busy,
-        _ => {}
-    }
-    if let Some(service) =
-        service.filter(|status| epoch_ms().saturating_sub(status.checked_at_unix_ms) <= 15_000)
-    {
-        return match service.lifecycle {
-            DiscoveredLifecycle::Busy => IconState::Busy,
-            DiscoveredLifecycle::Listening => IconState::Listening,
-            DiscoveredLifecycle::Stopped if !row.desired_enabled => IconState::Stopped,
-            _ => IconState::Attention,
-        };
-    }
-    match row.presentation_status {
         RunnerPresentationStatus::Busy => IconState::Busy,
         RunnerPresentationStatus::Enabled => IconState::Listening,
+        RunnerPresentationStatus::Disabled => IconState::Stopped,
         RunnerPresentationStatus::Stopped if !row.desired_enabled => IconState::Stopped,
-        _ => IconState::Attention,
+        RunnerPresentationStatus::Stopped => IconState::Attention,
     }
 }
 
@@ -655,7 +641,7 @@ mod placement_tests {
     fn icon_state_prefers_authoritative_status_over_stale_inventory() {
         let stale_listening = InventoryStatus {
             key: "runner-a".to_owned(),
-            lifecycle: DiscoveredLifecycle::Listening,
+            lifecycle: runnermesh::DiscoveredLifecycle::Listening,
             checked_at_unix_ms: epoch_ms(),
             reason: None,
             service_state: None,
@@ -704,6 +690,21 @@ mod placement_tests {
                 Some(&stale_listening)
             ),
             IconState::Busy
+        );
+        // STOPPED with desired_enabled=true must NEVER show Listening even if
+        // cached inventory still reports listening.
+        assert_eq!(
+            icon_state(
+                &make_row(RunnerPresentationStatus::Stopped),
+                Some(&stale_listening)
+            ),
+            IconState::Attention
+        );
+        let mut stopped_disabled = make_row(RunnerPresentationStatus::Stopped);
+        stopped_disabled.desired_enabled = false;
+        assert_eq!(
+            icon_state(&stopped_disabled, Some(&stale_listening)),
+            IconState::Stopped
         );
     }
 }

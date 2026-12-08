@@ -5,7 +5,7 @@
   import Overview from './Overview.svelte'
   import { cachedInventory, call, hostMetrics, isSandbox, takeTrayNavigation, traySnapshot } from './bridge'
   import type { Action, Candidate, Doctor, FleetBucket, HostMetrics, Inventory, InventorySource, InventoryStatus, Locations, ResourceSample, Runner, Snapshot, TraySnapshot, UiPreferences } from './bridge'
-  import { fleetBucket, fleetLabels, fleetOrder } from './fleet'
+  import { fleetBucket, fleetLabels, fleetOrder, runnerDisplayState } from './fleet'
   import { inventoryRevision, lastRetryStatus, lastScanStatus, observationReasons as collectObservationReasons, scanSources, scanStatus } from './inventory'
 
   const pages = [
@@ -226,11 +226,7 @@
   }
 
   function runnerState(item: Runner) {
-    if (item.presentation_status === 'UNKNOWN' || item.presentation_status === 'REFUSED'
-      || item.presentation_status === 'DRAINING' || item.presentation_status === 'BUSY') {
-      return item.presentation_status
-    }
-    return currentService(item)?.lifecycle.toUpperCase() ?? item.presentation_status
+    return runnerDisplayState(item, currentService(item))
   }
 
   function bucketFor(item: Runner) {
@@ -242,8 +238,8 @@
       const reason = item.observation?.reason_code ?? item.item_reason_code
       return reason ? `状态未知 · ${reason}` : format(item.presentation_status)
     }
-    if (item.presentation_status === 'REFUSED' || item.presentation_status === 'DRAINING'
-      || item.presentation_status === 'BUSY') {
+    const state = runnerDisplayState(item, currentService(item))
+    if (state === item.presentation_status) {
       return format(item.presentation_status)
     }
     const observation = currentService(item)

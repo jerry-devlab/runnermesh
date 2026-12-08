@@ -302,6 +302,21 @@ impl UpdateCoordinator {
         safe_point: SafePointObservation,
         health: HealthObservation,
     ) -> Result<UpdateReceipt, UpdateError> {
+        self.activate_installed_slot_with_health_check(target_version, safe_point, |_, _| {
+            health.clone()
+        })
+    }
+
+    /// Executes a durable activation (or rollback) to an already-installed,
+    /// ledger-verified immutable slot and evaluates `verify_health` AFTER the
+    /// slot switch commits to `Switched` so the `Committed` receipt is bound to
+    /// an actual postcondition check (rolling back cleanly on failure).
+    pub fn activate_installed_slot_with_health_check(
+        &self,
+        target_version: &str,
+        safe_point: SafePointObservation,
+        verify_health: impl FnOnce(&Installation, &str) -> HealthObservation,
+    ) -> Result<UpdateReceipt, UpdateError> {
         validate_update_version(target_version)?;
         if let Some(existing) = self.transaction()? {
             if !existing.phase.terminal() {
@@ -327,20 +342,23 @@ impl UpdateCoordinator {
                             actual: actual_digest,
                         });
                     }
-                    return self.activate(safe_point, health);
+                    return self.activate_with_health_check(safe_point, verify_health);
+                }
+                if safe_point != SafePointObservation::Idle {
+                    return Err(UpdateError::UnreconciledTransaction(existing.phase));
                 }
                 let recovered = self.reconcile()?;
                 if recovered.outcome == UpdateOutcome::RecoveredStaged {
                     let current_tx = self.transaction()?.ok_or(UpdateError::NoTransaction)?;
                     if current_tx.requested_version == target_version {
-                        return self.activate(safe_point, health);
+                        return self.activate_with_health_check(safe_point, verify_health);
                     }
                     return Err(UpdateError::UnreconciledTransaction(current_tx.phase));
                 }
             }
         }
         let _ = self.begin_installed_activation(target_version)?;
-        self.activate(safe_point, health)
+        self.activate_with_health_check(safe_point, verify_health)
     }
 
     /// Activates only at a supplied idle safe point. An active job produces a
@@ -349,6 +367,17 @@ impl UpdateCoordinator {
         &self,
         safe_point: SafePointObservation,
         health: HealthObservation,
+    ) -> Result<UpdateReceipt, UpdateError> {
+        self.activate_with_health_check(safe_point, |_, _| health.clone())
+    }
+
+    /// Activates at a verified idle safe point and runs `verify_health` AFTER
+    /// switching the active slot so commit receipts reflect real postcondition
+    /// verification.
+    pub fn activate_with_health_check(
+        &self,
+        safe_point: SafePointObservation,
+        verify_health: impl FnOnce(&Installation, &str) -> HealthObservation,
     ) -> Result<UpdateReceipt, UpdateError> {
         let mut transaction = self.transaction()?.ok_or(UpdateError::NoTransaction)?;
         if !matches!(
@@ -378,6 +407,7 @@ impl UpdateCoordinator {
             .select_active(&transaction.requested_version)?;
         transaction.phase = UpdatePhase::Switched;
         self.write_transaction(&transaction)?;
+        let health = verify_health(&self.installation, &transaction.requested_version);
         if health != HealthObservation::Healthy {
             self.installation
                 .select_active(&transaction.previous_version)?;
@@ -402,6 +432,7 @@ impl UpdateCoordinator {
     /// known previous slot, but refuses third-party active-version drift or a
     /// damaged/missing owned slot.
     pub fn reconcile(&self) -> Result<ReconcileReceipt, UpdateError> {
+        let _ = self.installation.reconcile_pending_transaction()?;
         let mut transaction = self.transaction()?.ok_or(UpdateError::NoTransaction)?;
         let current = self.active_version()?;
         if transaction.phase.terminal() {

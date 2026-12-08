@@ -116,6 +116,23 @@ struct DesktopConnection {
     endpoint: Option<IpcEndpoint>,
     sandbox: bool,
     start_in_tray: bool,
+    owns_tray: bool,
+}
+
+fn should_create_desktop_tray(sandbox: bool, marker_enabled: bool) -> bool {
+    sandbox || marker_enabled
+}
+
+fn installed_desktop_tray_enabled() -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let Some(install_root) = exe.parent().and_then(|bin| bin.parent()) else {
+        return false;
+    };
+    runnermesh::Installation::new(install_root)
+        .is_desktop_tray_enabled()
+        .unwrap_or(false)
 }
 
 impl DesktopConnection {
@@ -123,10 +140,12 @@ impl DesktopConnection {
         let mut args = std::env::args().skip(1);
         if let Some(flag) = args.next() {
             if flag == "--start-in-tray" && args.next().is_none() {
+                let owns_tray = should_create_desktop_tray(false, installed_desktop_tray_enabled());
                 return Ok(Self {
                     endpoint: None,
                     sandbox: false,
                     start_in_tray: true,
+                    owns_tray,
                 });
             }
             if cfg!(debug_assertions) && flag == "--sandbox" {
@@ -141,15 +160,18 @@ impl DesktopConnection {
                         ))),
                         sandbox: true,
                         start_in_tray: false,
+                        owns_tray: true,
                     });
                 }
             }
             return Err("unexpected RunnerMesh Desktop arguments");
         }
+        let owns_tray = should_create_desktop_tray(false, installed_desktop_tray_enabled());
         Ok(Self {
             endpoint: None,
             sandbox: false,
             start_in_tray: false,
+            owns_tray,
         })
     }
 }
@@ -237,8 +259,15 @@ fn main() {
         .manage(tray::TrayState::default())
         .manage(host_metrics::HostMetricsSource::default())
         .setup(|app| {
-            tray::create_tray(app.handle())?;
-            if !app.state::<DesktopConnection>().start_in_tray {
+            let state = app.state::<DesktopConnection>();
+            if state.owns_tray {
+                tray::create_tray(app.handle())?;
+                if !state.start_in_tray {
+                    tray::show_main(app.handle(), None)?;
+                }
+            } else {
+                // Marker disabled: never create a duplicate second tray icon;
+                // open the main window cleanly even if --start-in-tray was passed.
                 tray::show_main(app.handle(), None)?;
             }
             Ok(())
@@ -246,7 +275,8 @@ fn main() {
         .on_window_event(|window, event| {
             if window.label() == "main" {
                 if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                    if !window.state::<DesktopConnection>().sandbox {
+                    let state = window.state::<DesktopConnection>();
+                    if !state.sandbox && state.owns_tray {
                         api.prevent_close();
                         let _ = window.hide();
                     }
@@ -267,4 +297,17 @@ fn main() {
         ])
         .run(tauri::generate_context!())
         .expect("start RunnerMesh desktop");
+}
+
+#[cfg(test)]
+mod tray_ownership_tests {
+    use super::should_create_desktop_tray;
+
+    #[test]
+    fn desktop_only_creates_tray_when_marker_active_or_sandbox() {
+        assert!(!should_create_desktop_tray(false, false));
+        assert!(should_create_desktop_tray(false, true));
+        assert!(should_create_desktop_tray(true, false));
+        assert!(should_create_desktop_tray(true, true));
+    }
 }

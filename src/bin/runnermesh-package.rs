@@ -11,18 +11,22 @@ use std::{
 };
 
 use runnermesh::{
-    AgentCommand, AgentResponse, AgentSnapshot, AgentTransport, AutostartBackend, EnrollmentState,
-    HealthObservation, Installation, InstalledRuntimeBinding, IpcClient, IpcEndpoint, IpcRequest,
-    IpcResponseBody, LocalAgentTransport, OwnerAuthorizationScope, PackageInput, PackageProvenance,
-    PackageVerifier, RunnerCommandReport, RunnerPhase, RunnerPresentationStatus,
-    SafePointObservation, TrustedOwnerAuthorizationRequest, UpdateCoordinator, UpdateError,
-    UpdateOutcome, VersionManifest, IPC_PROTOCOL_VERSION, WINDOWS_X64_TARGET,
+    AgentCommand, AgentResponse, AgentSnapshot, AgentTransport, AutostartBackend,
+    DiscoveredLifecycle, HealthObservation, Installation, InstalledRuntimeBinding, IpcClient,
+    IpcEndpoint, IpcRequest, IpcResponseBody, LocalAgentTransport, OwnerAuthorizationScope,
+    PackageInput, PackageProvenance, PackageVerifier, RunnerCommandReport, RunnerPhase,
+    RunnerPresentationStatus, SafePointObservation, TrustedOwnerAuthorizationRequest,
+    UpdateCoordinator, UpdateError, UpdateOutcome, VersionManifest, IPC_PROTOCOL_VERSION,
+    WINDOWS_X64_TARGET,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 #[cfg(windows)]
-use runnermesh::{is_exact_process_image_running, WindowsUserStartupBackend};
+use runnermesh::{
+    is_exact_process_image_running, IpcErrorCode, ProcessImagePresence, WindowsUserStartupBackend,
+    IPC_LEGACY_READ_ONLY_PROTOCOL_VERSION,
+};
 
 fn main() {
     let arguments = env::args_os().skip(1).collect::<Vec<_>>();
@@ -70,6 +74,9 @@ fn run(arguments: &[OsString]) -> Result<Value, String> {
             activate_installed_version(install_root, version)
         }
         [command, install_root] if command == "reconcile" => reconcile_installation(install_root),
+        [command, install_root] if command == "verify-desktop" => {
+            verify_desktop_installation(install_root)
+        }
         [command, action, install_root] if command == "desktop-tray" => {
             configure_desktop_tray(action, install_root)
         }
@@ -213,6 +220,7 @@ fn activate_installed_version(install_root: &OsStr, version: &OsStr) -> Result<V
         &target_version,
         &backend,
         observe_live_agent_safe_point,
+        |inst, ver| verify_activation_postcondition(inst, ver, true),
     )
 }
 
@@ -222,18 +230,119 @@ fn activate_installed_version(_install_root: &OsStr, _version: &OsStr) -> Result
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
+fn verify_activation_postcondition(
+    installation: &Installation,
+    target_version: &str,
+    run_cli_probe: bool,
+) -> HealthObservation {
+    let state = match installation.state() {
+        Ok(state) => state,
+        Err(error) => return HealthObservation::Unhealthy(error.to_string()),
+    };
+    if state.active_version.as_deref() != Some(target_version) {
+        return HealthObservation::Unhealthy(format!(
+            "active version mismatch after switch: expected {target_version}"
+        ));
+    }
+    let Some(manifest) = state.versions.get(target_version) else {
+        return HealthObservation::Unhealthy(format!(
+            "missing ledger manifest for {target_version}"
+        ));
+    };
+    let Some(expected_agent_sha) = manifest.files.get("runnermesh-agent.exe") else {
+        return HealthObservation::Unhealthy("target slot missing runnermesh-agent.exe".to_owned());
+    };
+    match sha256_file_bytes(&installation.stable_agent_entry()) {
+        Ok(actual) if &actual == expected_agent_sha => {}
+        Ok(_) => {
+            return HealthObservation::Unhealthy(
+                "stable bin/runnermesh-agent.exe SHA-256 differs from target slot".to_owned(),
+            );
+        }
+        Err(error) => return HealthObservation::Unhealthy(error),
+    }
+    match manifest.files.get("runnermesh-desktop.exe") {
+        Some(expected_desktop_sha) => {
+            match sha256_file_bytes(&installation.stable_desktop_entry()) {
+                Ok(actual) if &actual == expected_desktop_sha => {}
+                Ok(_) => {
+                    return HealthObservation::Unhealthy(
+                        "stable bin/runnermesh-desktop.exe SHA-256 differs from target slot"
+                            .to_owned(),
+                    );
+                }
+                Err(error) => return HealthObservation::Unhealthy(error),
+            }
+        }
+        None => {
+            if installation.stable_desktop_entry().exists() {
+                return HealthObservation::Unhealthy(
+                    "unexpected bin/runnermesh-desktop.exe remained after legacy switch".to_owned(),
+                );
+            }
+        }
+    }
+    if run_cli_probe {
+        let cli_path = installation
+            .versions_dir()
+            .join(target_version)
+            .join("runnermesh.exe");
+        match process::Command::new(&cli_path).arg("version").output() {
+            Ok(output) if output.status.success() => {
+                let text = String::from_utf8_lossy(&output.stdout);
+                if !text.contains("runnermesh") {
+                    return HealthObservation::Unhealthy(format!(
+                        "installed CLI version probe returned unexpected output: {}",
+                        text.trim()
+                    ));
+                }
+            }
+            Ok(output) => {
+                return HealthObservation::Unhealthy(format!(
+                    "installed CLI version probe exited with {}",
+                    output.status
+                ));
+            }
+            Err(error) => {
+                return HealthObservation::Unhealthy(format!(
+                    "installed CLI version probe failed to execute: {error}"
+                ));
+            }
+        }
+    }
+    HealthObservation::Healthy
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn sha256_file_bytes(path: &Path) -> Result<String, String> {
+    let mut file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0_u8; 16 * 1024];
+    loop {
+        let read = file.read(&mut buffer).map_err(|error| error.to_string())?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
 fn activate_with_observer_and_backend(
     installation: &Installation,
     target_version: &str,
     backend: &impl AutostartBackend,
     observe_safe_point: impl FnOnce(&Installation) -> Result<SafePointObservation, String>,
+    verify_health: impl FnOnce(&Installation, &str) -> HealthObservation,
 ) -> Result<Value, String> {
     let coordinator = UpdateCoordinator::new(installation.clone());
-    let state = installation.state().map_err(|error| error.to_string())?;
-    if !state.versions.contains_key(target_version) {
-        return Err(format!("unknown installed version {target_version}"));
-    }
-    let has_pending_tx = coordinator
+    // Strictly read-only inspection first: NEVER mutate pending transactions
+    // before the live-Agent safe-point guard has run.
+    let pending_install_tx = installation
+        .has_pending_transaction()
+        .map_err(|error| error.to_string())?;
+    let pending_update_tx = coordinator
         .transaction()
         .map_err(|error| error.to_string())?
         .is_some_and(|tx| {
@@ -244,35 +353,60 @@ fn activate_with_observer_and_backend(
                     | runnermesh::UpdatePhase::RecoveredRollback
             )
         });
-    if !has_pending_tx && state.active_version.as_deref() == Some(target_version) {
-        let desktop_installed = installation
-            .active_desktop_path()
-            .map_err(|error| error.to_string())?
-            .is_some();
-        return Ok(json!({
-            "result": "already-active",
-            "active_version": target_version,
-            "changed": false,
-            "desktop_installed": desktop_installed,
-        }));
+    if !pending_install_tx && !pending_update_tx {
+        let state = installation.state().map_err(|error| error.to_string())?;
+        if !state.versions.contains_key(target_version) {
+            return Err(format!("unknown installed version {target_version}"));
+        }
+        if state.active_version.as_deref() == Some(target_version) {
+            let desktop_installed = installation
+                .active_desktop_path()
+                .map_err(|error| error.to_string())?
+                .is_some();
+            let autostart_converged = installation
+                .converge_owned_desktop_autostart(backend)
+                .map_err(|error| error.to_string())?;
+            return Ok(json!({
+                "result": "already-active",
+                "active_version": target_version,
+                "changed": false,
+                "desktop_installed": desktop_installed,
+                "autostart_converged": autostart_converged,
+            }));
+        }
     }
 
+    // Observe and enforce live-Agent safe-point guard BEFORE any recovery or
+    // bin/ mutation can occur.
     let safe_point = observe_safe_point(installation)?;
+    if pending_install_tx {
+        if safe_point != SafePointObservation::Idle {
+            return Err(format!(
+                "refusing pending installation recovery while Agent safe point is {safe_point:?}"
+            ));
+        }
+        let _ = installation
+            .reconcile_pending_transaction()
+            .map_err(|error| error.to_string())?;
+    }
+
     let receipt = coordinator
-        .activate_installed_slot(target_version, safe_point, HealthObservation::Healthy)
+        .activate_installed_slot_with_health_check(target_version, safe_point, verify_health)
         .map_err(|error| error.to_string())?;
     let desktop_installed = installation
         .active_desktop_path()
         .map_err(|error| error.to_string())?
         .is_some();
-    if receipt.outcome == UpdateOutcome::Committed && !desktop_installed {
-        let expected_desktop = installation.expected_desktop_autostart_entry();
-        if matches!(backend.read_desktop(), Ok(Some(ref actual)) if actual == &expected_desktop) {
-            let _ = backend
-                .remove_desktop_exact(&expected_desktop)
-                .map_err(|error| error.to_string())?;
-        }
-    }
+    let autostart_converged = if matches!(
+        receipt.outcome,
+        UpdateOutcome::Committed | UpdateOutcome::RolledBack | UpdateOutcome::RecoveredRollback
+    ) {
+        installation
+            .converge_owned_desktop_autostart(backend)
+            .map_err(|error| error.to_string())?
+    } else {
+        false
+    };
     let result_label = match receipt.outcome {
         UpdateOutcome::Committed => "activated",
         UpdateOutcome::DeferredForActiveJob => "deferred-for-active-job",
@@ -286,10 +420,12 @@ fn activate_with_observer_and_backend(
         "active_version": receipt.active_version,
         "changed": receipt.outcome == UpdateOutcome::Committed,
         "desktop_installed": desktop_installed,
+        "autostart_converged": autostart_converged,
         "poststate_reconciled": receipt.poststate_reconciled,
     }))
 }
 
+#[cfg(windows)]
 fn reconcile_installation(install_root: &OsStr) -> Result<Value, String> {
     let _ = accepted_operator_provenance()?;
     let root = PathBuf::from(install_root);
@@ -297,25 +433,97 @@ fn reconcile_installation(install_root: &OsStr) -> Result<Value, String> {
         return Err("reconcile requires an absolute install root".to_owned());
     }
     let installation = Installation::new(root);
+    let backend =
+        WindowsUserStartupBackend::for_current_user().map_err(|error| error.to_string())?;
+    reconcile_with_observer_and_backend(&installation, &backend, observe_live_agent_safe_point)
+}
+
+#[cfg(not(windows))]
+fn reconcile_installation(_install_root: &OsStr) -> Result<Value, String> {
+    Err("current-user reconcile is supported only on Windows".to_owned())
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn reconcile_with_observer_and_backend(
+    installation: &Installation,
+    backend: &impl AutostartBackend,
+    observe_safe_point: impl FnOnce(&Installation) -> Result<SafePointObservation, String>,
+) -> Result<Value, String> {
     let coordinator = UpdateCoordinator::new(installation.clone());
+    let pending_install = installation
+        .has_pending_transaction()
+        .map_err(|error| error.to_string())?;
+    let pending_update = coordinator
+        .transaction()
+        .map_err(|error| error.to_string())?;
+    if !pending_install && pending_update.is_none() {
+        let state = installation.state().map_err(|error| error.to_string())?;
+        let autostart_converged = installation
+            .converge_owned_desktop_autostart(backend)
+            .map_err(|error| error.to_string())?;
+        return Ok(json!({
+            "result": "no-pending-transaction",
+            "active_version": state.active_version,
+            "autostart_converged": autostart_converged,
+        }));
+    }
+    let safe_point = observe_safe_point(installation)?;
+    if safe_point != SafePointObservation::Idle {
+        return Err(format!(
+            "refusing reconcile while Agent safe point is {safe_point:?}"
+        ));
+    }
+    if pending_install {
+        let _ = installation
+            .reconcile_pending_transaction()
+            .map_err(|error| error.to_string())?;
+    }
     match coordinator.reconcile() {
-        Ok(receipt) => Ok(json!({
-            "result": "reconciled",
-            "transaction_id": receipt.transaction_id,
-            "outcome": receipt.outcome,
-            "active_version": receipt.active_version,
-        })),
+        Ok(receipt) => {
+            let autostart_converged = installation
+                .converge_owned_desktop_autostart(backend)
+                .map_err(|error| error.to_string())?;
+            Ok(json!({
+                "result": "reconciled",
+                "transaction_id": receipt.transaction_id,
+                "outcome": receipt.outcome,
+                "active_version": receipt.active_version,
+                "autostart_converged": autostart_converged,
+            }))
+        }
         Err(UpdateError::NoTransaction) => {
             let state = installation.state().map_err(|error| error.to_string())?;
+            let autostart_converged = installation
+                .converge_owned_desktop_autostart(backend)
+                .map_err(|error| error.to_string())?;
             Ok(json!({
-                "result": "no-pending-transaction",
+                "result": "reconciled-installation-transaction",
                 "active_version": state.active_version,
+                "autostart_converged": autostart_converged,
             }))
         }
         Err(error) => Err(error.to_string()),
     }
 }
 
+fn verify_desktop_installation(install_root: &OsStr) -> Result<Value, String> {
+    let root = PathBuf::from(install_root);
+    if !root.is_absolute() {
+        return Err("verify-desktop requires an absolute install root".to_owned());
+    }
+    let installation = Installation::new(root);
+    let state = installation.state().map_err(|error| error.to_string())?;
+    let stable_desktop = installation
+        .verify_stable_desktop()
+        .map_err(|error| error.to_string())?;
+    Ok(json!({
+        "result": "verified-desktop",
+        "active_version": state.active_version,
+        "desktop_path": stable_desktop,
+    }))
+}
+
+#[cfg(windows)]
 fn configure_desktop_tray(action: &OsStr, install_root: &OsStr) -> Result<Value, String> {
     let _ = accepted_operator_provenance()?;
     let root = PathBuf::from(install_root);
@@ -323,13 +531,21 @@ fn configure_desktop_tray(action: &OsStr, install_root: &OsStr) -> Result<Value,
         return Err("desktop-tray requires an absolute install root".to_owned());
     }
     let installation = Installation::new(root);
-    configure_desktop_tray_for_installation(action, &installation)
+    let backend =
+        WindowsUserStartupBackend::for_current_user().map_err(|error| error.to_string())?;
+    configure_desktop_tray_with_backend(action, &installation, &backend)
+}
+
+#[cfg(not(windows))]
+fn configure_desktop_tray(_action: &OsStr, _install_root: &OsStr) -> Result<Value, String> {
+    Err("desktop-tray management is supported only on Windows".to_owned())
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
-fn configure_desktop_tray_for_installation(
+fn configure_desktop_tray_with_backend(
     action: &OsStr,
     installation: &Installation,
+    backend: &impl AutostartBackend,
 ) -> Result<Value, String> {
     let (enabled, changed) = if action == "enable" {
         (
@@ -348,10 +564,14 @@ fn configure_desktop_tray_for_installation(
     } else {
         return Err(usage().to_owned());
     };
+    let autostart_converged = installation
+        .converge_owned_desktop_autostart(backend)
+        .map_err(|error| error.to_string())?;
     Ok(json!({
         "result": "desktop-tray",
         "enabled": enabled,
         "changed": changed,
+        "autostart_converged": autostart_converged,
         "marker": installation.desktop_tray_marker_path(),
     }))
 }
@@ -380,11 +600,19 @@ fn classify_agent_safe_point(
             {
                 return SafePointObservation::ActiveBoundWork;
             }
-            if record.enrollment_state == EnrollmentState::Enrolled
-                && record.desired_enabled
-                && record.presentation_status == RunnerPresentationStatus::Unknown
-            {
+            // Fail closed on ANY unknown runner (whether desired_enabled is true
+            // or false!) or unresolved listener/SCM observation so an active
+            // job can never be missed behind disabled intent.
+            if record.presentation_status == RunnerPresentationStatus::Unknown {
                 return SafePointObservation::Unknown;
+            }
+            if let Some(obs) = &record.observation {
+                if matches!(obs.listener_state, Some(DiscoveredLifecycle::Unknown))
+                    || (obs.listener_state.is_none()
+                        && matches!(obs.scm_state, Some(DiscoveredLifecycle::Unknown)))
+                {
+                    return SafePointObservation::Unknown;
+                }
             }
         }
     }
@@ -392,22 +620,59 @@ fn classify_agent_safe_point(
 }
 
 #[cfg(windows)]
+fn call_verified_with_protocol_negotiation(
+    conn: &mut runnermesh::VerifiedAgentConnection,
+    protocol: &mut u32,
+    request_id: u64,
+    command: AgentCommand,
+) -> Result<runnermesh::IpcResponse, String> {
+    let response = conn
+        .call(IpcRequest {
+            protocol_version: *protocol,
+            request_id,
+            command: command.clone(),
+        })
+        .map_err(|error| error.to_string())?;
+    if *protocol == IPC_PROTOCOL_VERSION
+        && matches!(
+            response.body,
+            IpcResponseBody::Failure(ref error)
+                if error.code == IpcErrorCode::ProtocolVersionMismatch
+                    && error.supported_protocol_version
+                        == Some(IPC_LEGACY_READ_ONLY_PROTOCOL_VERSION)
+        )
+    {
+        *protocol = IPC_LEGACY_READ_ONLY_PROTOCOL_VERSION;
+        return conn
+            .call(IpcRequest {
+                protocol_version: *protocol,
+                request_id,
+                command,
+            })
+            .map_err(|error| error.to_string());
+    }
+    Ok(response)
+}
+
+#[cfg(windows)]
 fn observe_live_agent_safe_point(
     installation: &Installation,
 ) -> Result<SafePointObservation, String> {
     let stable_agent = installation.stable_agent_entry();
-    let canonical_agent =
-        std::fs::canonicalize(&stable_agent).map_err(|error| error.to_string())?;
+    if !stable_agent.exists() {
+        return Ok(SafePointObservation::Idle);
+    }
     let endpoint = IpcEndpoint::for_current_user().map_err(|error| error.to_string())?;
-    let probe_client = IpcClient::new(endpoint.clone(), Duration::from_secs(2));
-    match probe_client.probe_server_image() {
-        Ok(Some(peer_image)) if peer_image == canonical_agent => {
-            let transport = LocalAgentTransport::new(Duration::from_secs(5));
-            let snapshot_resp = match transport.call(IpcRequest {
-                protocol_version: IPC_PROTOCOL_VERSION,
-                request_id: 1,
-                command: AgentCommand::GetSnapshot,
-            }) {
+    let client = IpcClient::new(endpoint, Duration::from_secs(5));
+    match client.connect_verified_installation_agent(&stable_agent) {
+        Ok(Some(mut conn)) => {
+            let mut protocol = IPC_PROTOCOL_VERSION;
+            let snapshot_resp = match call_verified_with_protocol_negotiation(
+                &mut conn,
+                &mut protocol,
+                1,
+                AgentCommand::GetSnapshot,
+            ) {
                 Ok(resp) if resp.request_id == 1 => resp,
                 _ => return Ok(SafePointObservation::Unknown),
             };
@@ -418,13 +683,14 @@ fn observe_live_agent_safe_point(
                 },
                 IpcResponseBody::Failure(_) => return Ok(SafePointObservation::Unknown),
             };
-            let runners_report = match transport.call(IpcRequest {
-                protocol_version: IPC_PROTOCOL_VERSION,
-                request_id: 2,
-                command: AgentCommand::RunnersStatus {
+            let runners_report = match call_verified_with_protocol_negotiation(
+                &mut conn,
+                &mut protocol,
+                2,
+                AgentCommand::RunnersStatus {
                     local_runner_key: None,
                 },
-            }) {
+            ) {
                 Ok(resp) if resp.request_id == 2 => match resp.body {
                     IpcResponseBody::Success(resp) => match *resp {
                         AgentResponse::Runners(report) => Some(report),
@@ -441,14 +707,14 @@ fn observe_live_agent_safe_point(
             if observation != SafePointObservation::Idle {
                 return Ok(observation);
             }
-            // Active installation Agent is idle: request graceful ExitAfterDrain
-            // so the running executable releases its file handle without ever
-            // force-killing Agent or any Worker.
-            let exit_resp = match transport.call(IpcRequest {
-                protocol_version: IPC_PROTOCOL_VERSION,
-                request_id: 3,
-                command: AgentCommand::ExitAfterDrain,
-            }) {
+            // Send ExitAfterDrain on the SAME peer-authenticated connection and
+            // wait strictly on its bound process handle (never force-killing).
+            let exit_resp = match call_verified_with_protocol_negotiation(
+                &mut conn,
+                &mut protocol,
+                3,
+                AgentCommand::ExitAfterDrain,
+            ) {
                 Ok(resp) if resp.request_id == 3 => resp,
                 _ => return Ok(SafePointObservation::Unknown),
             };
@@ -458,35 +724,19 @@ fn observe_live_agent_safe_point(
             ) {
                 return Ok(SafePointObservation::Unknown);
             }
-            if wait_for_agent_image_exit(&canonical_agent, Duration::from_secs(15))? {
-                Ok(SafePointObservation::Idle)
-            } else {
-                Ok(SafePointObservation::Unknown)
+            match conn.wait_for_exit(Duration::from_secs(15)) {
+                Ok(true) => Ok(SafePointObservation::Idle),
+                Ok(false) | Err(_) => Ok(SafePointObservation::Unknown),
             }
         }
-        Ok(Some(_)) | Ok(None) => {
-            // Either no Agent pipe exists or another installation root owns it;
-            // never touch another root's Agent. Verify our own stable Agent
-            // executable is not running before returning Idle.
-            match is_exact_process_image_running(&canonical_agent) {
-                Ok(false) => Ok(SafePointObservation::Idle),
-                Ok(true) | Err(_) => Ok(SafePointObservation::Unknown),
-            }
-        }
+        Ok(None) => match is_exact_process_image_running(&stable_agent) {
+            Ok(ProcessImagePresence::Absent) => Ok(SafePointObservation::Idle),
+            Ok(ProcessImagePresence::Present)
+            | Ok(ProcessImagePresence::Unknown { .. })
+            | Err(_) => Ok(SafePointObservation::Unknown),
+        },
         Err(_) => Ok(SafePointObservation::Unknown),
     }
-}
-
-#[cfg(windows)]
-fn wait_for_agent_image_exit(canonical_agent: &Path, timeout: Duration) -> Result<bool, String> {
-    let deadline = std::time::Instant::now() + timeout;
-    while std::time::Instant::now() < deadline {
-        if !is_exact_process_image_running(canonical_agent).map_err(|error| error.to_string())? {
-            return Ok(true);
-        }
-        std::thread::sleep(Duration::from_millis(150));
-    }
-    Ok(false)
 }
 
 #[cfg(windows)]
@@ -497,22 +747,23 @@ fn request_stop_after_drain_for_installation(install_root: &OsStr) -> Result<Val
         return Err("stop-after-drain requires an absolute install root".to_owned());
     }
     let installation = Installation::new(root);
-    let _ = installation.state().map_err(|error| error.to_string())?;
     let stable_agent = installation.stable_agent_entry();
-    let canonical_agent =
-        std::fs::canonicalize(&stable_agent).map_err(|error| error.to_string())?;
+    if !stable_agent.exists() {
+        // Interrupted uninstall may already have quarantined `bin/`; report
+        // not-running cleanly so uninstall can resume its durable journal.
+        return Ok(json!({ "result": "not-running", "exited": true }));
+    }
     let endpoint = IpcEndpoint::for_current_user().map_err(|error| error.to_string())?;
-    let probe_client = IpcClient::new(endpoint, Duration::from_secs(2));
-    match probe_client.probe_server_image() {
-        Ok(Some(peer_image)) if peer_image == canonical_agent => {
-            let transport = LocalAgentTransport::new(Duration::from_secs(10));
-            let response = transport
-                .call(IpcRequest {
-                    protocol_version: IPC_PROTOCOL_VERSION,
-                    request_id: 1,
-                    command: AgentCommand::ExitAfterDrain,
-                })
-                .map_err(|error| error.to_string())?;
+    let client = IpcClient::new(endpoint, Duration::from_secs(5));
+    match client.connect_verified_installation_agent(&stable_agent) {
+        Ok(Some(mut conn)) => {
+            let mut protocol = IPC_PROTOCOL_VERSION;
+            let response = call_verified_with_protocol_negotiation(
+                &mut conn,
+                &mut protocol,
+                1,
+                AgentCommand::ExitAfterDrain,
+            )?;
             if response.request_id != 1 {
                 return Err(
                     "Agent returned a mismatched stop-after-drain response identifier".to_owned(),
@@ -522,8 +773,9 @@ fn request_stop_after_drain_for_installation(install_root: &OsStr) -> Result<Val
                 IpcResponseBody::Success(resp)
                     if matches!(*resp, AgentResponse::Accepted { .. }) =>
                 {
-                    let exited =
-                        wait_for_agent_image_exit(&canonical_agent, Duration::from_secs(15))?;
+                    let exited = conn
+                        .wait_for_exit(Duration::from_secs(15))
+                        .map_err(|error| error.to_string())?;
                     Ok(json!({
                         "result": if exited { "stopped" } else { "stop-after-drain-accepted" },
                         "exited": exited,
@@ -535,18 +787,18 @@ fn request_stop_after_drain_for_installation(install_root: &OsStr) -> Result<Val
                 _ => Err("Agent returned an unexpected stop-after-drain response".to_owned()),
             }
         }
-        Ok(Some(_)) | Ok(None) => {
-            if is_exact_process_image_running(&canonical_agent)
-                .map_err(|error| error.to_string())?
-            {
-                Err(
-                    "installed Agent process is running without an observable IPC endpoint"
-                        .to_owned(),
-                )
-            } else {
+        Ok(None) => match is_exact_process_image_running(&stable_agent) {
+            Ok(ProcessImagePresence::Absent) => {
                 Ok(json!({ "result": "not-running", "exited": true }))
             }
-        }
+            Ok(ProcessImagePresence::Present) => Err(
+                "installed Agent process is running without an observable IPC endpoint".to_owned(),
+            ),
+            Ok(ProcessImagePresence::Unknown { unresolved_count }) => Err(format!(
+                "could not verify whether installed Agent is stopped ({unresolved_count} unresolved process image(s))"
+            )),
+            Err(error) => Err(format!("could not observe installed Agent state: {error}")),
+        },
         Err(error) => Err(format!("could not observe installed Agent state: {error}")),
     }
 }
@@ -882,7 +1134,7 @@ fn create_package(
 }
 
 fn usage() -> &'static str {
-    "usage: runnermesh-package identity | create <absolute-output-dir> <version> <exact-40-hex-commit> <channel> <absolute-runnermesh.exe> <absolute-runnermesh-agent.exe> <absolute-runnermesh-agent.manifest> [absolute-runnermesh-desktop.exe] | verify <absolute-archive> | extract <absolute-archive> <new-absolute-sandbox-directory> | install <absolute-archive> <accepted-archive-sha256> <new-absolute-staging-directory> <absolute-install-root> | activate <absolute-install-root> <version> | reconcile <absolute-install-root> | desktop-tray <enable|disable> <absolute-install-root> | bind <absolute-install-root> <absolute-binding-json> <accepted-binding-sha256> | autostart <enable|disable> <absolute-install-root> | owner-issue (private JSON stdin and stdout) | owner-submit <absolute-archive> <accepted-archive-sha256> <absolute-install-root> (private voucher stdin) | stop-after-drain [absolute-install-root] | uninstall <absolute-install-root>"
+    "usage: runnermesh-package identity | create <absolute-output-dir> <version> <exact-40-hex-commit> <channel> <absolute-runnermesh.exe> <absolute-runnermesh-agent.exe> <absolute-runnermesh-agent.manifest> [absolute-runnermesh-desktop.exe] | verify <absolute-archive> | extract <absolute-archive> <new-absolute-sandbox-directory> | install <absolute-archive> <accepted-archive-sha256> <new-absolute-staging-directory> <absolute-install-root> | activate <absolute-install-root> <version> | reconcile <absolute-install-root> | verify-desktop <absolute-install-root> | desktop-tray <enable|disable> <absolute-install-root> | bind <absolute-install-root> <absolute-binding-json> <accepted-binding-sha256> | autostart <enable|disable> <absolute-install-root> | owner-issue (private JSON stdin and stdout) | owner-submit <absolute-archive> <accepted-archive-sha256> <absolute-install-root> (private voucher stdin) | stop-after-drain [absolute-install-root] | uninstall <absolute-install-root>"
 }
 
 #[cfg(test)]
@@ -1054,13 +1306,26 @@ mod tests {
             ),
             SafePointObservation::ActiveBoundWork
         );
+
+        // Disabled runner with Unknown state MUST fail closed (Unknown), never Idle.
+        let mut disabled_unknown = busy_report;
+        disabled_unknown.records[0].desired_enabled = false;
+        disabled_unknown.records[0].presentation_status = RunnerPresentationStatus::Unknown;
+        disabled_unknown.records[0].observation = None;
+        assert_eq!(
+            super::classify_agent_safe_point(
+                &make_snapshot(RunnerPhase::Listening),
+                Some(&disabled_unknown)
+            ),
+            SafePointObservation::Unknown
+        );
     }
 
     #[test]
-    fn activate_and_desktop_tray_helpers_enforce_deferral_rollback_and_drift_refusal() {
+    fn activate_reconcile_and_desktop_tray_enforce_safe_point_postcondition_and_convergence() {
         use runnermesh::{
-            AutostartBackend, Installation, SafePointObservation, SandboxAutostartBackend,
-            DESKTOP_TRAY_MARKER_BYTES,
+            AutostartBackend, HealthObservation, Installation, SafePointObservation,
+            SandboxAutostartBackend, UpdateCoordinator, UpdatePhase, DESKTOP_TRAY_MARKER_BYTES,
         };
 
         let base = std::env::temp_dir().join(format!(
@@ -1088,49 +1353,118 @@ mod tests {
         install.enable_autostart(&backend).unwrap();
 
         // Busy deferral preserves active 0.2.0-rc.2.
-        let deferred =
-            super::activate_with_observer_and_backend(&install, "0.2.0-rc.3", &backend, |_| {
-                Ok(SafePointObservation::ActiveBoundWork)
-            })
-            .unwrap();
+        let deferred = super::activate_with_observer_and_backend(
+            &install,
+            "0.2.0-rc.3",
+            &backend,
+            |_| Ok(SafePointObservation::ActiveBoundWork),
+            |inst, ver| super::verify_activation_postcondition(inst, ver, false),
+        )
+        .unwrap();
         assert_eq!(deferred["result"], "deferred-for-active-job");
         assert_eq!(deferred["active_version"], "0.2.0-rc.2");
 
-        // Idle activates 0.2.0-rc.3 and installs bin/runnermesh-desktop.exe.
-        let activated =
-            super::activate_with_observer_and_backend(&install, "0.2.0-rc.3", &backend, |_| {
-                Ok(SafePointObservation::Idle)
-            })
-            .unwrap();
+        // Postcondition failure rolls back cleanly without committing 0.2.0-rc.3.
+        let failed_postcond = super::activate_with_observer_and_backend(
+            &install,
+            "0.2.0-rc.3",
+            &backend,
+            |_| Ok(SafePointObservation::Idle),
+            |_, _| HealthObservation::Unhealthy("injected postcondition failure".to_owned()),
+        )
+        .unwrap();
+        assert_eq!(failed_postcond["result"], "rolled-back");
+        assert_eq!(failed_postcond["active_version"], "0.2.0-rc.2");
+        assert!(!install.stable_desktop_entry().exists());
+
+        // Idle activates 0.2.0-rc.3 with verified postcondition.
+        let activated = super::activate_with_observer_and_backend(
+            &install,
+            "0.2.0-rc.3",
+            &backend,
+            |_| Ok(SafePointObservation::Idle),
+            |inst, ver| super::verify_activation_postcondition(inst, ver, false),
+        )
+        .unwrap();
         assert_eq!(activated["result"], "activated");
         assert_eq!(activated["active_version"], "0.2.0-rc.3");
         assert_eq!(activated["desktop_installed"], true);
 
-        // Enable desktop-tray writes exact LF bytes, and autostart enable registers Desktop startup.
+        // verify-desktop succeeds on verified paired slot and refuses tampering.
+        let verified_desk = super::verify_desktop_installation(install.root().as_os_str()).unwrap();
+        assert_eq!(verified_desk["result"], "verified-desktop");
+        fs::write(install.stable_desktop_entry(), b"tampered").unwrap();
+        assert!(super::verify_desktop_installation(install.root().as_os_str()).is_err());
+        fs::write(install.stable_desktop_entry(), b"desktop-rc3").unwrap();
+
+        // Enable desktop-tray writes exact LF bytes and converges owned Desktop startup.
         let enabled =
-            super::configure_desktop_tray_for_installation(OsStr::new("enable"), &install).unwrap();
+            super::configure_desktop_tray_with_backend(OsStr::new("enable"), &install, &backend)
+                .unwrap();
         assert_eq!(enabled["enabled"], true);
         assert_eq!(enabled["changed"], true);
+        assert_eq!(enabled["autostart_converged"], true);
         assert_eq!(
             fs::read(install.desktop_tray_marker_path()).unwrap(),
             DESKTOP_TRAY_MARKER_BYTES
         );
-        assert!(install.enable_autostart(&backend).unwrap());
         assert!(backend.read_desktop().unwrap().is_some());
 
-        // Rollback to already-installed legacy 0.2.0-rc.2 cleans Desktop binary,
-        // desktop-tray marker, and Desktop startup entry.
-        let rolled_back =
-            super::activate_with_observer_and_backend(&install, "0.2.0-rc.2", &backend, |_| {
-                Ok(SafePointObservation::Idle)
+        // Simulate an interrupted Switched update transaction; reconcile MUST refuse
+        // under ActiveBoundWork, then succeed under Idle and converge Startup.
+        let coordinator = UpdateCoordinator::new(install.clone());
+        let mut interrupted = coordinator.transaction().unwrap().unwrap();
+        interrupted.phase = UpdatePhase::Switched;
+        fs::write(
+            install.root().join("state").join("update-transaction.json"),
+            serde_json::to_vec_pretty(&interrupted).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            super::reconcile_with_observer_and_backend(&install, &backend, |_| {
+                Ok(SafePointObservation::ActiveBoundWork)
             })
-            .unwrap();
-        assert_eq!(rolled_back["result"], "activated");
-        assert_eq!(rolled_back["active_version"], "0.2.0-rc.2");
-        assert_eq!(rolled_back["desktop_installed"], false);
+            .is_err()
+        );
+        assert_eq!(
+            install.state().unwrap().active_version.as_deref(),
+            Some("0.2.0-rc.3")
+        );
+
+        let reconciled = super::reconcile_with_observer_and_backend(&install, &backend, |_| {
+            Ok(SafePointObservation::Idle)
+        })
+        .unwrap();
+        assert_eq!(reconciled["result"], "reconciled");
+        assert_eq!(reconciled["active_version"], "0.2.0-rc.2");
+        assert_eq!(reconciled["autostart_converged"], true);
         assert!(!install.stable_desktop_entry().exists());
         assert!(!install.desktop_tray_marker_path().exists());
         assert_eq!(backend.read_desktop().unwrap(), None);
+
+        // Foreign root's Startup entry is never touched by desktop-tray converge.
+        let foreign_backend = SandboxAutostartBackend::new(base.join("foreign-autostart.json"));
+        fs::write(
+            base.join("foreign-autostart.json"),
+            r#"{"RunnerMesh":{"owner":"runnermesh-v01","command":"\"C:\\OtherRoot\\bin\\runnermesh-agent.exe\""}}"#,
+        )
+        .unwrap();
+        let _ = super::activate_with_observer_and_backend(
+            &install,
+            "0.2.0-rc.3",
+            &foreign_backend,
+            |_| Ok(SafePointObservation::Idle),
+            |inst, ver| super::verify_activation_postcondition(inst, ver, false),
+        )
+        .unwrap();
+        let isolated = super::configure_desktop_tray_with_backend(
+            OsStr::new("enable"),
+            &install,
+            &foreign_backend,
+        )
+        .unwrap();
+        assert_eq!(isolated["autostart_converged"], false);
+        assert_eq!(foreign_backend.read_desktop().unwrap(), None);
 
         let _ = fs::remove_dir_all(base);
     }

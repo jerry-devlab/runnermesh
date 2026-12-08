@@ -69,7 +69,7 @@ pub struct RunnerRecordView {
     #[serde(default)]
     pub item_reason_code: Option<ReasonCode>,
     /// Separated observation facets for Desktop/CLI/tray consumers.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observation: Option<RunnerObservationEvidence>,
 }
 

@@ -3008,7 +3008,9 @@ fn regression_c5b_immutable_rc_sandbox_install_upgrade_rollback_uninstall() {
     let (manifest, hash) = runnermesh::PackageVerifier::verify_with_hash(&rc_archive).unwrap();
     assert!(!hash.is_empty(), "RC package hash must be non-empty");
     assert_eq!(manifest.provenance.version, "0.2.0-rc.3");
-    assert_eq!(manifest.provenance.channel, "rc");
+    let expected_channel =
+        std::env::var("RUNNERMESH_BUILD_CHANNEL").unwrap_or_else(|_| "rc".to_owned());
+    assert_eq!(manifest.provenance.channel, expected_channel);
     assert_eq!(manifest.provenance.commit.len(), 40);
 
     let staging_1 = temp_root.join("staging-1");
@@ -4993,4 +4995,123 @@ fn regression_s4_synthetic_update_algorithm_and_p08_invariants() {
     );
 
     let _ = std::fs::remove_dir_all(&temp_root);
+}
+
+#[cfg(windows)]
+#[test]
+fn regression_windows_scripts_apostrophe_path_data_only_and_verify_desktop() {
+    use sha2::{Digest, Sha256};
+
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let base = std::env::temp_dir().join(format!("rm-it's-scripts-{nonce}"));
+    let dist = base.join("bundle-it's-here");
+    let install_root = base.join("install-it's-root");
+    std::fs::create_dir_all(&dist).unwrap();
+
+    let repo_scripts = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("packaging")
+        .join("windows");
+    for script in ["Install.cmd", "Uninstall.cmd", "Launch-Desktop.cmd"] {
+        std::fs::copy(repo_scripts.join(script), dist.join(script)).unwrap();
+    }
+
+    let helper_src = std::path::PathBuf::from(env!("CARGO_BIN_EXE_runnermesh-package"));
+    let helper_dst = dist.join("runnermesh-package.exe");
+    std::fs::copy(&helper_src, &helper_dst).unwrap();
+    let helper_sha = format!("{:x}", Sha256::digest(std::fs::read(&helper_dst).unwrap()));
+
+    let archive_name = format!("runnermesh-{}-windows-x64.zip", env!("CARGO_PKG_VERSION"));
+    let archive_dst = dist.join(&archive_name);
+    std::fs::write(&archive_dst, b"placeholder-zip-for-script-path-test").unwrap();
+    let archive_sha = format!("{:x}", Sha256::digest(std::fs::read(&archive_dst).unwrap()));
+
+    std::fs::write(
+        dist.join("SHA256SUMS"),
+        format!("{helper_sha}  runnermesh-package.exe\n{archive_sha}  {archive_name}\n"),
+    )
+    .unwrap();
+
+    // 1. Install.cmd with apostrophe in BOTH dist path and install root must pass
+    //    PowerShell parsing and SHA-256 verification cleanly without quoting errors.
+    let install_out = std::process::Command::new("cmd")
+        .args([
+            "/C",
+            dist.join("Install.cmd").to_str().unwrap(),
+            install_root.to_str().unwrap(),
+            "--no-autostart",
+        ])
+        .output()
+        .expect("run Install.cmd");
+    let install_combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&install_out.stdout),
+        String::from_utf8_lossy(&install_out.stderr)
+    );
+    assert!(
+        install_combined.contains("Verified SHA-256 for runnermesh-package.exe and paired runtime ZIP."),
+        "Install.cmd must parse apostrophe paths via env vars and verify SHA-256: {install_combined}"
+    );
+    assert!(
+        !install_combined.contains("ParserError"),
+        "Install.cmd must never fail with PowerShell ParserError on apostrophe paths: {install_combined}"
+    );
+
+    // 2. Launch-Desktop.cmd with apostrophe path must verify helper SHA-256 and
+    //    refuse to launch an unverified/absent install root cleanly via verify-desktop.
+    let launch_out = std::process::Command::new("cmd")
+        .args([
+            "/C",
+            dist.join("Launch-Desktop.cmd").to_str().unwrap(),
+            install_root.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run Launch-Desktop.cmd");
+    assert!(
+        !launch_out.status.success(),
+        "Launch-Desktop.cmd must refuse absent/unverified install root"
+    );
+    let launch_combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&launch_out.stdout),
+        String::from_utf8_lossy(&launch_out.stderr)
+    );
+    assert!(
+        launch_combined.contains("Desktop installation verification failed"),
+        "Launch-Desktop.cmd must fail via verify-desktop on apostrophe path: {launch_combined}"
+    );
+    assert!(
+        !launch_combined.contains("ParserError"),
+        "Launch-Desktop.cmd must never fail with PowerShell ParserError on apostrophe paths: {launch_combined}"
+    );
+
+    // 3. Uninstall.cmd with apostrophe path must verify helper SHA-256 and invoke
+    //    helper cleanly without PowerShell quoting errors (using --no-autostart so
+    //    host Startup is never touched).
+    let uninstall_out = std::process::Command::new("cmd")
+        .args([
+            "/C",
+            dist.join("Uninstall.cmd").to_str().unwrap(),
+            install_root.to_str().unwrap(),
+            "--no-autostart",
+        ])
+        .output()
+        .expect("run Uninstall.cmd");
+    let uninstall_combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&uninstall_out.stdout),
+        String::from_utf8_lossy(&uninstall_out.stderr)
+    );
+    assert!(
+        uninstall_combined.contains("Verified SHA-256 for runnermesh-package.exe."),
+        "Uninstall.cmd must parse apostrophe paths via env vars and verify SHA-256: {uninstall_combined}"
+    );
+    assert!(
+        !uninstall_combined.contains("ParserError"),
+        "Uninstall.cmd must never fail with PowerShell ParserError on apostrophe paths: {uninstall_combined}"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
 }

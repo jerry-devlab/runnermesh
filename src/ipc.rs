@@ -8,10 +8,20 @@ use serde::{Deserialize, Serialize};
 
 use crate::{AgentCommand, AgentResponse, ReasonCode};
 
-/// The first stable wire protocol version for local Agent IPC.
-pub const IPC_PROTOCOL_VERSION: u32 = 1;
+/// Current wire protocol version for local Agent IPC (carries separated
+/// `RunnerObservationEvidence` facets and authorizes full read/write commands).
+pub const IPC_PROTOCOL_VERSION: u32 = 2;
+/// Legacy v0.1 / v0.2.0-rc.2 wire protocol version accepted strictly for
+/// read-only queries with `RunnerRecordView.observation` omitted on the wire.
+pub const IPC_LEGACY_READ_ONLY_PROTOCOL_VERSION: u32 = 1;
+/// Transport pipe and single-instance mutex namespace version. Remains fixed at
+/// `1` so older and newer Agent versions still enforce a single controlling
+/// Agent per user profile.
+const IPC_TRANSPORT_ENDPOINT_VERSION: u32 = 1;
 #[cfg_attr(not(windows), allow(dead_code))]
 const MAX_FRAME_BYTES: usize = 1024 * 1024;
+#[cfg_attr(not(windows), allow(dead_code))]
+const MAX_REQUESTS_PER_CONNECTION: usize = 4;
 
 /// A user-local request sent by a CLI or Tray frontend.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -161,7 +171,7 @@ impl IpcEndpoint {
     pub fn pipe_name(&self) -> String {
         format!(
             r"\\.\pipe\runnermesh-v{}-{}",
-            IPC_PROTOCOL_VERSION, self.scope
+            IPC_TRANSPORT_ENDPOINT_VERSION, self.scope
         )
     }
 
@@ -195,10 +205,16 @@ impl IpcClient {
                 let mut reader = BufReader::new(&mut pipe);
                 read_frame(&mut reader)?
             };
-            if response.protocol_version != IPC_PROTOCOL_VERSION {
+            if response.protocol_version != request.protocol_version
+                && !matches!(
+                    response.body,
+                    IpcResponseBody::Failure(ref error)
+                        if error.code == IpcErrorCode::ProtocolVersionMismatch
+                )
+            {
                 return Err(IpcTransportError::ResponseVersionMismatch {
                     received: response.protocol_version,
-                    expected: IPC_PROTOCOL_VERSION,
+                    expected: request.protocol_version,
                 });
             }
             Ok(response)
@@ -210,6 +226,36 @@ impl IpcClient {
             Err(IpcTransportError::UnsupportedPlatform)
         }
     }
+    /// Connects to the local Agent pipe and authenticates the server peer on
+    /// THAT SAME connection (`GetNamedPipeServerProcessId` + `OpenProcess` +
+    /// `process_matches_current_user` + `GetProcessTimes` + exact canonical
+    /// image match against `expected_image`).
+    ///
+    /// Returns `Ok(None)` when no pipe exists OR when the pipe belongs to a
+    /// different installation's Agent (never writing to a foreign Agent).
+    #[cfg(windows)]
+    pub fn connect_verified_installation_agent(
+        &self,
+        expected_image: &std::path::Path,
+    ) -> Result<Option<VerifiedAgentConnection>, IpcTransportError> {
+        let canonical_expected = std::fs::canonicalize(expected_image)?;
+        let Some((pipe, peer)) = connect_and_identify_peer(&self.endpoint, self.timeout)? else {
+            return Ok(None);
+        };
+        if peer.canonical_image != canonical_expected {
+            return Ok(None);
+        }
+        Ok(Some(VerifiedAgentConnection {
+            pipe: Some(pipe),
+            process: peer.process,
+            pid: peer.pid,
+            creation_time: peer.creation_time,
+            expected_image: canonical_expected,
+            endpoint: self.endpoint.clone(),
+            timeout: self.timeout,
+        }))
+    }
+
     /// Performs a single read-only probe of the local Agent pipe to identify
     /// the current-user server executable image without sending any command.
     /// Returns `Ok(None)` immediately when no pipe exists.
@@ -350,6 +396,212 @@ impl IpcClient {
         let hash = format!("{:x}", Sha256::digest(std::fs::read(&image)?));
         let _peer = authenticate_owner_peer(&pipe, &image, &hash)?;
         owner_exchange(&mut pipe, request, |_| true)
+    }
+}
+
+#[cfg(windows)]
+struct IdentifiedPipePeer {
+    process: std::os::windows::io::OwnedHandle,
+    pid: u32,
+    creation_time: u64,
+    canonical_image: std::path::PathBuf,
+}
+
+#[cfg(windows)]
+fn connect_and_identify_peer(
+    endpoint: &IpcEndpoint,
+    timeout: Duration,
+) -> Result<Option<(std::fs::File, IdentifiedPipePeer)>, IpcTransportError> {
+    use std::{
+        ffi::OsString,
+        os::windows::{
+            ffi::OsStringExt,
+            io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle},
+        },
+        time::Instant,
+    };
+    use windows_sys::Win32::{
+        Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, FILETIME, INVALID_HANDLE_VALUE},
+        Storage::FileSystem::{
+            CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+            OPEN_EXISTING, SYNCHRONIZE,
+        },
+        System::{
+            Pipes::{GetNamedPipeServerProcessId, WaitNamedPipeW},
+            Threading::{
+                GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+                PROCESS_QUERY_LIMITED_INFORMATION,
+            },
+        },
+    };
+
+    let started = Instant::now();
+    let name = to_wide(&endpoint.pipe_name());
+    let handle = loop {
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Err(IpcTransportError::Timeout);
+        }
+        let candidate = unsafe {
+            CreateFileW(
+                name.as_ptr(),
+                FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+                0,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                std::ptr::null_mut(),
+            )
+        };
+        if candidate != INVALID_HANDLE_VALUE {
+            break candidate;
+        }
+        let error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+        if error == ERROR_FILE_NOT_FOUND {
+            return Ok(None);
+        }
+        if error == ERROR_PIPE_BUSY {
+            let wait_millis = remaining.as_millis().min(50) as u32;
+            let _ = unsafe { WaitNamedPipeW(name.as_ptr(), wait_millis) };
+            continue;
+        }
+        return Err(IpcTransportError::Io(io::Error::from_raw_os_error(
+            error as i32,
+        )));
+    };
+    let pipe = unsafe { std::fs::File::from_raw_handle(handle as RawHandle) };
+    let mut pid = 0;
+    if unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle() as _, &mut pid) } == 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, pid) };
+    if process.is_null() {
+        return Err(io::Error::last_os_error().into());
+    }
+    let process = unsafe { OwnedHandle::from_raw_handle(process as RawHandle) };
+    if !process_matches_current_user(process.as_raw_handle() as _)? {
+        return Err(IpcTransportError::UnauthorizedClient);
+    }
+    let mut created = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let mut exited = created;
+    let mut kernel = created;
+    let mut user = created;
+    if unsafe {
+        GetProcessTimes(
+            process.as_raw_handle() as _,
+            &mut created,
+            &mut exited,
+            &mut kernel,
+            &mut user,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error().into());
+    }
+    let creation_time = ((created.dwHighDateTime as u64) << 32) | (created.dwLowDateTime as u64);
+    let mut image_name = vec![0u16; 32_768];
+    let mut length = image_name.len() as u32;
+    if unsafe {
+        QueryFullProcessImageNameW(
+            process.as_raw_handle() as _,
+            PROCESS_NAME_WIN32,
+            image_name.as_mut_ptr(),
+            &mut length,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error().into());
+    }
+    let path = std::path::PathBuf::from(OsString::from_wide(&image_name[..length as usize]));
+    let canonical_image = std::fs::canonicalize(path)?;
+    Ok(Some((
+        pipe,
+        IdentifiedPipePeer {
+            process,
+            pid,
+            creation_time,
+            canonical_image,
+        },
+    )))
+}
+
+/// An authenticated connection bound to one exact current-user installation
+/// Agent process (`pid`, `creation_time`, canonical executable image, and open
+/// `SYNCHRONIZE` process handle).
+#[cfg(windows)]
+pub struct VerifiedAgentConnection {
+    pipe: Option<std::fs::File>,
+    process: std::os::windows::io::OwnedHandle,
+    pid: u32,
+    creation_time: u64,
+    expected_image: std::path::PathBuf,
+    endpoint: IpcEndpoint,
+    timeout: Duration,
+}
+
+#[cfg(windows)]
+impl VerifiedAgentConnection {
+    /// Sends one request on the verified connection. If an older single-request
+    /// Agent closed the pipe after the previous reply, reconnects ONLY after
+    /// re-verifying the exact same `(pid, creation_time, canonical_image)`.
+    pub fn call(&mut self, request: IpcRequest) -> Result<IpcResponse, IpcTransportError> {
+        if let Some(ref mut pipe) = self.pipe {
+            let attempt = (|| -> Result<IpcResponse, IpcTransportError> {
+                write_frame(pipe, &request)?;
+                let mut reader = BufReader::new(pipe);
+                read_frame(&mut reader)
+            })();
+            match attempt {
+                Ok(response) => return Ok(response),
+                Err(IpcTransportError::EmptyFrame)
+                | Err(IpcTransportError::IncompleteFrame)
+                | Err(IpcTransportError::Io(_)) => {
+                    self.pipe = None;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        let Some((mut pipe, peer)) = connect_and_identify_peer(&self.endpoint, self.timeout)?
+        else {
+            return Err(IpcTransportError::EmptyFrame);
+        };
+        if peer.pid != self.pid
+            || peer.creation_time != self.creation_time
+            || peer.canonical_image != self.expected_image
+        {
+            return Err(IpcTransportError::UnauthorizedClient);
+        }
+        write_frame(&mut pipe, &request)?;
+        let response: IpcResponse = {
+            let mut reader = BufReader::new(&mut pipe);
+            read_frame(&mut reader)?
+        };
+        self.pipe = Some(pipe);
+        Ok(response)
+    }
+
+    /// Closes the pipe client end and waits strictly on the exact bound
+    /// Agent process handle (`WaitForSingleObject`). Never force-kills.
+    pub fn wait_for_exit(mut self, timeout: Duration) -> Result<bool, IpcTransportError> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::{
+            Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
+            System::Threading::WaitForSingleObject,
+        };
+
+        self.pipe = None;
+        let millis = timeout.as_millis().min(u32::MAX as u128) as u32;
+        let status = unsafe { WaitForSingleObject(self.process.as_raw_handle() as _, millis) };
+        if status == WAIT_OBJECT_0 {
+            Ok(true)
+        } else if status == WAIT_TIMEOUT {
+            Ok(false)
+        } else {
+            Err(io::Error::last_os_error().into())
+        }
     }
 }
 
@@ -585,19 +837,56 @@ where
     S: Read + Write,
 {
     let mut reader = BufReader::new(stream);
-    let request: IpcRequest = read_frame(&mut reader)?;
-    let owner_handshake = matches!(request.command, AgentCommand::GetOwnerAuthorizationSnapshot);
-    let response = command_response(request, handle_command, false);
-    let ready = owner_handshake
-        && matches!(&response.body, IpcResponseBody::Success(response)
-        if matches!(**response, AgentResponse::Snapshot(_)));
-    write_frame(reader.get_mut(), &response)?;
-    if ready {
-        let request: IpcRequest = read_frame(&mut reader)?;
-        let response = command_response(request, handle_command, true);
+    let mut expect_owner_submission = false;
+    for index in 0..MAX_REQUESTS_PER_CONNECTION {
+        let request: IpcRequest = match read_frame(&mut reader) {
+            Ok(request) => request,
+            Err(IpcTransportError::EmptyFrame) if index > 0 && !expect_owner_submission => {
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        let owner_handshake =
+            index == 0 && matches!(request.command, AgentCommand::GetOwnerAuthorizationSnapshot);
+        let response = command_response(request, handle_command, expect_owner_submission);
+        let owner_ready = owner_handshake
+            && matches!(&response.body, IpcResponseBody::Success(response)
+            if matches!(**response, AgentResponse::Snapshot(_)));
         write_frame(reader.get_mut(), &response)?;
+        if expect_owner_submission {
+            return Ok(());
+        }
+        expect_owner_submission = owner_ready;
     }
     Ok(())
+}
+
+fn is_legacy_v1_read_only(command: &AgentCommand) -> bool {
+    matches!(
+        command,
+        AgentCommand::GetSnapshot
+            | AgentCommand::RunDoctor
+            | AgentCommand::GetRunnerStatus
+            | AgentCommand::GetVersion
+            | AgentCommand::RunnersList
+            | AgentCommand::RunnersDiscover
+            | AgentCommand::RunnersDiscoverAt { .. }
+            | AgentCommand::GetRunnerInventory { .. }
+            | AgentCommand::GetInventoryStatuses { .. }
+            | AgentCommand::GetRegisteredServiceStatuses
+            | AgentCommand::RunnersLocations { .. }
+            | AgentCommand::RunnersInspect { .. }
+            | AgentCommand::RunnersStatus { .. }
+    )
+}
+
+fn project_legacy_v1_response(mut response: AgentResponse) -> AgentResponse {
+    if let AgentResponse::Runners(ref mut report) = response {
+        for record in &mut report.records {
+            record.observation = None;
+        }
+    }
+    response
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -606,7 +895,10 @@ fn command_response(
     handle_command: &mut impl FnMut(AgentCommand) -> Result<AgentResponse, ReasonCode>,
     owner_submission: bool,
 ) -> IpcResponse {
-    if request.protocol_version != IPC_PROTOCOL_VERSION {
+    let legacy_read_only = request.protocol_version == IPC_LEGACY_READ_ONLY_PROTOCOL_VERSION
+        && !owner_submission
+        && is_legacy_v1_read_only(&request.command);
+    if request.protocol_version != IPC_PROTOCOL_VERSION && !legacy_read_only {
         IpcResponse {
             protocol_version: IPC_PROTOCOL_VERSION,
             request_id: request.request_id,
@@ -622,7 +914,13 @@ fn command_response(
         {
             Err(static_reason("owner-authorization-exchange-required"))
         } else {
-            handle_command(request.command)
+            handle_command(request.command).map(|response| {
+                if legacy_read_only {
+                    project_legacy_v1_response(response)
+                } else {
+                    response
+                }
+            })
         };
         let body = match result {
             Ok(response) => IpcResponseBody::Success(Box::new(response)),
@@ -633,7 +931,7 @@ fn command_response(
             }),
         };
         IpcResponse {
-            protocol_version: IPC_PROTOCOL_VERSION,
+            protocol_version: request.protocol_version,
             request_id: request.request_id,
             body,
         }
@@ -708,7 +1006,7 @@ impl InstanceGuard {
 
         let name = to_wide(&format!(
             r"Local\runnermesh-agent-v{}-{}",
-            IPC_PROTOCOL_VERSION, endpoint.scope
+            IPC_TRANSPORT_ENDPOINT_VERSION, endpoint.scope
         ));
         let handle: HANDLE = unsafe { CreateMutexW(std::ptr::null(), 1, name.as_ptr()) };
         if handle.is_null() {
@@ -1129,6 +1427,192 @@ mod tests {
                 if failure.code == IpcErrorCode::ProtocolVersionMismatch
                     && failure.supported_protocol_version == Some(IPC_PROTOCOL_VERSION)
         ));
+    }
+
+    #[test]
+    fn legacy_v1_read_only_omits_observation_and_legacy_writes_are_refused() {
+        use crate::{
+            DiscoveredLifecycle, EnrollmentState, RunnerCommandReport, RunnerObservationEvidence,
+            RunnerPresentationStatus, RunnerRecordView, UserMode, RUNNER_REGISTRY_SCHEMA_VERSION,
+        };
+
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct LegacyRc2RecordView {
+            local_runner_key: String,
+            runner_id: u64,
+            expected_runner_name: String,
+            desired_enabled: bool,
+            enrollment_state: EnrollmentState,
+            managed_admission: bool,
+            backend_kind: String,
+            #[serde(default)]
+            presentation_status: Option<RunnerPresentationStatus>,
+            #[serde(default)]
+            memory_samples: Vec<serde_json::Value>,
+            #[serde(default)]
+            resource_samples: Vec<serde_json::Value>,
+            #[serde(default)]
+            item_applied: Option<bool>,
+            #[serde(default)]
+            item_reason_code: Option<ReasonCode>,
+        }
+
+        let make_report = || RunnerCommandReport {
+            schema_version: RUNNER_REGISTRY_SCHEMA_VERSION,
+            read_only: true,
+            prepare_only: false,
+            applied: false,
+            reason_code: None,
+            records: vec![RunnerRecordView {
+                local_runner_key: "key-a".to_owned(),
+                runner_id: 7,
+                expected_runner_name: "fixture-7".to_owned(),
+                desired_enabled: true,
+                enrollment_state: EnrollmentState::Enrolled,
+                managed_admission: true,
+                backend_kind: "windows-service".to_owned(),
+                presentation_status: RunnerPresentationStatus::Enabled,
+                memory_samples: Vec::new(),
+                resource_samples: Vec::new(),
+                item_applied: None,
+                item_reason_code: None,
+                observation: Some(RunnerObservationEvidence {
+                    scm_state: Some(DiscoveredLifecycle::Listening),
+                    listener_state: Some(DiscoveredLifecycle::Listening),
+                    worker_present: false,
+                    ownership_verified: true,
+                    selector_present: Some(true),
+                    selector_observation_unknown: false,
+                    reason_code: None,
+                    observed_at_unix_ms: 1_700_000_000_000,
+                }),
+            }],
+            discovered_keys: Vec::new(),
+            same_scope_collisions: 0,
+            resource_aggregate: None,
+            partial_failure: false,
+            discovered_candidates: Vec::new(),
+        };
+
+        // 1. Legacy rc.2 (v1) read-only request succeeds with observation stripped on wire.
+        let v1_read = IpcRequest {
+            protocol_version: super::IPC_LEGACY_READ_ONLY_PROTOCOL_VERSION,
+            request_id: 21,
+            command: AgentCommand::RunnersStatus {
+                local_runner_key: None,
+            },
+        };
+        let mut stream = Cursor::new(frame_bytes(&v1_read));
+        serve_stream(&mut stream, &mut |_| {
+            Ok(crate::AgentResponse::Runners(make_report()))
+        })
+        .unwrap();
+        let response_bytes = &stream.get_ref()[request_frame_len(&v1_read)..];
+        let response_text = std::str::from_utf8(response_bytes).unwrap();
+        assert!(
+            !response_text.contains("\"observation\""),
+            "legacy v1 wire response must omit observation: {response_text}"
+        );
+        let raw_envelope: serde_json::Value = serde_json::from_str(response_text).unwrap();
+        assert_eq!(raw_envelope["protocol_version"], 1);
+        let record_val = &raw_envelope["body"]["payload"]["payload"]["records"][0];
+        let legacy_decoded: LegacyRc2RecordView =
+            serde_json::from_value(record_val.clone()).unwrap();
+        assert_eq!(legacy_decoded.local_runner_key, "key-a");
+        assert_eq!(legacy_decoded.runner_id, 7);
+        assert_eq!(legacy_decoded.expected_runner_name, "fixture-7");
+        assert!(legacy_decoded.desired_enabled);
+        assert_eq!(legacy_decoded.enrollment_state, EnrollmentState::Enrolled);
+        assert!(legacy_decoded.managed_admission);
+        assert_eq!(legacy_decoded.backend_kind, "windows-service");
+        assert_eq!(
+            legacy_decoded.presentation_status,
+            Some(RunnerPresentationStatus::Enabled)
+        );
+        assert!(legacy_decoded.memory_samples.is_empty());
+        assert!(legacy_decoded.resource_samples.is_empty());
+        assert_eq!(legacy_decoded.item_applied, None);
+        assert_eq!(legacy_decoded.item_reason_code, None);
+
+        // 1b. Reverse direction: new RunnerRecordView decoder accepts an old rc.2 JSON
+        // payload that lacks `observation`, defaulting it to None.
+        let new_decoded_from_legacy: RunnerRecordView =
+            serde_json::from_value(record_val.clone()).unwrap();
+        assert_eq!(new_decoded_from_legacy.local_runner_key, "key-a");
+        assert_eq!(new_decoded_from_legacy.observation, None);
+
+        // 2. Current v2 read-only request retains full observation on wire.
+        let v2_read = IpcRequest {
+            protocol_version: IPC_PROTOCOL_VERSION,
+            request_id: 22,
+            command: AgentCommand::RunnersStatus {
+                local_runner_key: None,
+            },
+        };
+        let mut stream = Cursor::new(frame_bytes(&v2_read));
+        serve_stream(&mut stream, &mut |_| {
+            Ok(crate::AgentResponse::Runners(make_report()))
+        })
+        .unwrap();
+        stream.set_position(request_frame_len(&v2_read) as u64);
+        let v2_resp: IpcResponse = read_frame(&mut stream).unwrap();
+        assert_eq!(v2_resp.protocol_version, IPC_PROTOCOL_VERSION);
+        match v2_resp.body {
+            IpcResponseBody::Success(resp) => match *resp {
+                crate::AgentResponse::Runners(report) => {
+                    assert!(report.records[0].observation.is_some());
+                }
+                _ => panic!("expected Runners response"),
+            },
+            _ => panic!("expected Success response"),
+        }
+
+        // 3. Legacy v1 mutating writes are refused BEFORE handler dispatch.
+        for (id, cmd) in [
+            (
+                31,
+                AgentCommand::RunnersEnable {
+                    local_runner_key: "key-a".to_owned(),
+                    prepare_only: false,
+                },
+            ),
+            (
+                32,
+                AgentCommand::RunnersDisable {
+                    local_runner_key: "key-a".to_owned(),
+                    when_idle: true,
+                    prepare_only: false,
+                },
+            ),
+            (
+                33,
+                AgentCommand::SetMode {
+                    mode: UserMode::Work,
+                },
+            ),
+            (34, AgentCommand::ExitAfterDrain),
+        ] {
+            let req = IpcRequest {
+                protocol_version: super::IPC_LEGACY_READ_ONLY_PROTOCOL_VERSION,
+                request_id: id,
+                command: cmd,
+            };
+            let mut stream = Cursor::new(frame_bytes(&req));
+            serve_stream(&mut stream, &mut |_| {
+                unreachable!("legacy v1 write must be refused before handler dispatch")
+            })
+            .unwrap();
+            stream.set_position(request_frame_len(&req) as u64);
+            let resp: IpcResponse = read_frame(&mut stream).unwrap();
+            assert_eq!(resp.request_id, id);
+            assert!(matches!(
+                resp.body,
+                IpcResponseBody::Failure(ref failure)
+                    if failure.code == IpcErrorCode::ProtocolVersionMismatch
+                        && failure.supported_protocol_version == Some(IPC_PROTOCOL_VERSION)
+            ));
+        }
     }
 
     #[test]

@@ -124,9 +124,12 @@ pub use installation::{
     InstallReceipt, Installation, InstallationState, SandboxAutostartBackend, UninstallReceipt,
     VersionManifest, DESKTOP_TRAY_MARKER_BYTES, DESKTOP_TRAY_MARKER_FILE,
 };
+#[cfg(windows)]
+pub use ipc::VerifiedAgentConnection;
 pub use ipc::{
     wake_listener, IpcClient, IpcEndpoint, IpcError, IpcErrorCode, IpcRequest, IpcResponse,
-    IpcResponseBody, IpcServer, IpcTransportError, IPC_PROTOCOL_VERSION,
+    IpcResponseBody, IpcServer, IpcTransportError, IPC_LEGACY_READ_ONLY_PROTOCOL_VERSION,
+    IPC_PROTOCOL_VERSION,
 };
 pub use lrm_integration::{
     run_lrm_synthetic_matrix, LrmOwnerPrepReceipt, LrmPrepDisposition, LrmSyntheticMatrixReport,
@@ -146,7 +149,7 @@ pub use probe::{
 };
 #[cfg(windows)]
 pub use process_snapshot::is_exact_process_image_running;
-pub use process_snapshot::ProcessImage;
+pub use process_snapshot::{classify_process_image_presence, ProcessImage, ProcessImagePresence};
 pub use qualification::{
     assess_h1_workflow_source, assess_h1_workflow_template, h1_workflow_template,
     verify_h1_readiness, BaselineAdmissionState, EvidenceProvenance, EvidenceState,

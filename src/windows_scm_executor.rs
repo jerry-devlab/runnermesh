@@ -1895,6 +1895,11 @@ pub struct ScmExactSnapshot {
     pub observation: ServiceObservation,
     pub image_token: String,
     pub execution_identity_token: String,
+    /// Independent process-derived Listener/Worker lifecycle, kept separate
+    /// from raw SCM `observation.state`.
+    pub listener_state: Option<DiscoveredLifecycle>,
+    /// Independent `Runner.Worker` presence from process observation.
+    pub worker_present: Option<bool>,
 }
 
 /// Injectable SCM transport. Production Windows adapter must honor the live gate.
@@ -1929,6 +1934,7 @@ pub struct MockScmBackend {
 #[derive(Clone, Debug, Default)]
 struct MockScmState {
     services: BTreeMap<String, MockServiceRecord>,
+    listener_overrides: BTreeMap<String, (DiscoveredLifecycle, bool)>,
     fail_next: Option<ScmApiError>,
     /// Remaining successful `query_exact` calls before the next query fails.
     fail_after_queries: Option<(u32, ScmApiError)>,
@@ -1985,6 +1991,23 @@ impl MockScmBackend {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .fail_change = Some(error);
+    }
+
+    pub fn set_listener_observation(
+        &self,
+        service_name: &str,
+        listener_state: Option<(DiscoveredLifecycle, bool)>,
+    ) {
+        let key = service_name.to_ascii_lowercase();
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        match listener_state {
+            Some(pair) => {
+                guard.listener_overrides.insert(key, pair);
+            }
+            None => {
+                guard.listener_overrides.remove(&key);
+            }
+        }
     }
 
     pub fn set_worker_busy(&self, service_name: &str, busy: bool) {
@@ -2113,13 +2136,21 @@ impl ScmControlBackend for MockScmBackend {
             .cloned()
             .ok_or(ScmApiError::NotFound)?;
         let mut observation = record.observation;
-        if record.worker_busy {
+        let listener_override = guard.listener_overrides.get(&key).copied();
+        let (listener_state, worker_present) = if let Some((listener, worker)) = listener_override {
+            (Some(listener), Some(worker))
+        } else if record.worker_busy {
             observation.state = DiscoveredLifecycle::Busy;
-        }
+            (Some(DiscoveredLifecycle::Busy), Some(true))
+        } else {
+            (None, Some(false))
+        };
         Ok(ScmExactSnapshot {
             observation,
             image_token: record.image_token,
             execution_identity_token: record.execution_identity_token,
+            listener_state,
+            worker_present,
         })
     }
 
@@ -2663,17 +2694,24 @@ impl<B: ScmControlBackend> ScmControlExecutor<B> {
         if let Err(error) = self.plan_matches_binding(restore.as_ref().unwrap()) {
             return refused_receipt(&self.expected_service_name, error, restore);
         }
-        let observed = match self.observe_verified() {
-            Ok(observed) => observed,
+        let snap = match self.query_bound_snapshot() {
+            Ok(snap) => snap,
             Err(error) => {
                 return refused_receipt(&self.expected_service_name, error, restore);
             }
         };
+        let effective_worker_busy = worker_busy
+            || snap.worker_present.unwrap_or(false)
+            || matches!(snap.listener_state, Some(DiscoveredLifecycle::Busy));
+        let mut observed = snap.observation;
+        if let Some(listener) = snap.listener_state {
+            observed.state = listener;
+        }
         let phase = next_control_phase_with_admission(
             desired,
             &observed,
             admission_selector_absent,
-            worker_busy,
+            effective_worker_busy,
             managed_admission,
         );
         match phase {
@@ -2701,7 +2739,7 @@ impl<B: ScmControlBackend> ScmControlExecutor<B> {
                 service_name: self.expected_service_name.clone(),
                 stage: ScmTransactionStage::Completed,
                 api_accepted: true,
-                achieved: achieved_from_observation(&observed, worker_busy),
+                achieved: achieved_from_observation(&observed, effective_worker_busy),
                 reason: None,
                 restore,
                 restore_pass: false,
@@ -3409,7 +3447,7 @@ fn windows_query_exact(service_name: &str) -> Result<ScmExactSnapshot, ScmApiErr
             return Err(ScmApiError::Unavailable);
         }
         let status = status.assume_init();
-        let mut state = map_dw_state(status.dwCurrentState);
+        let state = map_dw_state(status.dwCurrentState);
 
         needed = 0;
         QueryServiceConfigW(service, ptr::null_mut(), 0, &mut needed);
@@ -3441,39 +3479,44 @@ fn windows_query_exact(service_name: &str) -> Result<ScmExactSnapshot, ScmApiErr
         let start_mode = map_start_type(config.dwStartType);
 
         let clean_image = crate::windows_runner_discovery::service_image_path_token(&image);
-        // Only overlay Actions Runner process evidence onto SCM state for
-        // recognized runner service images. Ordinary Windows services (for
-        // example EventLog/svchost) must keep the SCM dwCurrentState mapping.
-        if clean_image.is_some_and(is_actions_runner_service_image) {
+        // Keep raw SCM `state` separate from independent Actions Runner
+        // Listener/Worker process evidence. Ordinary Windows services leave
+        // process-derived listener/worker facets unset.
+        let (listener_state, worker_present) = if clean_image
+            .is_some_and(is_actions_runner_service_image)
+        {
             let runner_home = clean_image.and_then(|p| {
                 crate::windows_runner_discovery::runner_home_from_image(Path::new(p))
                     .or_else(|| Path::new(p).parent().map(Path::to_path_buf))
             });
             if let Some(home) = runner_home {
                 let service_sid = resolve_service_sid(&start_name, status.dwProcessId);
-                let (listener_present, worker_present, obs_ok) =
+                let (listener_present, worker_active, obs_ok) =
                     crate::windows_runner_discovery::observe_runner_processes_for_service(
                         &home,
                         service_sid.as_deref(),
                     );
-                state = map_service_lifecycle_from_process_observation(
+                let derived = map_service_lifecycle_from_process_observation(
                     status.dwCurrentState == windows_sys::Win32::System::Services::SERVICE_RUNNING,
                     status.dwProcessId,
                     listener_present,
-                    worker_present,
+                    worker_active,
                     obs_ok,
                 );
+                (Some(derived), Some(worker_active))
+            } else {
+                (None, None)
             }
-        }
+        } else {
+            (None, None)
+        };
 
         let _ = ERROR_SERVICE_DOES_NOT_EXIST;
-        Ok(service_snapshot_from_scm_config(
-            service_name,
-            &image,
-            &start_name,
-            state,
-            start_mode,
-        ))
+        let mut snapshot =
+            service_snapshot_from_scm_config(service_name, &image, &start_name, state, start_mode);
+        snapshot.listener_state = listener_state;
+        snapshot.worker_present = worker_present;
+        Ok(snapshot)
     }
 }
 
@@ -3496,6 +3539,8 @@ fn service_snapshot_from_scm_config(
         },
         image_token: opaque_image_token(image),
         execution_identity_token: identity.map(|identity| identity.key).unwrap_or_default(),
+        listener_state: None,
+        worker_present: None,
     }
 }
 

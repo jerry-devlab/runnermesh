@@ -1,4 +1,4 @@
-import { fleetBucket, fleetOverview } from './fleet'
+import { fleetBucket, fleetOverview, runnerDisplayState } from './fleet'
 import type { InventoryStatus, Runner } from './bridge'
 
 function runner(status: string, desired = true, key = 'key-a'): Runner {
@@ -37,24 +37,35 @@ function listeningService(key = 'key-a'): InventoryStatus {
   }
 }
 
-const cases: Array<[string, ReturnType<typeof fleetBucket>]> = [
-  ['UNKNOWN', 'attention'],
-  ['REFUSED', 'attention'],
-  ['DRAINING', 'draining'],
-  ['BUSY', 'busy'],
-  ['ENABLED', 'listening'],
+const cases: Array<[string, ReturnType<typeof fleetBucket>, string]> = [
+  ['UNKNOWN', 'attention', 'UNKNOWN'],
+  ['REFUSED', 'attention', 'REFUSED'],
+  ['DRAINING', 'draining', 'DRAINING'],
+  ['BUSY', 'busy', 'BUSY'],
+  ['ENABLED', 'listening', 'ENABLED'],
+  ['STOPPED', 'attention', 'STOPPED'],
+  ['DISABLED', 'stopped', 'DISABLED'],
 ]
 
-for (const [status, expected] of cases) {
-  const got = fleetBucket(runner(status), listeningService())
-  if (got !== expected) {
-    throw new Error(`fleetBucket(${status}) with listening inventory => ${got}, expected ${expected}`)
+for (const [status, expectedBucket, expectedDisplay] of cases) {
+  const row = runner(status, true)
+  const stale = listeningService()
+  const got = fleetBucket(row, stale)
+  if (got !== expectedBucket) {
+    throw new Error(`fleetBucket(${status}) with listening inventory => ${got}, expected ${expectedBucket}`)
+  }
+  const display = runnerDisplayState(row, stale)
+  if (display !== expectedDisplay) {
+    throw new Error(`runnerDisplayState(${status}) with listening inventory => ${display}, expected ${expectedDisplay}`)
   }
 }
 
-const stopped = fleetBucket(runner('STOPPED', false), undefined)
-if (stopped !== 'stopped') {
-  throw new Error(`fleetBucket(STOPPED, disabled) => ${stopped}`)
+const stoppedDisabled = fleetBucket(runner('STOPPED', false), listeningService())
+if (stoppedDisabled !== 'stopped') {
+  throw new Error(`fleetBucket(STOPPED, disabled) with stale listening => ${stoppedDisabled}`)
+}
+if (runnerDisplayState(runner('STOPPED', false), listeningService()) !== 'STOPPED') {
+  throw new Error('runnerDisplayState(STOPPED, disabled) must stay STOPPED over stale listening')
 }
 
 const statusCycle = ['ENABLED', 'BUSY', 'DRAINING', 'STOPPED', 'REFUSED', 'UNKNOWN'] as const
