@@ -123,9 +123,47 @@ struct DesktopConnection {
 #[derive(Default)]
 struct DesktopTrayOwnerState(std::sync::Mutex<Option<runnermesh::DesktopTrayOwnerGuard>>);
 
+#[cfg(windows)]
+impl DesktopTrayOwnerState {
+    fn is_holding_tray(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .is_some()
+    }
+}
+
 #[cfg(not(windows))]
 #[derive(Default)]
 struct DesktopTrayOwnerState;
+
+#[cfg(not(windows))]
+impl DesktopTrayOwnerState {
+    fn is_holding_tray(&self) -> bool {
+        false
+    }
+}
+
+#[cfg(windows)]
+fn acquire_desktop_tray_with_dekker(
+    endpoint: &IpcEndpoint,
+    wait_timeout: Duration,
+) -> Result<Option<runnermesh::DesktopTrayOwnerGuard>, String> {
+    let Some(guard) =
+        runnermesh::DesktopTrayOwnerGuard::acquire(endpoint).map_err(|error| error.to_string())?
+    else {
+        return Ok(None);
+    };
+    // Dekker mutual exclusion: Desktop has published its active event via
+    // `guard`; now wait for any live Agent to tear down its native tray icon.
+    // If Agent does not release within `wait_timeout`, drop `guard` and fall
+    // back to window-only so two tray icons are never displayed.
+    if !runnermesh::wait_for_agent_native_tray_release(endpoint, wait_timeout) {
+        drop(guard);
+        return Ok(None);
+    }
+    Ok(Some(guard))
+}
 
 fn should_create_desktop_tray(sandbox: bool, marker_enabled: bool) -> bool {
     sandbox || marker_enabled
@@ -278,22 +316,13 @@ fn main() {
                             IpcEndpoint::for_current_user().map_err(|error| error.to_string())?
                         }
                     };
-                    match runnermesh::DesktopTrayOwnerGuard::acquire(&endpoint)
-                        .map_err(|error| error.to_string())?
+                    match acquire_desktop_tray_with_dekker(&endpoint, Duration::from_millis(1500))?
                     {
-                        Some(guard) => {
-                            // Wait briefly for a live Agent to finish tearing down its
-                            // native tray icon before creating Desktop's tray icon so
-                            // both icons are never displayed simultaneously.
-                            let _ = runnermesh::wait_for_agent_native_tray_release(
-                                &endpoint,
-                                Duration::from_millis(1500),
-                            );
-                            Some(guard)
-                        }
+                        Some(guard) => Some(guard),
                         None => {
-                            // Another live Desktop instance already owns the tray mutex;
-                            // open the main window cleanly without creating a 2nd tray icon.
+                            // Another live Desktop already owns the tray mutex OR a live
+                            // Agent did not release its native tray within the timeout;
+                            // fall back cleanly to window-only so 2 trays are never shown.
                             tray::show_main(app.handle(), None)?;
                             return Ok(());
                         }
@@ -324,7 +353,8 @@ fn main() {
             if window.label() == "main" {
                 if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                     let state = window.state::<DesktopConnection>();
-                    if !state.sandbox && state.owns_tray {
+                    let holding_tray = window.state::<DesktopTrayOwnerState>().is_holding_tray();
+                    if !state.sandbox && holding_tray {
                         api.prevent_close();
                         let _ = window.hide();
                     }
@@ -357,5 +387,29 @@ mod tray_ownership_tests {
         assert!(should_create_desktop_tray(false, true));
         assert!(should_create_desktop_tray(true, false));
         assert!(should_create_desktop_tray(true, true));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dekker_wait_timeout_drops_desktop_guard_and_refuses_duplicate_tray() {
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let endpoint = runnermesh::IpcEndpoint::for_test_scope(format!("dekker-timeout-{nonce}"));
+        let _agent_tray = runnermesh::AgentNativeTrayGuard::acquire(&endpoint).unwrap();
+
+        let acquired =
+            super::acquire_desktop_tray_with_dekker(&endpoint, Duration::from_millis(40)).unwrap();
+        assert!(
+            acquired.is_none(),
+            "Desktop must refuse tray creation when Agent does not release within timeout"
+        );
+        assert!(
+            !runnermesh::is_desktop_tray_owner_held(&endpoint),
+            "Desktop must drop DesktopTrayOwnerGuard cleanly on timeout"
+        );
     }
 }

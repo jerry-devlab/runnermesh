@@ -1451,9 +1451,24 @@ fn run_native_tray_loop(
     // Declare `_native_tray_guard` BEFORE `native` so Rust's reverse drop order
     // guarantees `NativeTrayBackend` tears down the taskbar icon BEFORE the
     // event signals a launching Desktop to create its tray icon (zero overlap).
-    let _native_tray_guard = (!development_controls)
-        .then(|| crate::AgentNativeTrayGuard::acquire(endpoint).ok())
-        .flatten();
+    // Strict Dekker mutual exclusion: after publishing Agent's active event,
+    // immediately re-check Desktop's active event BEFORE creating
+    // `NativeTrayBackend`. If Desktop already published, drop the guard and
+    // yield cleanly without ever creating a second tray icon.
+    let _native_tray_guard = if !development_controls {
+        let external_configured =
+            select_external_desktop_tray(false, stable_desktop.is_some(), runtime_state_root);
+        match try_claim_agent_native_tray(endpoint, controller, external_configured) {
+            AgentNativeTrayClaim::Claimed(guard) => Some(guard),
+            AgentNativeTrayClaim::YieldToDesktop => {
+                readiness.native_tray_ready.store(false, Ordering::Release);
+                return Ok(());
+            }
+            AgentNativeTrayClaim::Unavailable => None,
+        }
+    } else {
+        None
+    };
     let mut native = NativeTrayBackend::new(
         runtime_state_root,
         &initial_render,
@@ -1662,6 +1677,28 @@ fn run_native_tray_loop(
         thread::sleep(Duration::from_millis(20));
     }
     Ok(())
+}
+
+enum AgentNativeTrayClaim {
+    Claimed(crate::AgentNativeTrayGuard),
+    YieldToDesktop,
+    Unavailable,
+}
+
+fn try_claim_agent_native_tray(
+    endpoint: &IpcEndpoint,
+    controller: &mut TrayOwnershipController,
+    external_configured: bool,
+) -> AgentNativeTrayClaim {
+    let Ok(guard) = crate::AgentNativeTrayGuard::acquire(endpoint) else {
+        return AgentNativeTrayClaim::Unavailable;
+    };
+    if crate::is_desktop_tray_owner_held(endpoint) {
+        let _ = controller.step(external_configured, true);
+        drop(guard);
+        return AgentNativeTrayClaim::YieldToDesktop;
+    }
+    AgentNativeTrayClaim::Claimed(guard)
 }
 
 fn find_desktop_shortcut() -> Option<PathBuf> {
@@ -2596,6 +2633,45 @@ mod tests {
             TrayTransition::FallbackToNativeAgent
         );
         assert_eq!(ctrl.mode(), TrayOwnershipMode::NativeAgent);
+    }
+
+    #[test]
+    fn agent_dekker_recheck_yields_without_creating_native_tray_when_desktop_active() {
+        use super::{
+            try_claim_agent_native_tray, AgentNativeTrayClaim, TrayOwnershipController,
+            TrayOwnershipMode,
+        };
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let endpoint = crate::IpcEndpoint::for_test_scope(format!("agent-dekker-{nonce}"));
+
+        // Desktop has already published its active event concurrently.
+        let desktop_guard = crate::DesktopTrayOwnerGuard::acquire(&endpoint)
+            .unwrap()
+            .expect("desktop guard acquires");
+        let mut ctrl = TrayOwnershipController::new(false, 0);
+        assert_eq!(ctrl.mode(), TrayOwnershipMode::NativeAgent);
+
+        assert!(matches!(
+            try_claim_agent_native_tray(&endpoint, &mut ctrl, true),
+            AgentNativeTrayClaim::YieldToDesktop
+        ));
+        assert_eq!(ctrl.mode(), TrayOwnershipMode::ExternalDesktop);
+        // Agent dropped its guard cleanly so Desktop's wait completes immediately.
+        assert!(crate::wait_for_agent_native_tray_release(
+            &endpoint,
+            std::time::Duration::from_millis(50)
+        ));
+
+        // Once Desktop exits, Agent cleanly claims native tray ownership.
+        drop(desktop_guard);
+        assert!(matches!(
+            try_claim_agent_native_tray(&endpoint, &mut ctrl, true),
+            AgentNativeTrayClaim::Claimed(_)
+        ));
     }
 }
 
