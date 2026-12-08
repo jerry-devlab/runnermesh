@@ -7,17 +7,40 @@ export const fleetLabels: Record<FleetBucket, string> = {
 export const fleetOrder: FleetBucket[] = ['listening', 'busy', 'draining', 'attention', 'stopped']
 const priorities: FleetBucket[] = ['attention', 'draining', 'busy']
 
+export function runnerDisplayState(runner: Runner, service?: InventoryStatus): string {
+  // Authoritative RunnersStatus presentation always takes priority over
+  // cached/stale inventory observations across Overview, List, and Tray.
+  switch (runner.presentation_status) {
+    case 'DRAINING':
+    case 'REFUSED':
+    case 'UNKNOWN':
+    case 'BUSY':
+    case 'STOPPED':
+    case 'DISABLED':
+    case 'ENABLED':
+      return runner.presentation_status
+    default:
+      return service ? service.lifecycle.toUpperCase() : runner.presentation_status
+  }
+}
+
 export function fleetBucket(runner: Runner, service?: InventoryStatus): FleetBucket {
+  // Authoritative RunnersStatus wins over inventory across all states,
+  // including STOPPED with desired_enabled=true so stale Listening inventory
+  // can never mask a stopped or degraded Runner.
   if (runner.presentation_status === 'DRAINING') return 'draining'
   if (runner.presentation_status === 'REFUSED') return 'attention'
+  if (runner.presentation_status === 'UNKNOWN') return 'attention'
+  if (runner.presentation_status === 'BUSY') return 'busy'
+  if (runner.presentation_status === 'STOPPED') return runner.desired_enabled ? 'attention' : 'stopped'
+  if (runner.presentation_status === 'DISABLED') return 'stopped'
+  if (runner.presentation_status === 'ENABLED') return 'listening'
   if (service) {
     if (service.lifecycle === 'listening') return 'listening'
     if (service.lifecycle === 'busy') return 'busy'
     return service.lifecycle === 'stopped' && !runner.desired_enabled ? 'stopped' : 'attention'
   }
-  if (runner.presentation_status === 'BUSY') return 'busy'
-  if (runner.presentation_status === 'ENABLED') return 'listening'
-  return runner.presentation_status === 'STOPPED' && !runner.desired_enabled ? 'stopped' : 'attention'
+  return 'attention'
 }
 
 export function fleetOverview(records: Runner[], services: InventoryStatus[], time: number) {

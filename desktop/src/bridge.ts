@@ -29,6 +29,17 @@ export type ResourceSample = {
   confidence: string
 }
 
+export type RunnerObservation = {
+  scm_state?: string | null
+  listener_state?: string | null
+  worker_present: boolean
+  ownership_verified: boolean
+  selector_present?: boolean | null
+  selector_observation_unknown: boolean
+  reason_code?: string | null
+  observed_at_unix_ms: number
+}
+
 export type Runner = {
   local_runner_key: string
   expected_runner_name: string
@@ -41,6 +52,7 @@ export type Runner = {
   resource_samples: ResourceSample[]
   item_applied: boolean | null
   item_reason_code: string | null
+  observation?: RunnerObservation | null
 }
 
 export type Candidate = {

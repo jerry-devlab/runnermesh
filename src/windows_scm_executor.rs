@@ -1895,6 +1895,11 @@ pub struct ScmExactSnapshot {
     pub observation: ServiceObservation,
     pub image_token: String,
     pub execution_identity_token: String,
+    /// Independent process-derived Listener/Worker lifecycle, kept separate
+    /// from raw SCM `observation.state`.
+    pub listener_state: Option<DiscoveredLifecycle>,
+    /// Independent `Runner.Worker` presence from process observation.
+    pub worker_present: Option<bool>,
 }
 
 /// Injectable SCM transport. Production Windows adapter must honor the live gate.
@@ -1929,6 +1934,7 @@ pub struct MockScmBackend {
 #[derive(Clone, Debug, Default)]
 struct MockScmState {
     services: BTreeMap<String, MockServiceRecord>,
+    listener_overrides: BTreeMap<String, (DiscoveredLifecycle, bool)>,
     fail_next: Option<ScmApiError>,
     /// Remaining successful `query_exact` calls before the next query fails.
     fail_after_queries: Option<(u32, ScmApiError)>,
@@ -1985,6 +1991,23 @@ impl MockScmBackend {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .fail_change = Some(error);
+    }
+
+    pub fn set_listener_observation(
+        &self,
+        service_name: &str,
+        listener_state: Option<(DiscoveredLifecycle, bool)>,
+    ) {
+        let key = service_name.to_ascii_lowercase();
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        match listener_state {
+            Some(pair) => {
+                guard.listener_overrides.insert(key, pair);
+            }
+            None => {
+                guard.listener_overrides.remove(&key);
+            }
+        }
     }
 
     pub fn set_worker_busy(&self, service_name: &str, busy: bool) {
@@ -2113,13 +2136,21 @@ impl ScmControlBackend for MockScmBackend {
             .cloned()
             .ok_or(ScmApiError::NotFound)?;
         let mut observation = record.observation;
-        if record.worker_busy {
+        let listener_override = guard.listener_overrides.get(&key).copied();
+        let (listener_state, worker_present) = if let Some((listener, worker)) = listener_override {
+            (Some(listener), Some(worker))
+        } else if record.worker_busy {
             observation.state = DiscoveredLifecycle::Busy;
-        }
+            (Some(DiscoveredLifecycle::Busy), Some(true))
+        } else {
+            (None, Some(false))
+        };
         Ok(ScmExactSnapshot {
             observation,
             image_token: record.image_token,
             execution_identity_token: record.execution_identity_token,
+            listener_state,
+            worker_present,
         })
     }
 
@@ -2588,7 +2619,12 @@ impl<B: ScmControlBackend> ScmControlExecutor<B> {
 
     /// Returns the backend observation **without** rewriting trust flags.
     pub fn observe_verified(&self) -> Result<ServiceObservation, ScmApiError> {
-        Ok(self.query_bound_snapshot()?.observation)
+        Ok(self.observe_verified_effective()?.0)
+    }
+
+    fn observe_verified_effective(&self) -> Result<(ServiceObservation, bool), ScmApiError> {
+        let snap = self.query_bound_snapshot()?;
+        Ok(effective_observation(&snap, false))
     }
 
     fn query_bound_snapshot(&self) -> Result<ScmExactSnapshot, ScmApiError> {
@@ -2663,17 +2699,18 @@ impl<B: ScmControlBackend> ScmControlExecutor<B> {
         if let Err(error) = self.plan_matches_binding(restore.as_ref().unwrap()) {
             return refused_receipt(&self.expected_service_name, error, restore);
         }
-        let observed = match self.observe_verified() {
-            Ok(observed) => observed,
+        let snap = match self.query_bound_snapshot() {
+            Ok(snap) => snap,
             Err(error) => {
                 return refused_receipt(&self.expected_service_name, error, restore);
             }
         };
+        let (observed, effective_worker_busy) = effective_observation(&snap, worker_busy);
         let phase = next_control_phase_with_admission(
             desired,
             &observed,
             admission_selector_absent,
-            worker_busy,
+            effective_worker_busy,
             managed_admission,
         );
         match phase {
@@ -2701,7 +2738,7 @@ impl<B: ScmControlBackend> ScmControlExecutor<B> {
                 service_name: self.expected_service_name.clone(),
                 stage: ScmTransactionStage::Completed,
                 api_accepted: true,
-                achieved: achieved_from_observation(&observed, worker_busy),
+                achieved: achieved_from_observation(&observed, effective_worker_busy),
                 reason: None,
                 restore,
                 restore_pass: false,
@@ -2747,12 +2784,12 @@ impl<B: ScmControlBackend> ScmControlExecutor<B> {
             return refused_receipt(&self.expected_service_name, err, restore);
         }
         match self.backend.stop(&self.expected_service_name) {
-            Ok(()) => match self.observe_verified() {
-                Ok(after) => ScmTransactionReceipt {
+            Ok(()) => match self.observe_verified_effective() {
+                Ok((after, worker_busy)) => ScmTransactionReceipt {
                     service_name: self.expected_service_name.clone(),
                     stage: ScmTransactionStage::StopReadback,
                     api_accepted: true,
-                    achieved: achieved_from_observation(&after, false),
+                    achieved: achieved_from_observation(&after, worker_busy),
                     reason: None,
                     restore,
                     restore_pass: false,
@@ -2791,12 +2828,12 @@ impl<B: ScmControlBackend> ScmControlExecutor<B> {
             return refused_receipt(&self.expected_service_name, err, restore);
         }
         match self.backend.start(&self.expected_service_name) {
-            Ok(()) => match self.observe_verified() {
-                Ok(after) => ScmTransactionReceipt {
+            Ok(()) => match self.observe_verified_effective() {
+                Ok((after, worker_busy)) => ScmTransactionReceipt {
                     service_name: self.expected_service_name.clone(),
                     stage: ScmTransactionStage::StartReadback,
                     api_accepted: true,
-                    achieved: achieved_from_observation(&after, false),
+                    achieved: achieved_from_observation(&after, worker_busy),
                     reason: None,
                     restore,
                     restore_pass: false,
@@ -2960,8 +2997,8 @@ impl<B: ScmControlBackend> ScmControlExecutor<B> {
             };
         }
 
-        let after = match self.observe_verified() {
-            Ok(obs) => obs,
+        let snap = match self.query_bound_snapshot() {
+            Ok(snap) => snap,
             Err(error) => {
                 return ScmTransactionReceipt {
                     service_name: plan.service_name.clone(),
@@ -2974,16 +3011,18 @@ impl<B: ScmControlBackend> ScmControlExecutor<B> {
                 };
             }
         };
-        let running_now = matches!(
+        let (after, worker_busy) = effective_observation(&snap, false);
+        if !lifecycle_matches_restore_target(
+            snap.observation.state,
             after.state,
-            DiscoveredLifecycle::Listening | DiscoveredLifecycle::Busy
-        );
-        if running_now != plan.restore_running {
+            worker_busy,
+            plan.restore_running,
+        ) {
             return ScmTransactionReceipt {
                 service_name: plan.service_name.clone(),
                 stage: ScmTransactionStage::RestoreFailed,
                 api_accepted: true,
-                achieved: achieved_from_observation(&after, false),
+                achieved: achieved_from_observation(&after, worker_busy),
                 reason: Some(ScmApiError::RestoreIncomplete.as_str().to_owned()),
                 restore,
                 restore_pass: false,
@@ -2997,7 +3036,7 @@ impl<B: ScmControlBackend> ScmControlExecutor<B> {
                     service_name: plan.service_name.clone(),
                     stage: ScmTransactionStage::RestoreFailed,
                     api_accepted: true,
-                    achieved: achieved_from_observation(&after, false),
+                    achieved: achieved_from_observation(&after, worker_busy),
                     reason: Some(error.as_str().to_owned()),
                     restore,
                     restore_pass: false,
@@ -3009,7 +3048,7 @@ impl<B: ScmControlBackend> ScmControlExecutor<B> {
                 service_name: plan.service_name.clone(),
                 stage: ScmTransactionStage::RestoreFailed,
                 api_accepted: true,
-                achieved: achieved_from_observation(&after, false),
+                achieved: achieved_from_observation(&after, worker_busy),
                 reason: Some("scm.admission-readback-mismatch".to_owned()),
                 restore,
                 restore_pass: false,
@@ -3020,11 +3059,46 @@ impl<B: ScmControlBackend> ScmControlExecutor<B> {
             service_name: plan.service_name.clone(),
             stage: ScmTransactionStage::Completed,
             api_accepted: true,
-            achieved: achieved_from_observation(&after, false),
+            achieved: achieved_from_observation(&after, worker_busy),
             reason: None,
             restore,
             restore_pass: true,
         }
+    }
+}
+
+fn effective_observation(
+    snap: &ScmExactSnapshot,
+    external_worker_busy: bool,
+) -> (ServiceObservation, bool) {
+    let worker_busy = external_worker_busy
+        || snap.worker_present.unwrap_or(false)
+        || matches!(snap.listener_state, Some(DiscoveredLifecycle::Busy));
+    let mut observed = snap.observation.clone();
+    if let Some(listener) = snap.listener_state {
+        observed.state = listener;
+    }
+    (observed, worker_busy)
+}
+
+/// Strictly checks whether observed SCM + Listener/Worker evidence proves the
+/// restore target. NEVER treats `Unknown` (or raw SCM `SERVICE_RUNNING` with
+/// no observed Listener) as `Stopped`.
+fn lifecycle_matches_restore_target(
+    raw_scm_state: DiscoveredLifecycle,
+    effective_state: DiscoveredLifecycle,
+    worker_busy: bool,
+    restore_running: bool,
+) -> bool {
+    if restore_running {
+        matches!(
+            effective_state,
+            DiscoveredLifecycle::Listening | DiscoveredLifecycle::Busy
+        )
+    } else {
+        raw_scm_state == DiscoveredLifecycle::Stopped
+            && effective_state == DiscoveredLifecycle::Stopped
+            && !worker_busy
     }
 }
 
@@ -3409,7 +3483,7 @@ fn windows_query_exact(service_name: &str) -> Result<ScmExactSnapshot, ScmApiErr
             return Err(ScmApiError::Unavailable);
         }
         let status = status.assume_init();
-        let mut state = map_dw_state(status.dwCurrentState);
+        let state = map_dw_state(status.dwCurrentState);
 
         needed = 0;
         QueryServiceConfigW(service, ptr::null_mut(), 0, &mut needed);
@@ -3441,34 +3515,44 @@ fn windows_query_exact(service_name: &str) -> Result<ScmExactSnapshot, ScmApiErr
         let start_mode = map_start_type(config.dwStartType);
 
         let clean_image = crate::windows_runner_discovery::service_image_path_token(&image);
-        let runner_home = clean_image.and_then(|p| {
-            crate::windows_runner_discovery::runner_home_from_image(Path::new(p))
-                .or_else(|| Path::new(p).parent().map(Path::to_path_buf))
-        });
-        if let Some(home) = runner_home {
-            let service_sid = resolve_service_sid(&start_name, status.dwProcessId);
-            let (listener_present, worker_present, obs_ok) =
-                crate::windows_runner_discovery::observe_runner_processes_for_service(
-                    &home,
-                    service_sid.as_deref(),
+        // Keep raw SCM `state` separate from independent Actions Runner
+        // Listener/Worker process evidence. Ordinary Windows services leave
+        // process-derived listener/worker facets unset.
+        let (listener_state, worker_present) = if clean_image
+            .is_some_and(is_actions_runner_service_image)
+        {
+            let runner_home = clean_image.and_then(|p| {
+                crate::windows_runner_discovery::runner_home_from_image(Path::new(p))
+                    .or_else(|| Path::new(p).parent().map(Path::to_path_buf))
+            });
+            if let Some(home) = runner_home {
+                let service_sid = resolve_service_sid(&start_name, status.dwProcessId);
+                let (listener_present, worker_active, obs_ok) =
+                    crate::windows_runner_discovery::observe_runner_processes_for_service(
+                        &home,
+                        service_sid.as_deref(),
+                    );
+                let derived = map_service_lifecycle_from_process_observation(
+                    status.dwCurrentState == windows_sys::Win32::System::Services::SERVICE_RUNNING,
+                    status.dwProcessId,
+                    listener_present,
+                    worker_active,
+                    obs_ok,
                 );
-            state = map_service_lifecycle_from_process_observation(
-                status.dwCurrentState == windows_sys::Win32::System::Services::SERVICE_RUNNING,
-                status.dwProcessId,
-                listener_present,
-                worker_present,
-                obs_ok,
-            );
-        }
+                (Some(derived), Some(worker_active))
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
 
         let _ = ERROR_SERVICE_DOES_NOT_EXIST;
-        Ok(service_snapshot_from_scm_config(
-            service_name,
-            &image,
-            &start_name,
-            state,
-            start_mode,
-        ))
+        let mut snapshot =
+            service_snapshot_from_scm_config(service_name, &image, &start_name, state, start_mode);
+        snapshot.listener_state = listener_state;
+        snapshot.worker_present = worker_present;
+        Ok(snapshot)
     }
 }
 
@@ -3491,14 +3575,25 @@ fn service_snapshot_from_scm_config(
         },
         image_token: opaque_image_token(image),
         execution_identity_token: identity.map(|identity| identity.key).unwrap_or_default(),
+        listener_state: None,
+        worker_present: None,
     }
 }
 
-/// Derives the service lifecycle state from low-level SCM service process and discovery observation.
-///
-/// Shared across production SCM query path and regression verification tests to ensure
-/// synthetic tests do not hand-code `Busy` or `Unknown` states without connecting through
-/// actual process observation facts.
+/// True when the SCM image path is an official Actions Runner service/listener/worker binary.
+/// Used only on the Windows SCM query path to gate process-evidence overlays.
+#[cfg(windows)]
+fn is_actions_runner_service_image(image_path: &str) -> bool {
+    Path::new(image_path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            name.eq_ignore_ascii_case("RunnerService.exe")
+                || name.eq_ignore_ascii_case("Runner.Listener.exe")
+                || name.eq_ignore_ascii_case("Runner.Worker.exe")
+        })
+}
+
 pub fn map_service_lifecycle_from_process_observation(
     service_is_running: bool,
     service_process_id: u32,
@@ -3510,11 +3605,13 @@ pub fn map_service_lifecycle_from_process_observation(
         DiscoveredLifecycle::Busy
     } else if !evidence_complete {
         DiscoveredLifecycle::Unknown
-    } else if !listener_present && service_process_id == 0 {
-        DiscoveredLifecycle::Stopped
-    } else if listener_present || service_is_running {
+    } else if listener_present {
         DiscoveredLifecycle::Listening
+    } else if !service_is_running && service_process_id == 0 {
+        DiscoveredLifecycle::Stopped
     } else {
+        // Never infer Listener Listening from raw SCM SERVICE_RUNNING (or a
+        // wrapper PID) alone when no Listener process was actually observed.
         DiscoveredLifecycle::Unknown
     }
 }
@@ -4234,14 +4331,17 @@ impl<B: ScmControlBackend> PrivilegedScmHelper<B> {
             }
         };
 
-        // Verify transition succeeded
+        // Verify transition succeeded against actual Listener/process evidence
+        // when available (never trusting raw SCM Running alone over missing/unknown
+        // Listener evidence).
+        let effective_state = after.listener_state.unwrap_or(after.observation.state);
         let matches_expectation = match request.action {
             PrivilegedScmAction::StartService => matches!(
-                after.observation.state,
+                effective_state,
                 DiscoveredLifecycle::Listening | DiscoveredLifecycle::Busy
             ),
             PrivilegedScmAction::StopService => {
-                matches!(after.observation.state, DiscoveredLifecycle::Stopped)
+                matches!(effective_state, DiscoveredLifecycle::Stopped)
             }
             PrivilegedScmAction::ChangeStartMode { mode } => after.observation.start_mode == mode,
         };
@@ -4251,7 +4351,7 @@ impl<B: ScmControlBackend> PrivilegedScmHelper<B> {
                 service_name: request.service_name.clone(),
                 transaction_id: request.transaction_id.clone(),
                 applied: true,
-                achieved_state: after.observation.state,
+                achieved_state: effective_state,
                 achieved_start_mode: after.observation.start_mode,
                 refusal_reason: Some(ScmApiError::RestoreIncomplete.as_str().to_owned()),
             }
@@ -4260,7 +4360,7 @@ impl<B: ScmControlBackend> PrivilegedScmHelper<B> {
                 service_name: request.service_name.clone(),
                 transaction_id: request.transaction_id.clone(),
                 applied: true,
-                achieved_state: after.observation.state,
+                achieved_state: effective_state,
                 achieved_start_mode: after.observation.start_mode,
                 refusal_reason: None,
             }
@@ -4400,8 +4500,8 @@ pub fn reconcile_interrupted_scm_journal<B: ScmControlBackend, A: AdmissionSelec
         }
     }
 
-    let current_observation = match executor.observe_verified() {
-        Ok(obs) => obs,
+    let current_snapshot = match executor.query_bound_snapshot() {
+        Ok(snap) => snap,
         Err(error) => {
             journal.record_stage(ScmTransactionStage::Interrupted, current_time_unix_ms);
             return ScmTransactionReceipt {
@@ -4415,6 +4515,7 @@ pub fn reconcile_interrupted_scm_journal<B: ScmControlBackend, A: AdmissionSelec
             };
         }
     };
+    let (current_observation, worker_busy) = effective_observation(&current_snapshot, false);
 
     let admission_absent = match admission.observe_selector_absent() {
         Ok(absent) => absent,
@@ -4424,7 +4525,7 @@ pub fn reconcile_interrupted_scm_journal<B: ScmControlBackend, A: AdmissionSelec
                 service_name: journal.service_name.clone(),
                 stage: ScmTransactionStage::Interrupted,
                 api_accepted: false,
-                achieved: achieved_from_observation(&current_observation, false),
+                achieved: achieved_from_observation(&current_observation, worker_busy),
                 reason: Some(format!(
                     "resume-admission-observe-failed: {}",
                     error.as_str()
@@ -4435,14 +4536,15 @@ pub fn reconcile_interrupted_scm_journal<B: ScmControlBackend, A: AdmissionSelec
         }
     };
 
-    let running_now = matches!(
+    // Check if the host is already in the fully restored state without ever
+    // treating `Unknown` or raw SCM `SERVICE_RUNNING` as `Stopped`.
+    let state_restored = lifecycle_matches_restore_target(
+        current_snapshot.observation.state,
         current_observation.state,
-        DiscoveredLifecycle::Listening | DiscoveredLifecycle::Busy
-    );
-
-    // Check if the host is already in the fully restored state
-    let state_restored = running_now == journal.restore_plan.restore_running
-        && current_observation.start_mode == journal.restore_plan.restore_start_mode
+        worker_busy,
+        journal.restore_plan.restore_running,
+    ) && current_observation.start_mode
+        == journal.restore_plan.restore_start_mode
         && admission_absent == journal.restore_plan.admission_selector_absent;
 
     if state_restored {
@@ -4451,7 +4553,7 @@ pub fn reconcile_interrupted_scm_journal<B: ScmControlBackend, A: AdmissionSelec
             service_name: journal.service_name.clone(),
             stage: ScmTransactionStage::Completed,
             api_accepted: true,
-            achieved: achieved_from_observation(&current_observation, false),
+            achieved: achieved_from_observation(&current_observation, worker_busy),
             reason: None,
             restore: Some(journal.restore_plan.clone()),
             restore_pass: true,
@@ -7087,5 +7189,177 @@ mod tests {
                 .unwrap_err(),
             ScmApiError::AccessDenied
         );
+    }
+
+    #[test]
+    fn scm_running_without_observed_listener_never_claims_listening_or_achieved_start() {
+        // 1. Raw SERVICE_RUNNING with no observed Listener must return Unknown,
+        //    never Listening.
+        assert_eq!(
+            map_service_lifecycle_from_process_observation(true, 4321, false, false, true),
+            DiscoveredLifecycle::Unknown
+        );
+        assert_eq!(
+            map_service_lifecycle_from_process_observation(true, 4321, true, false, true),
+            DiscoveredLifecycle::Listening
+        );
+        assert_eq!(
+            map_service_lifecycle_from_process_observation(false, 0, false, false, true),
+            DiscoveredLifecycle::Stopped
+        );
+
+        // 2. Start readback in ScmControlExecutor must honor actual listener_state
+        //    rather than claiming AchievedServiceControl::Running from raw SCM alone.
+        let mock = MockScmBackend::new();
+        mock.insert(MockServiceRecord {
+            observation: ServiceObservation {
+                service_name: "fixture.scm.a".to_owned(),
+                state: DiscoveredLifecycle::Stopped,
+                start_mode: ServiceStartMode::Manual,
+                image_path_matches: true,
+                ownership_verified: true,
+            },
+            worker_busy: false,
+            image_token: "fixture-image".to_owned(),
+            execution_identity_token: "fixture-identity".to_owned(),
+        });
+        mock.set_listener_observation("fixture.scm.a", Some((DiscoveredLifecycle::Stopped, false)));
+
+        // Custom backend where start() sets raw SCM Listening while listener_state
+        // stays Unknown (no Listener process observed).
+        struct RawScmOnlyStartBackend(MockScmBackend);
+        impl ScmControlBackend for RawScmOnlyStartBackend {
+            fn query_exact(&self, service_name: &str) -> Result<ScmExactSnapshot, ScmApiError> {
+                self.0.query_exact(service_name)
+            }
+            fn start(&self, service_name: &str) -> Result<(), ScmApiError> {
+                self.0.start(service_name)?;
+                self.0.set_listener_observation(
+                    service_name,
+                    Some((DiscoveredLifecycle::Unknown, false)),
+                );
+                Ok(())
+            }
+            fn stop(&self, service_name: &str) -> Result<(), ScmApiError> {
+                self.0.stop(service_name)
+            }
+            fn change_start_mode(
+                &self,
+                service_name: &str,
+                mode: ServiceStartMode,
+            ) -> Result<(), ScmApiError> {
+                self.0.change_start_mode(service_name, mode)
+            }
+        }
+
+        let exec_raw = ScmControlExecutor::new(
+            RawScmOnlyStartBackend(mock),
+            "fixture.scm.a",
+            "fixture-image",
+            "fixture-identity",
+            open_synthetic_gate(),
+        );
+        let receipt = exec_raw.advance(
+            DesiredServiceLifecycle::RemainRunning,
+            false,
+            false,
+            false,
+            &ServicePrestateCapture {
+                service_name: "fixture.scm.a".to_owned(),
+                state: DiscoveredLifecycle::Stopped,
+                start_mode: ServiceStartMode::Manual,
+                image_path_matches: true,
+                ownership_verified: true,
+                worker_busy: false,
+                admission_selector_absent: false,
+                image_token: "fixture-image".to_owned(),
+                execution_identity_token: "fixture-identity".to_owned(),
+                transaction_id: "tx-start-raw-scm".to_owned(),
+            },
+        );
+        assert_eq!(receipt.stage, ScmTransactionStage::StartReadback);
+        assert_eq!(
+            receipt.achieved,
+            AchievedServiceControl::Unknown,
+            "start readback must NOT claim Running from raw SCM alone without observed Listener"
+        );
+    }
+
+    #[test]
+    fn stopped_restore_plan_never_treats_scm_running_with_unknown_listener_as_stopped() {
+        let mock = MockScmBackend::new();
+        mock.insert(MockServiceRecord {
+            observation: ServiceObservation {
+                service_name: "fixture.scm.a".to_owned(),
+                // Raw SCM still reports SERVICE_RUNNING (Listening)
+                state: DiscoveredLifecycle::Listening,
+                start_mode: ServiceStartMode::Manual,
+                image_path_matches: true,
+                ownership_verified: true,
+            },
+            worker_busy: false,
+            image_token: "fixture-image".to_owned(),
+            execution_identity_token: "fixture-identity".to_owned(),
+        });
+        // Independent Listener observation is Unknown (no Listener process seen).
+        mock.set_listener_observation("fixture.scm.a", Some((DiscoveredLifecycle::Unknown, false)));
+
+        let prestate = ServicePrestateCapture {
+            service_name: "fixture.scm.a".to_owned(),
+            state: DiscoveredLifecycle::Stopped,
+            start_mode: ServiceStartMode::Manual,
+            image_path_matches: true,
+            ownership_verified: true,
+            worker_busy: false,
+            admission_selector_absent: true,
+            image_token: "fixture-image".to_owned(),
+            execution_identity_token: "fixture-identity".to_owned(),
+            transaction_id: "tx-stopped-unknown".to_owned(),
+        };
+        let mut journal =
+            ScmTransactionJournal::new(prestate, "fixture-image", "fixture-identity", 1_000);
+        let mut admission = StaticAdmission {
+            absent: true,
+            fail: None,
+        };
+
+        // 1. reconcile_interrupted_scm_journal with closed gate MUST NOT see
+        //    Unknown as Stopped and record restore_pass=true; it must attempt
+        //    restore (which refuses under closed gate with restore_pass=false).
+        let exec_closed = executor(mock.clone(), LiveScmExecutionGate::CLOSED);
+        let resume_receipt =
+            reconcile_interrupted_scm_journal(&mut journal, &exec_closed, &mut admission, 2_000);
+        assert!(
+            !resume_receipt.restore_pass,
+            "stopped restore plan MUST NOT record restore_pass=true while SCM is SERVICE_RUNNING with Unknown listener"
+        );
+        assert_ne!(resume_receipt.stage, ScmTransactionStage::Completed);
+
+        // 2. Even if SCM reports Stopped ONLY in listener_state while raw SCM is
+        //    still SERVICE_RUNNING, lifecycle_matches_restore_target must be false.
+        assert!(!lifecycle_matches_restore_target(
+            DiscoveredLifecycle::Listening,
+            DiscoveredLifecycle::Stopped,
+            false,
+            false
+        ));
+        assert!(!lifecycle_matches_restore_target(
+            DiscoveredLifecycle::Listening,
+            DiscoveredLifecycle::Unknown,
+            false,
+            false
+        ));
+        assert!(!lifecycle_matches_restore_target(
+            DiscoveredLifecycle::Stopped,
+            DiscoveredLifecycle::Unknown,
+            false,
+            false
+        ));
+        assert!(lifecycle_matches_restore_target(
+            DiscoveredLifecycle::Stopped,
+            DiscoveredLifecycle::Stopped,
+            false,
+            false
+        ));
     }
 }

@@ -63,7 +63,7 @@ struct RuntimeEvidence {
 /// Agent's doctor output. These facts never grant runner-control authority.
 struct RuntimeReadiness {
     native_tray_ready: AtomicBool,
-    desktop_tray_external: bool,
+    desktop_tray_external: AtomicBool,
     runner_observer_configured: bool,
     supervisor_adapter_ready: bool,
     runner_control_configured: bool,
@@ -78,7 +78,7 @@ impl RuntimeReadiness {
         });
         Self {
             native_tray_ready: AtomicBool::new(false),
-            desktop_tray_external: false,
+            desktop_tray_external: AtomicBool::new(false),
             runner_observer_configured,
             supervisor_adapter_ready,
             runner_control_configured,
@@ -153,6 +153,10 @@ pub fn run_installed_agent(install_root: PathBuf) -> Result<(), AgentRunError> {
             "installed Agent is not the ledger-owned stable executable".to_owned(),
         ));
     }
+    let stable_desktop = installation
+        .active_desktop_path()
+        .map_err(|error| AgentRunError::Startup(error.to_string()))?
+        .map(|_| installation.stable_desktop_entry());
     let binding = installation
         .runtime_binding()
         .map_err(|error| AgentRunError::Startup(error.to_string()))?;
@@ -220,7 +224,7 @@ pub fn run_installed_agent(install_root: PathBuf) -> Result<(), AgentRunError> {
         ))),
     );
 
-    run_agent(
+    run_agent_internal(
         installation.agent_config_path(),
         state_root,
         observer,
@@ -228,6 +232,8 @@ pub fn run_installed_agent(install_root: PathBuf) -> Result<(), AgentRunError> {
         Some(authoritative_backend),
         false,
         binding.as_ref(),
+        Duration::from_secs(5),
+        stable_desktop,
     )
 }
 
@@ -996,6 +1002,43 @@ pub fn run_agent_with_shutdown_timeout(
     runtime_binding: Option<&crate::InstalledRuntimeBinding>,
     shutdown_timeout: Duration,
 ) -> Result<(), AgentRunError> {
+    let stable_desktop = if development_controls {
+        None
+    } else {
+        runtime_state_root
+            .parent()
+            .and_then(Path::parent)
+            .map(|root| root.join("bin").join("runnermesh-desktop.exe"))
+            .filter(|candidate| {
+                candidate.is_file()
+                    && !crate::installation::is_reparse_point(candidate).unwrap_or(true)
+            })
+    };
+    run_agent_internal(
+        config_path,
+        runtime_state_root,
+        observer,
+        reconciler,
+        multi_runner_backend,
+        development_controls,
+        runtime_binding,
+        shutdown_timeout,
+        stable_desktop,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_agent_internal(
+    config_path: PathBuf,
+    runtime_state_root: PathBuf,
+    observer: RuntimeObserver,
+    reconciler: RuntimeReconciler,
+    multi_runner_backend: Option<Arc<dyn MultiRunnerLifecycleBackend>>,
+    development_controls: bool,
+    runtime_binding: Option<&crate::InstalledRuntimeBinding>,
+    shutdown_timeout: Duration,
+    stable_desktop: Option<PathBuf>,
+) -> Result<(), AgentRunError> {
     // Acquire the user-scoped authority guard before constructing a configured
     // core or performing any observation/reconciliation that could mutate the
     // remote admission selector.
@@ -1005,10 +1048,16 @@ pub fn run_agent_with_shutdown_timeout(
         .map_err(|error| AgentRunError::Startup(error.to_string()))?;
     let runner_home = observer.runner_home.as_deref().map(Path::to_path_buf);
     let runner_control_configured = matches!(&reconciler, RuntimeReconciler::Configured(_));
-    let mut readiness =
+    let readiness =
         RuntimeReadiness::from_runner_home(runner_home.as_deref(), runner_control_configured);
-    readiness.desktop_tray_external =
-        !development_controls && desktop_tray_selected(&runtime_state_root);
+    let initial_external = select_external_desktop_tray(
+        development_controls,
+        stable_desktop.is_some(),
+        &runtime_state_root,
+    );
+    readiness
+        .desktop_tray_external
+        .store(initial_external, Ordering::Release);
     let readiness = Arc::new(readiness);
     let mut core = assemble_installed_core(config_path, observer, reconciler, multi_runner_backend)
         .map_err(AgentRunError::Startup)?;
@@ -1061,32 +1110,144 @@ pub fn run_agent_with_shutdown_timeout(
         pipe_native_handle,
     );
 
-    let result = if readiness.desktop_tray_external {
-        run_external_tray_loop(
-            &runtime_state_root,
-            &initial_snapshot,
-            snapshot_receiver,
-            &exit,
-        )
-    } else {
-        run_native_tray_loop(
-            &runtime_state_root,
-            initial_snapshot,
-            snapshot_receiver,
-            Arc::clone(&exit),
-            readiness,
-            development_controls,
-        )
-    };
+    let mut controller = TrayOwnershipController::new(
+        initial_external || (!development_controls && crate::is_desktop_tray_owner_held(&endpoint)),
+        20,
+    );
+    let mut current_snapshot = initial_snapshot;
+    let mut result = Ok(());
+    while !exit.requested.load(Ordering::Acquire) {
+        match controller.mode() {
+            TrayOwnershipMode::ExternalDesktop => {
+                readiness
+                    .desktop_tray_external
+                    .store(true, Ordering::Release);
+                readiness.native_tray_ready.store(false, Ordering::Release);
+                match run_external_tray_loop(
+                    &runtime_state_root,
+                    &mut current_snapshot,
+                    &snapshot_receiver,
+                    &exit,
+                    &endpoint,
+                    stable_desktop.as_deref(),
+                    &mut controller,
+                ) {
+                    Ok(()) => {}
+                    Err(error) => {
+                        result = Err(error);
+                        break;
+                    }
+                }
+            }
+            TrayOwnershipMode::NativeAgent => {
+                readiness
+                    .desktop_tray_external
+                    .store(false, Ordering::Release);
+                match run_native_tray_loop(
+                    &runtime_state_root,
+                    &mut current_snapshot,
+                    &snapshot_receiver,
+                    Arc::clone(&exit),
+                    Arc::clone(&readiness),
+                    development_controls,
+                    &endpoint,
+                    stable_desktop.as_deref(),
+                    &mut controller,
+                ) {
+                    Ok(()) => {}
+                    Err(error) => {
+                        result = Err(error);
+                        break;
+                    }
+                }
+            }
+        }
+    }
     finish_agent_session(session, result, shutdown_timeout)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TrayOwnershipMode {
+    NativeAgent,
+    ExternalDesktop,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TrayTransition {
+    None,
+    YieldToExternalDesktop,
+    FallbackToNativeAgent,
+}
+
+/// Deterministic coordinator preventing both duplicate trays (2 trays) and
+/// trayless sessions (0 trays) across Desktop startup, exit, and restart.
+#[derive(Clone, Debug)]
+struct TrayOwnershipController {
+    mode: TrayOwnershipMode,
+    grace_polls_remaining: u8,
+}
+
+impl TrayOwnershipController {
+    fn new(initial_external_configured: bool, startup_grace_polls: u8) -> Self {
+        if initial_external_configured {
+            Self {
+                mode: TrayOwnershipMode::ExternalDesktop,
+                grace_polls_remaining: startup_grace_polls,
+            }
+        } else {
+            Self {
+                mode: TrayOwnershipMode::NativeAgent,
+                grace_polls_remaining: 0,
+            }
+        }
+    }
+
+    fn mode(&self) -> TrayOwnershipMode {
+        self.mode
+    }
+
+    fn step(&mut self, external_configured: bool, desktop_tray_held: bool) -> TrayTransition {
+        // Live tray ownership mutex is authoritative over the on-disk marker:
+        // - If Desktop holds the mutex (even if the marker was later disabled),
+        //   Agent stays yielded -> NEVER 2 trays.
+        // - If Desktop does NOT hold the mutex (even if a trayless Desktop is
+        //   running and the marker was just enabled), Agent keeps its native
+        //   tray once any startup grace window elapses -> NEVER 0 trays.
+        if desktop_tray_held {
+            self.grace_polls_remaining = 0;
+            if self.mode == TrayOwnershipMode::NativeAgent {
+                self.mode = TrayOwnershipMode::ExternalDesktop;
+                return TrayTransition::YieldToExternalDesktop;
+            }
+            return TrayTransition::None;
+        }
+        if self.mode == TrayOwnershipMode::ExternalDesktop {
+            if external_configured && self.grace_polls_remaining > 0 {
+                self.grace_polls_remaining -= 1;
+                return TrayTransition::None;
+            }
+            self.grace_polls_remaining = 0;
+            self.mode = TrayOwnershipMode::NativeAgent;
+            return TrayTransition::FallbackToNativeAgent;
+        }
+        TrayTransition::None
+    }
+}
+
+fn select_external_desktop_tray(
+    development_controls: bool,
+    desktop_installed: bool,
+    root: &Path,
+) -> bool {
+    !development_controls && desktop_installed && desktop_tray_selected(root)
 }
 
 fn desktop_tray_selected(root: &Path) -> bool {
     use std::os::windows::fs::MetadataExt;
     use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
-    let path = root.join("desktop-tray.enabled");
-    let expected = b"runnermesh-tauri-tray-v1\n";
+    let path = root.join(crate::DESKTOP_TRAY_MARKER_FILE);
+    let expected = crate::DESKTOP_TRAY_MARKER_BYTES;
     fs::symlink_metadata(&path).is_ok_and(|metadata| {
         metadata.is_file()
             && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
@@ -1097,31 +1258,47 @@ fn desktop_tray_selected(root: &Path) -> bool {
 
 fn run_external_tray_loop(
     root: &Path,
-    initial_snapshot: &AgentSnapshot,
-    snapshots: Receiver<AgentSnapshot>,
+    current_snapshot: &mut AgentSnapshot,
+    snapshots: &Receiver<AgentSnapshot>,
     exit: &RuntimeExitState,
+    endpoint: &IpcEndpoint,
+    stable_desktop: Option<&Path>,
+    controller: &mut TrayOwnershipController,
 ) -> Result<(), String> {
-    write_runtime_evidence(root, initial_snapshot, 0, false)?;
+    write_runtime_evidence(root, current_snapshot, 0, false)?;
     write_runtime_stage(root, "runtime-ready")?;
     let mut preferences = (
-        initial_snapshot.ui_preferences.clone(),
-        initial_snapshot.effective_ui_preferences,
+        current_snapshot.ui_preferences.clone(),
+        current_snapshot.effective_ui_preferences,
     );
+    let mut last_liveness_check = Instant::now();
     while !exit.requested.load(Ordering::Acquire) {
         match snapshots.recv_timeout(Duration::from_millis(200)) {
             Ok(snapshot) => {
+                *current_snapshot = snapshot;
                 let next = (
-                    snapshot.ui_preferences.clone(),
-                    snapshot.effective_ui_preferences,
+                    current_snapshot.ui_preferences.clone(),
+                    current_snapshot.effective_ui_preferences,
                 );
                 if next != preferences {
-                    write_runtime_evidence(root, &snapshot, 0, false)?;
+                    write_runtime_evidence(root, current_snapshot, 0, false)?;
                     preferences = next;
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 return Err("Agent snapshot producers disconnected".into());
+            }
+        }
+        if last_liveness_check.elapsed() >= Duration::from_millis(250) {
+            last_liveness_check = Instant::now();
+            let external_configured =
+                select_external_desktop_tray(false, stable_desktop.is_some(), root);
+            let desktop_tray_held = crate::is_desktop_tray_owner_held(endpoint);
+            if controller.step(external_configured, desktop_tray_held)
+                == TrayTransition::FallbackToNativeAgent
+            {
+                return Ok(());
             }
         }
     }
@@ -1252,22 +1429,51 @@ fn spawn_pipe_loop(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_native_tray_loop(
     runtime_state_root: &Path,
-    initial_snapshot: AgentSnapshot,
-    snapshots: Receiver<AgentSnapshot>,
+    current_snapshot: &mut AgentSnapshot,
+    snapshots: &Receiver<AgentSnapshot>,
     exit: Arc<RuntimeExitState>,
     readiness: Arc<RuntimeReadiness>,
     development_controls: bool,
+    endpoint: &IpcEndpoint,
+    stable_desktop: Option<&Path>,
+    controller: &mut TrayOwnershipController,
 ) -> Result<(), String> {
     let transport = LocalAgentTransport::new(Duration::from_secs(2));
     let mut frontend = NativeTrayEventLoop::new(transport);
-    let mut current_snapshot = initial_snapshot;
     let initial_render = frontend
         .apply(TrayUiUpdate::Snapshot(current_snapshot.clone()))
         .map_err(|error| error.to_string())?
         .clone();
     write_runtime_stage(runtime_state_root, "tray-starting")?;
+    // Declare `_native_tray_guard` BEFORE `native` so Rust's reverse drop order
+    // guarantees `NativeTrayBackend` tears down the taskbar icon BEFORE the
+    // event signals a launching Desktop to create its tray icon (zero overlap).
+    // Strict Dekker mutual exclusion: after publishing Agent's active event,
+    // immediately re-check Desktop's active event BEFORE creating
+    // `NativeTrayBackend`. If Desktop already published, drop the guard and
+    // yield cleanly without ever creating a second tray icon.
+    let _native_tray_guard = if !development_controls {
+        let external_configured =
+            select_external_desktop_tray(false, stable_desktop.is_some(), runtime_state_root);
+        match try_claim_agent_native_tray(endpoint, controller, external_configured) {
+            Ok(Some(guard)) => Some(guard),
+            Ok(None) => {
+                readiness.native_tray_ready.store(false, Ordering::Release);
+                return Ok(());
+            }
+            Err(error) => {
+                readiness.native_tray_ready.store(false, Ordering::Release);
+                return Err(format!(
+                    "could not acquire Agent native tray ownership guard: {error}"
+                ));
+            }
+        }
+    } else {
+        None
+    };
     let mut native = NativeTrayBackend::new(
         runtime_state_root,
         &initial_render,
@@ -1290,13 +1496,14 @@ fn run_native_tray_loop(
     let mut refreshes = 1;
     write_runtime_evidence(
         runtime_state_root,
-        &current_snapshot,
+        current_snapshot,
         refreshes,
         development_controls,
     )?;
     write_runtime_stage(runtime_state_root, "runtime-ready")?;
     write_hint_evidence(runtime_state_root, &mut native)?;
 
+    let mut last_desktop_check = Instant::now();
     while !exit.requested.load(Ordering::Acquire) {
         pump_windows_messages();
         if native.take_dpi_refresh_request() {
@@ -1311,7 +1518,7 @@ fn run_native_tray_loop(
             refreshes += 1;
             write_runtime_evidence(
                 runtime_state_root,
-                &current_snapshot,
+                current_snapshot,
                 refreshes,
                 development_controls,
             )?;
@@ -1329,11 +1536,11 @@ fn run_native_tray_loop(
                 if let Some(snapshot) = maybe_toggle_menu_hints_for_development(
                     runtime_state_root,
                     &mut frontend,
-                    &current_snapshot,
+                    current_snapshot,
                     request_name,
                     enabled,
                 )? {
-                    current_snapshot = snapshot;
+                    *current_snapshot = snapshot;
                     let render = frontend
                         .current_render()
                         .expect("a successful development tray action updates the render");
@@ -1345,7 +1552,7 @@ fn run_native_tray_loop(
                     refreshes += 1;
                     write_runtime_evidence(
                         runtime_state_root,
-                        &current_snapshot,
+                        current_snapshot,
                         refreshes,
                         development_controls,
                     )?;
@@ -1371,14 +1578,14 @@ fn run_native_tray_loop(
             refreshes += 1;
             write_runtime_evidence(
                 runtime_state_root,
-                &current_snapshot,
+                current_snapshot,
                 refreshes,
                 development_controls,
             )?;
         }
 
         while let Ok(snapshot) = snapshots.try_recv() {
-            current_snapshot = snapshot;
+            *current_snapshot = snapshot;
             let render = frontend
                 .apply(TrayUiUpdate::Snapshot(current_snapshot.clone()))
                 .map_err(|error| error.to_string())?;
@@ -1390,7 +1597,7 @@ fn run_native_tray_loop(
             refreshes += 1;
             write_runtime_evidence(
                 runtime_state_root,
-                &current_snapshot,
+                current_snapshot,
                 refreshes,
                 development_controls,
             )?;
@@ -1422,11 +1629,11 @@ fn run_native_tray_loop(
                 continue;
             }
             match frontend
-                .activate(&action, &current_snapshot)
+                .activate(&action, current_snapshot)
                 .map_err(|error| error.to_string())?
             {
                 crate::TrayActionResult::Snapshot(snapshot) => {
-                    current_snapshot = *snapshot;
+                    *current_snapshot = *snapshot;
                     let render = frontend
                         .current_render()
                         .expect("a successful tray action updates the render");
@@ -1438,7 +1645,7 @@ fn run_native_tray_loop(
                     refreshes += 1;
                     write_runtime_evidence(
                         runtime_state_root,
-                        &current_snapshot,
+                        current_snapshot,
                         refreshes,
                         development_controls,
                     )?;
@@ -1459,9 +1666,50 @@ fn run_native_tray_loop(
             }
         }
 
+        if !development_controls && last_desktop_check.elapsed() >= Duration::from_millis(100) {
+            last_desktop_check = Instant::now();
+            let external_configured =
+                select_external_desktop_tray(false, stable_desktop.is_some(), runtime_state_root);
+            let desktop_tray_held = crate::is_desktop_tray_owner_held(endpoint);
+            if controller.step(external_configured, desktop_tray_held)
+                == TrayTransition::YieldToExternalDesktop
+            {
+                readiness.native_tray_ready.store(false, Ordering::Release);
+                return Ok(());
+            }
+        }
+
         thread::sleep(Duration::from_millis(20));
     }
     Ok(())
+}
+
+fn try_claim_agent_native_tray(
+    endpoint: &IpcEndpoint,
+    controller: &mut TrayOwnershipController,
+    external_configured: bool,
+) -> Result<Option<crate::AgentNativeTrayGuard>, String> {
+    try_claim_agent_native_tray_with(
+        || crate::AgentNativeTrayGuard::acquire(endpoint).map_err(|error| error.to_string()),
+        || crate::is_desktop_tray_owner_held(endpoint),
+        controller,
+        external_configured,
+    )
+}
+
+fn try_claim_agent_native_tray_with<G>(
+    acquire_guard: impl FnOnce() -> Result<G, String>,
+    desktop_held: impl FnOnce() -> bool,
+    controller: &mut TrayOwnershipController,
+    external_configured: bool,
+) -> Result<Option<G>, String> {
+    let guard = acquire_guard()?;
+    if desktop_held() {
+        let _ = controller.step(external_configured, true);
+        drop(guard);
+        return Ok(None);
+    }
+    Ok(Some(guard))
 }
 
 fn find_desktop_shortcut() -> Option<PathBuf> {
@@ -2040,7 +2288,8 @@ fn append_runtime_doctor_checks(
         DoctorStatus::Warn
     };
     let native_tray_ready = readiness.native_tray_ready.load(Ordering::Acquire);
-    let runtime_ready = (native_tray_ready || readiness.desktop_tray_external) && probes_ready;
+    let desktop_tray_external = readiness.desktop_tray_external.load(Ordering::Acquire);
+    let runtime_ready = (native_tray_ready || desktop_tray_external) && probes_ready;
     let control_status = if readiness.runner_control_configured {
         admission_control_doctor_status(snapshot.admission_control.lifecycle)
     } else {
@@ -2066,18 +2315,17 @@ fn append_runtime_doctor_checks(
     report.checks.extend([
         check("agent-runtime", DoctorStatus::Pass, None),
         check(
-            if readiness.desktop_tray_external {
+            if desktop_tray_external {
                 "external-desktop-tray"
             } else {
                 "native-tray"
             },
-            if native_tray_ready || readiness.desktop_tray_external {
+            if native_tray_ready || desktop_tray_external {
                 DoctorStatus::Pass
             } else {
                 DoctorStatus::Warn
             },
-            (!native_tray_ready && !readiness.desktop_tray_external)
-                .then_some("native-tray-starting"),
+            (!native_tray_ready && !desktop_tray_external).then_some("native-tray-starting"),
         ),
         check("local-ipc", DoctorStatus::Pass, None),
         check(
@@ -2314,6 +2562,139 @@ mod tests {
             admission_control_doctor_status(AdmissionLifecycleState::Drained),
             DoctorStatus::Pass
         );
+    }
+
+    #[test]
+    fn external_desktop_tray_requires_installed_desktop_and_exact_marker() {
+        let root = std::env::temp_dir().join(format!(
+            "runnermesh-agent-tray-fallback-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        assert!(!super::select_external_desktop_tray(false, true, &root));
+
+        let marker = root.join(crate::DESKTOP_TRAY_MARKER_FILE);
+        std::fs::write(&marker, crate::DESKTOP_TRAY_MARKER_BYTES).unwrap();
+        assert!(super::select_external_desktop_tray(false, true, &root));
+        // Absent Desktop executable always falls back to Agent native tray.
+        assert!(!super::select_external_desktop_tray(false, false, &root));
+        // Development controls never enable external desktop tray.
+        assert!(!super::select_external_desktop_tray(true, true, &root));
+
+        // CRLF or foreign bytes fall back safely to Agent native tray.
+        std::fs::write(&marker, b"runnermesh-tauri-tray-v1\r\n").unwrap();
+        assert!(!super::select_external_desktop_tray(false, true, &root));
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn tray_ownership_controller_prevents_zero_and_duplicate_trays() {
+        use super::{TrayOwnershipController, TrayOwnershipMode, TrayTransition};
+
+        // 1. Normal startup grace -> fallback if Desktop never acquires tray mutex,
+        //    then clean handoff once Desktop acquires the mutex.
+        let mut ctrl = TrayOwnershipController::new(true, 2);
+        assert_eq!(ctrl.mode(), TrayOwnershipMode::ExternalDesktop);
+        assert_eq!(ctrl.step(true, false), TrayTransition::None);
+        assert_eq!(ctrl.step(true, false), TrayTransition::None);
+        assert_eq!(
+            ctrl.step(true, false),
+            TrayTransition::FallbackToNativeAgent
+        );
+        assert_eq!(ctrl.mode(), TrayOwnershipMode::NativeAgent);
+
+        // 2. Marker enabled while a trayless Desktop is running (mutex NOT held):
+        //    Agent MUST keep its native tray (never 0 trays).
+        assert_eq!(ctrl.step(true, false), TrayTransition::None);
+        assert_eq!(ctrl.mode(), TrayOwnershipMode::NativeAgent);
+
+        // 3. Normal handoff: tray-owning Desktop acquires the mutex -> Agent yields
+        //    cleanly to ExternalDesktop (never 2 trays).
+        assert_eq!(
+            ctrl.step(true, true),
+            TrayTransition::YieldToExternalDesktop
+        );
+        assert_eq!(ctrl.mode(), TrayOwnershipMode::ExternalDesktop);
+
+        // 4. Marker disabled on disk while tray-owning Desktop is STILL running
+        //    (mutex STILL held): Agent MUST stay yielded (never 2 trays).
+        assert_eq!(ctrl.step(false, true), TrayTransition::None);
+        assert_eq!(ctrl.mode(), TrayOwnershipMode::ExternalDesktop);
+
+        // 5. Desktop exits cleanly or crashes (kernel releases mutex):
+        //    Agent immediately restores native tray (never 0 trays).
+        assert_eq!(
+            ctrl.step(false, false),
+            TrayTransition::FallbackToNativeAgent
+        );
+        assert_eq!(ctrl.mode(), TrayOwnershipMode::NativeAgent);
+
+        // 6. Desktop exits while marker is still enabled (grace already spent):
+        //    immediate fallback to native tray.
+        assert_eq!(
+            ctrl.step(true, true),
+            TrayTransition::YieldToExternalDesktop
+        );
+        assert_eq!(
+            ctrl.step(true, false),
+            TrayTransition::FallbackToNativeAgent
+        );
+        assert_eq!(ctrl.mode(), TrayOwnershipMode::NativeAgent);
+    }
+
+    #[test]
+    fn agent_dekker_recheck_yields_without_creating_native_tray_when_desktop_active() {
+        use super::{
+            try_claim_agent_native_tray, try_claim_agent_native_tray_with, TrayOwnershipController,
+            TrayOwnershipMode,
+        };
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let endpoint = crate::IpcEndpoint::for_test_scope(format!("agent-dekker-{nonce}"));
+
+        // 1. Guard acquisition failure MUST fail closed (Err), never allowing an
+        //    unguarded NativeTrayBackend to be created.
+        let mut fail_ctrl = TrayOwnershipController::new(false, 0);
+        let failed: Result<Option<()>, String> = try_claim_agent_native_tray_with(
+            || Err("CreateEventW failed".to_owned()),
+            || false,
+            &mut fail_ctrl,
+            true,
+        );
+        assert!(
+            failed.is_err(),
+            "unavailable AgentNativeTrayGuard must fail closed instead of creating an unguarded tray"
+        );
+
+        // 2. Desktop has already published its active event concurrently -> yield cleanly.
+        let desktop_guard = crate::DesktopTrayOwnerGuard::acquire(&endpoint)
+            .unwrap()
+            .expect("desktop guard acquires");
+        let mut ctrl = TrayOwnershipController::new(false, 0);
+        assert_eq!(ctrl.mode(), TrayOwnershipMode::NativeAgent);
+
+        assert!(try_claim_agent_native_tray(&endpoint, &mut ctrl, true)
+            .unwrap()
+            .is_none());
+        assert_eq!(ctrl.mode(), TrayOwnershipMode::ExternalDesktop);
+        // Agent dropped its guard cleanly so Desktop's wait completes immediately.
+        assert!(crate::wait_for_agent_native_tray_release(
+            &endpoint,
+            std::time::Duration::from_millis(50)
+        ));
+
+        // 3. Once Desktop exits, Agent cleanly claims native tray ownership.
+        drop(desktop_guard);
+        assert!(try_claim_agent_native_tray(&endpoint, &mut ctrl, true)
+            .unwrap()
+            .is_some());
     }
 }
 

@@ -320,6 +320,65 @@ pub(crate) fn current_user_identity_sha256() -> Result<String, ProcessSnapshotEr
     Ok(format!("{:x}", Sha256::digest(sid_bytes)))
 }
 
+/// Tri-state result of checking whether a specific executable image path is
+/// currently running. Never collapses unqueryable matching-name processes into
+/// `Absent`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProcessImagePresence {
+    Present,
+    Absent,
+    Unknown { unresolved_count: usize },
+}
+
+/// Pure classifier over a point-in-time process snapshot. Unrelated processes
+/// whose executable filename differs from `target_canonical` are ignored; any
+/// matching-filename process whose full path cannot be verified yields
+/// `Unknown` unless an exact canonical match is positively found.
+pub fn classify_process_image_presence(
+    target_canonical: &std::path::Path,
+    processes: &[ProcessImage],
+) -> ProcessImagePresence {
+    let Some(target_name) = target_canonical.file_name().and_then(|n| n.to_str()) else {
+        return ProcessImagePresence::Unknown {
+            unresolved_count: 1,
+        };
+    };
+    let mut unresolved_count = 0_usize;
+    for process in processes {
+        if !process.executable_name.eq_ignore_ascii_case(target_name) {
+            continue;
+        }
+        match &process.executable_path {
+            Some(path) => match std::fs::canonicalize(path) {
+                Ok(canonical) if canonical == target_canonical => {
+                    return ProcessImagePresence::Present;
+                }
+                Ok(_) => {}
+                Err(_) => unresolved_count += 1,
+            },
+            None => unresolved_count += 1,
+        }
+    }
+    if unresolved_count > 0 {
+        ProcessImagePresence::Unknown { unresolved_count }
+    } else {
+        ProcessImagePresence::Absent
+    }
+}
+
+/// Checks whether any currently running process matches the exact canonicalized
+/// executable path on disk. Read-only; never spawns a child process; fails
+/// closed (`Unknown`) if any matching-name process path could not be queried.
+#[cfg(windows)]
+pub fn is_exact_process_image_running(
+    image: &std::path::Path,
+) -> std::io::Result<ProcessImagePresence> {
+    let target = std::fs::canonicalize(image)?;
+    let images = executable_images()
+        .map_err(|_| std::io::Error::other("local process snapshot unavailable"))?;
+    Ok(classify_process_image_presence(&target, &images))
+}
+
 #[cfg(all(test, windows))]
 mod windows_tests {
     use super::{
@@ -353,6 +412,50 @@ mod windows_tests {
         )
         .unwrap();
         assert!(current_user_matches_identity_reference(&reference).unwrap());
+    }
+
+    #[test]
+    fn process_image_presence_fails_closed_on_unresolved_matching_name() {
+        let current = std::fs::canonicalize(std::env::current_exe().unwrap()).unwrap();
+        let name = current.file_name().unwrap().to_string_lossy().into_owned();
+
+        let unresolved = vec![crate::ProcessImage {
+            process_id: 99999,
+            executable_name: name.clone(),
+            executable_path: None,
+            user_matches_current: None,
+            user_sid: None,
+        }];
+        assert_eq!(
+            super::classify_process_image_presence(&current, &unresolved),
+            super::ProcessImagePresence::Unknown {
+                unresolved_count: 1
+            }
+        );
+
+        let unrelated = vec![crate::ProcessImage {
+            process_id: 4,
+            executable_name: "System".to_owned(),
+            executable_path: None,
+            user_matches_current: Some(false),
+            user_sid: None,
+        }];
+        assert_eq!(
+            super::classify_process_image_presence(&current, &unrelated),
+            super::ProcessImagePresence::Absent
+        );
+
+        let present = vec![crate::ProcessImage {
+            process_id: std::process::id(),
+            executable_name: name,
+            executable_path: Some(current.clone()),
+            user_matches_current: Some(true),
+            user_sid: None,
+        }];
+        assert_eq!(
+            super::classify_process_image_presence(&current, &present),
+            super::ProcessImagePresence::Present
+        );
     }
 }
 

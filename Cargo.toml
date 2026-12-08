@@ -1,6 +1,6 @@
 [package]
 name = "runnermesh"
-version = "0.2.0-rc.2.desktop.8"
+version = "0.2.0-rc.3"
 edition = "2021"
 build = "build.rs"
 license = "MIT"

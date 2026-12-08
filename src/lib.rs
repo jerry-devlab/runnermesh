@@ -122,12 +122,15 @@ pub use installation::WindowsUserStartupBackend;
 pub use installation::{
     manifest_for_payload, AutostartBackend, AutostartChange, AutostartEntry, InstallError,
     InstallReceipt, Installation, InstallationState, SandboxAutostartBackend, UninstallReceipt,
-    VersionManifest,
+    VersionManifest, DESKTOP_TRAY_MARKER_BYTES, DESKTOP_TRAY_MARKER_FILE,
 };
 pub use ipc::{
-    wake_listener, IpcClient, IpcEndpoint, IpcError, IpcErrorCode, IpcRequest, IpcResponse,
-    IpcResponseBody, IpcServer, IpcTransportError, IPC_PROTOCOL_VERSION,
+    is_desktop_tray_owner_held, wait_for_agent_native_tray_release, wake_listener, IpcClient,
+    IpcEndpoint, IpcError, IpcErrorCode, IpcRequest, IpcResponse, IpcResponseBody, IpcServer,
+    IpcTransportError, IPC_LEGACY_READ_ONLY_PROTOCOL_VERSION, IPC_PROTOCOL_VERSION,
 };
+#[cfg(windows)]
+pub use ipc::{AgentNativeTrayGuard, DesktopTrayOwnerGuard, VerifiedAgentConnection};
 pub use lrm_integration::{
     run_lrm_synthetic_matrix, LrmOwnerPrepReceipt, LrmPrepDisposition, LrmSyntheticMatrixReport,
     LrmSyntheticMatrixRow, LRM_OWNER_PREP_SCHEMA_VERSION, LRM_SYNTHETIC_MATRIX_ID,
@@ -144,7 +147,9 @@ pub use probe::{
     SteamGameProbe, UserActivityProbe, UserActivitySource, WindowsProcessSource,
     WindowsSteamAppIdSource, WindowsUserActivitySource,
 };
-pub use process_snapshot::ProcessImage;
+#[cfg(windows)]
+pub use process_snapshot::is_exact_process_image_running;
+pub use process_snapshot::{classify_process_image_presence, ProcessImage, ProcessImagePresence};
 pub use qualification::{
     assess_h1_workflow_source, assess_h1_workflow_template, h1_workflow_template,
     verify_h1_readiness, BaselineAdmissionState, EvidenceProvenance, EvidenceState,
@@ -157,8 +162,8 @@ pub use qualification::{
 };
 pub use resource_policy_probe::{probe_resource_policy_capabilities, ResourcePolicyCapability};
 pub use runner_commands::{
-    handle_runners_command, DiscoveredCandidateView, RunnerCommandReport, RunnerPresentationStatus,
-    RunnerRecordView,
+    handle_runners_command, DiscoveredCandidateView, RunnerCommandReport,
+    RunnerObservationEvidence, RunnerPresentationStatus, RunnerRecordView,
 };
 pub use runner_discovery::{
     DiscoveredLifecycle, DiscoveredRunner, DiscoveredRunnerIdentity, DiscoveredServiceBinding,

@@ -239,6 +239,9 @@ fn regular_agent_loop_drives_multi_runner_stop_guard_and_leaves_b_isolated() {
             selector_observation_unknown: false,
             legacy_generic_label_routing: false,
             same_scope_managed_collision: false,
+            scm_state: None,
+            listener_state: None,
+            reason_code: None,
         },
         PerRunnerObservation {
             local_runner_key: "runner-b".to_string(),
@@ -249,6 +252,9 @@ fn regular_agent_loop_drives_multi_runner_stop_guard_and_leaves_b_isolated() {
             selector_observation_unknown: false,
             legacy_generic_label_routing: false,
             same_scope_managed_collision: false,
+            scm_state: None,
+            listener_state: None,
+            reason_code: None,
         },
     ]);
 
@@ -273,6 +279,9 @@ fn regular_agent_loop_drives_multi_runner_stop_guard_and_leaves_b_isolated() {
             selector_observation_unknown: true, // Readback unknown/failed
             legacy_generic_label_routing: false,
             same_scope_managed_collision: false,
+            scm_state: None,
+            listener_state: None,
+            reason_code: None,
         },
         PerRunnerObservation {
             local_runner_key: "runner-b".to_string(),
@@ -283,6 +292,9 @@ fn regular_agent_loop_drives_multi_runner_stop_guard_and_leaves_b_isolated() {
             selector_observation_unknown: false,
             legacy_generic_label_routing: false,
             same_scope_managed_collision: false,
+            scm_state: None,
+            listener_state: None,
+            reason_code: None,
         },
     ]);
 
@@ -307,6 +319,9 @@ fn regular_agent_loop_drives_multi_runner_stop_guard_and_leaves_b_isolated() {
             selector_observation_unknown: false,
             legacy_generic_label_routing: false,
             same_scope_managed_collision: false,
+            scm_state: None,
+            listener_state: None,
+            reason_code: None,
         },
         PerRunnerObservation {
             local_runner_key: "runner-b".to_string(),
@@ -317,6 +332,9 @@ fn regular_agent_loop_drives_multi_runner_stop_guard_and_leaves_b_isolated() {
             selector_observation_unknown: false,
             legacy_generic_label_routing: false,
             same_scope_managed_collision: false,
+            scm_state: None,
+            listener_state: None,
+            reason_code: None,
         },
     ]);
 
@@ -341,6 +359,9 @@ fn regular_agent_loop_drives_multi_runner_stop_guard_and_leaves_b_isolated() {
             selector_observation_unknown: false,
             legacy_generic_label_routing: false,
             same_scope_managed_collision: false,
+            scm_state: None,
+            listener_state: None,
+            reason_code: None,
         },
         PerRunnerObservation {
             local_runner_key: "runner-b".to_string(),
@@ -351,6 +372,9 @@ fn regular_agent_loop_drives_multi_runner_stop_guard_and_leaves_b_isolated() {
             selector_observation_unknown: false,
             legacy_generic_label_routing: false,
             same_scope_managed_collision: false,
+            scm_state: None,
+            listener_state: None,
+            reason_code: None,
         },
     ]);
 
