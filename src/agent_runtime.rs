@@ -1112,7 +1112,7 @@ fn run_agent_internal(
 
     let mut controller = TrayOwnershipController::new(
         initial_external || (!development_controls && crate::is_desktop_tray_owner_held(&endpoint)),
-        5,
+        20,
     );
     let mut current_snapshot = initial_snapshot;
     let mut result = Ok(());
@@ -1290,7 +1290,7 @@ fn run_external_tray_loop(
                 return Err("Agent snapshot producers disconnected".into());
             }
         }
-        if last_liveness_check.elapsed() >= Duration::from_secs(1) {
+        if last_liveness_check.elapsed() >= Duration::from_millis(250) {
             last_liveness_check = Instant::now();
             let external_configured =
                 select_external_desktop_tray(false, stable_desktop.is_some(), root);
@@ -1448,6 +1448,12 @@ fn run_native_tray_loop(
         .map_err(|error| error.to_string())?
         .clone();
     write_runtime_stage(runtime_state_root, "tray-starting")?;
+    // Declare `_native_tray_guard` BEFORE `native` so Rust's reverse drop order
+    // guarantees `NativeTrayBackend` tears down the taskbar icon BEFORE the
+    // event signals a launching Desktop to create its tray icon (zero overlap).
+    let _native_tray_guard = (!development_controls)
+        .then(|| crate::AgentNativeTrayGuard::acquire(endpoint).ok())
+        .flatten();
     let mut native = NativeTrayBackend::new(
         runtime_state_root,
         &initial_render,
@@ -1640,7 +1646,7 @@ fn run_native_tray_loop(
             }
         }
 
-        if !development_controls && last_desktop_check.elapsed() >= Duration::from_secs(1) {
+        if !development_controls && last_desktop_check.elapsed() >= Duration::from_millis(100) {
             last_desktop_check = Instant::now();
             let external_configured =
                 select_external_desktop_tray(false, stable_desktop.is_some(), runtime_state_root);

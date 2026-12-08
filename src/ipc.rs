@@ -182,6 +182,25 @@ impl IpcEndpoint {
         )
     }
 
+    /// Named manual-reset event held open by Desktop while it actively owns the
+    /// system tray icon. Probed non-invasively by Agent without touching the mutex.
+    pub fn desktop_tray_active_event_name(&self) -> String {
+        format!(
+            r"Local\runnermesh-desktop-tray-active-v{}-{}",
+            IPC_TRANSPORT_ENDPOINT_VERSION, self.scope
+        )
+    }
+
+    /// Named manual-reset event held non-signaled by Agent while its native tray
+    /// icon exists, and signaled right after `NativeTrayBackend` drops so Desktop
+    /// creates its tray icon with zero double-tray overlap.
+    pub fn agent_native_tray_event_name(&self) -> String {
+        format!(
+            r"Local\runnermesh-agent-tray-active-v{}-{}",
+            IPC_TRANSPORT_ENDPOINT_VERSION, self.scope
+        )
+    }
+
     pub fn for_test_scope(scope: impl Into<String>) -> Self {
         Self {
             scope: scope.into(),
@@ -246,7 +265,8 @@ impl IpcClient {
         expected_image: &std::path::Path,
     ) -> Result<Option<VerifiedAgentConnection>, IpcTransportError> {
         let canonical_expected = std::fs::canonicalize(expected_image)?;
-        let Some((pipe, peer)) = connect_and_identify_peer(&self.endpoint, self.timeout)? else {
+        let Some((pipe, peer)) = connect_and_identify_peer(&self.endpoint, self.timeout, None)?
+        else {
             return Ok(None);
         };
         if peer.canonical_image != canonical_expected {
@@ -418,6 +438,7 @@ struct IdentifiedPipePeer {
 fn connect_and_identify_peer(
     endpoint: &IpcEndpoint,
     timeout: Duration,
+    bound_process: Option<&std::os::windows::io::OwnedHandle>,
 ) -> Result<Option<(std::fs::File, IdentifiedPipePeer)>, IpcTransportError> {
     use std::{
         ffi::OsString,
@@ -428,7 +449,9 @@ fn connect_and_identify_peer(
         time::Instant,
     };
     use windows_sys::Win32::{
-        Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, FILETIME, INVALID_HANDLE_VALUE},
+        Foundation::{
+            ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, FILETIME, INVALID_HANDLE_VALUE, WAIT_TIMEOUT,
+        },
         Storage::FileSystem::{
             CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
             OPEN_EXISTING, SYNCHRONIZE,
@@ -436,8 +459,8 @@ fn connect_and_identify_peer(
         System::{
             Pipes::{GetNamedPipeServerProcessId, WaitNamedPipeW},
             Threading::{
-                GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
-                PROCESS_QUERY_LIMITED_INFORMATION,
+                GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, WaitForSingleObject,
+                PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
             },
         },
     };
@@ -465,9 +488,27 @@ fn connect_and_identify_peer(
         }
         let error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
         if error == ERROR_FILE_NOT_FOUND {
+            if let Some(process) = bound_process {
+                // Bound Agent process may be between one-shot CreateNamedPipeW
+                // instances: retry briefly while that exact process handle is
+                // still alive, stopping immediately if it exits.
+                let alive =
+                    unsafe { WaitForSingleObject(process.as_raw_handle() as _, 0) } == WAIT_TIMEOUT;
+                if alive {
+                    std::thread::sleep(remaining.min(Duration::from_millis(20)));
+                    continue;
+                }
+            }
             return Ok(None);
         }
         if error == ERROR_PIPE_BUSY {
+            if let Some(process) = bound_process {
+                let alive =
+                    unsafe { WaitForSingleObject(process.as_raw_handle() as _, 0) } == WAIT_TIMEOUT;
+                if !alive {
+                    return Ok(None);
+                }
+            }
             let wait_millis = remaining.as_millis().min(50) as u32;
             let _ = unsafe { WaitNamedPipeW(name.as_ptr(), wait_millis) };
             continue;
@@ -563,7 +604,9 @@ impl VerifiedAgentConnection {
         let mut pipe = if let Some(initial) = self.initial_pipe.take() {
             initial
         } else {
-            let Some((pipe, peer)) = connect_and_identify_peer(&self.endpoint, self.timeout)?
+            let reconnect_timeout = self.timeout.min(Duration::from_millis(1500));
+            let Some((pipe, peer)) =
+                connect_and_identify_peer(&self.endpoint, reconnect_timeout, Some(&self.process))?
             else {
                 return Err(IpcTransportError::EmptyFrame);
             };
@@ -1022,38 +1065,46 @@ impl Drop for InstanceGuard {
     }
 }
 
-/// Process-lifetime guard for the named Windows mutex held exclusively by
-/// RunnerMesh Desktop while it actively owns the user's system tray icon.
+/// Process-lifetime guard held exclusively by RunnerMesh Desktop while it
+/// actively owns the user's system tray icon.
 ///
-/// The Windows kernel automatically releases/destroys this mutex if Desktop
-/// exits cleanly or crashes, allowing the Agent to detect tray handoff and
-/// fallback without racing on disk markers.
+/// Uses a named Windows mutex for mutual exclusion between Desktop instances
+/// (cleanly reclaiming abandoned mutexes after a prior crash) paired with a
+/// named manual-reset event (`active_event`) that the Agent probes
+/// non-invasively via `OpenEventW` without EVER acquiring or racing on the
+/// mutex. The Windows kernel closes both handles immediately on Desktop exit
+/// or crash.
 #[cfg(windows)]
-pub struct DesktopTrayOwnerGuard(isize);
+pub struct DesktopTrayOwnerGuard {
+    mutex_handle: isize,
+    active_event_handle: isize,
+}
 
 #[cfg(windows)]
 impl DesktopTrayOwnerGuard {
-    /// Acquires exclusive ownership of the current user's Desktop tray mutex.
-    /// Returns `Ok(None)` if another live Desktop process already holds it.
+    /// Acquires exclusive ownership of the current user's Desktop tray mutex
+    /// and publishes the non-invasive active event. Returns `Ok(None)` if
+    /// another live Desktop process already holds ownership.
     pub fn acquire(endpoint: &IpcEndpoint) -> Result<Option<Self>, IpcTransportError> {
         use windows_sys::Win32::{
             Foundation::{
                 CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, WAIT_ABANDONED,
                 WAIT_OBJECT_0, WAIT_TIMEOUT,
             },
-            System::Threading::{CreateMutexW, WaitForSingleObject},
+            System::Threading::{CreateEventW, CreateMutexW, ReleaseMutex, WaitForSingleObject},
         };
 
-        let name = to_wide(&endpoint.desktop_tray_owner_mutex_name());
-        let handle: HANDLE = unsafe { CreateMutexW(std::ptr::null(), 1, name.as_ptr()) };
-        if handle.is_null() {
+        let mutex_name = to_wide(&endpoint.desktop_tray_owner_mutex_name());
+        let mutex_handle: HANDLE =
+            unsafe { CreateMutexW(std::ptr::null(), 1, mutex_name.as_ptr()) };
+        if mutex_handle.is_null() {
             return Err(IpcTransportError::Io(io::Error::last_os_error()));
         }
         if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-            let wait = unsafe { WaitForSingleObject(handle, 0) };
+            let wait = unsafe { WaitForSingleObject(mutex_handle, 0) };
             if wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED {
                 unsafe {
-                    CloseHandle(handle);
+                    CloseHandle(mutex_handle);
                 }
                 if wait == WAIT_TIMEOUT {
                     return Ok(None);
@@ -1061,7 +1112,21 @@ impl DesktopTrayOwnerGuard {
                 return Err(IpcTransportError::Io(io::Error::last_os_error()));
             }
         }
-        Ok(Some(Self(handle as isize)))
+        let event_name = to_wide(&endpoint.desktop_tray_active_event_name());
+        let active_event_handle: HANDLE =
+            unsafe { CreateEventW(std::ptr::null(), 1, 1, event_name.as_ptr()) };
+        if active_event_handle.is_null() {
+            let err = io::Error::last_os_error();
+            unsafe {
+                ReleaseMutex(mutex_handle);
+                CloseHandle(mutex_handle);
+            }
+            return Err(IpcTransportError::Io(err));
+        }
+        Ok(Some(Self {
+            mutex_handle: mutex_handle as isize,
+            active_event_handle: active_event_handle as isize,
+        }))
     }
 }
 
@@ -1069,45 +1134,101 @@ impl DesktopTrayOwnerGuard {
 impl Drop for DesktopTrayOwnerGuard {
     fn drop(&mut self) {
         unsafe {
-            windows_sys::Win32::System::Threading::ReleaseMutex(self.0 as _);
-            windows_sys::Win32::Foundation::CloseHandle(self.0 as _);
+            windows_sys::Win32::Foundation::CloseHandle(self.active_event_handle as _);
+            windows_sys::Win32::System::Threading::ReleaseMutex(self.mutex_handle as _);
+            windows_sys::Win32::Foundation::CloseHandle(self.mutex_handle as _);
         }
     }
 }
 
-/// Returns `true` when a live Desktop process currently holds the named
-/// Desktop tray ownership mutex for `endpoint`.
+/// Non-invasive check returning `true` when a live Desktop process currently
+/// owns the tray icon. Only opens/closes the active event handle and NEVER
+/// touches or acquires the Desktop tray mutex.
 #[cfg(windows)]
 pub fn is_desktop_tray_owner_held(endpoint: &IpcEndpoint) -> bool {
     use windows_sys::Win32::{
-        Foundation::{CloseHandle, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT},
-        Storage::FileSystem::SYNCHRONIZE,
-        System::Threading::{OpenMutexW, ReleaseMutex, WaitForSingleObject},
+        Foundation::CloseHandle, Storage::FileSystem::SYNCHRONIZE, System::Threading::OpenEventW,
     };
 
-    const MUTEX_MODIFY_STATE: u32 = 0x0001;
-    let name = to_wide(&endpoint.desktop_tray_owner_mutex_name());
-    let handle = unsafe { OpenMutexW(SYNCHRONIZE | MUTEX_MODIFY_STATE, 0, name.as_ptr()) };
+    let name = to_wide(&endpoint.desktop_tray_active_event_name());
+    let handle = unsafe { OpenEventW(SYNCHRONIZE, 0, name.as_ptr()) };
     if handle.is_null() {
-        return false;
-    }
-    let wait = unsafe { WaitForSingleObject(handle, 0) };
-    if wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED {
-        unsafe {
-            ReleaseMutex(handle);
-            CloseHandle(handle);
-        }
         return false;
     }
     unsafe {
         CloseHandle(handle);
     }
-    wait == WAIT_TIMEOUT
+    true
 }
 
 #[cfg(not(windows))]
 pub fn is_desktop_tray_owner_held(_endpoint: &IpcEndpoint) -> bool {
     false
+}
+
+/// Held by the Agent for the exact lifetime of its `NativeTrayBackend`.
+/// Dropping it (after `NativeTrayBackend` deletes its tray icon) signals the
+/// event so a launching Desktop creates its tray icon with zero overlap.
+#[cfg(windows)]
+pub struct AgentNativeTrayGuard(isize);
+
+#[cfg(windows)]
+impl AgentNativeTrayGuard {
+    pub fn acquire(endpoint: &IpcEndpoint) -> Result<Self, IpcTransportError> {
+        use windows_sys::Win32::{
+            Foundation::HANDLE,
+            System::Threading::{CreateEventW, ResetEvent},
+        };
+
+        let name = to_wide(&endpoint.agent_native_tray_event_name());
+        let handle: HANDLE = unsafe { CreateEventW(std::ptr::null(), 1, 0, name.as_ptr()) };
+        if handle.is_null() {
+            return Err(IpcTransportError::Io(io::Error::last_os_error()));
+        }
+        unsafe {
+            ResetEvent(handle);
+        }
+        Ok(Self(handle as isize))
+    }
+}
+
+#[cfg(windows)]
+impl Drop for AgentNativeTrayGuard {
+    fn drop(&mut self) {
+        unsafe {
+            windows_sys::Win32::System::Threading::SetEvent(self.0 as _);
+            windows_sys::Win32::Foundation::CloseHandle(self.0 as _);
+        }
+    }
+}
+
+/// Waits up to `timeout` for the Agent to finish tearing down its native tray
+/// icon after Desktop acquires `DesktopTrayOwnerGuard`. Returns `true`
+/// immediately if no Agent native tray is active or once it has been torn down.
+#[cfg(windows)]
+pub fn wait_for_agent_native_tray_release(endpoint: &IpcEndpoint, timeout: Duration) -> bool {
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, WAIT_OBJECT_0},
+        Storage::FileSystem::SYNCHRONIZE,
+        System::Threading::{OpenEventW, WaitForSingleObject},
+    };
+
+    let name = to_wide(&endpoint.agent_native_tray_event_name());
+    let handle = unsafe { OpenEventW(SYNCHRONIZE, 0, name.as_ptr()) };
+    if handle.is_null() {
+        return true;
+    }
+    let millis = timeout.as_millis().min(u32::MAX as u128) as u32;
+    let wait = unsafe { WaitForSingleObject(handle, millis) };
+    unsafe {
+        CloseHandle(handle);
+    }
+    wait == WAIT_OBJECT_0
+}
+
+#[cfg(not(windows))]
+pub fn wait_for_agent_native_tray_release(_endpoint: &IpcEndpoint, _timeout: Duration) -> bool {
+    true
 }
 
 /// Owns the LocalAlloc-backed descriptor for exactly one CreateNamedPipeW
@@ -1911,6 +2032,105 @@ mod tests {
             !held_after_drop,
             "mutex must report released immediately after owner drops"
         );
+
+        // Abandoned mutex crash-recovery test: a thread acquires the raw named
+        // mutex and exits without releasing it while another handle keeps the
+        // mutex kernel object alive in WAIT_ABANDONED state.
+        // 1) Non-invasive probe must return false without acquiring/stealing the mutex.
+        // 2) Relaunching Desktop must cleanly reclaim the abandoned mutex.
+        use windows_sys::Win32::{Foundation::CloseHandle, System::Threading::CreateMutexW};
+        let ep_abandoned = test_endpoint();
+        let raw_name = super::to_wide(&ep_abandoned.desktop_tray_owner_mutex_name());
+        let keeper_raw = std::thread::spawn(move || {
+            let h = unsafe { CreateMutexW(std::ptr::null(), 1, raw_name.as_ptr()) };
+            assert!(!h.is_null());
+            // Exit thread WITHOUT ReleaseMutex -> Win32 marks mutex WAIT_ABANDONED.
+            h as isize
+        })
+        .join()
+        .unwrap();
+        assert!(
+            !super::is_desktop_tray_owner_held(&ep_abandoned),
+            "probe must return false on abandoned mutex without touching it"
+        );
+        let reclaimed = super::DesktopTrayOwnerGuard::acquire(&ep_abandoned)
+            .unwrap()
+            .expect("relaunching Desktop must reclaim abandoned mutex");
+        assert!(super::is_desktop_tray_owner_held(&ep_abandoned));
+        drop(reclaimed);
+        unsafe {
+            CloseHandle(keeper_raw as _);
+        }
+
+        // Overlap-free handoff: wait_for_agent_native_tray_release wakes as soon
+        // as AgentNativeTrayGuard drops.
+        let ep_handoff = test_endpoint();
+        assert!(super::wait_for_agent_native_tray_release(
+            &ep_handoff,
+            std::time::Duration::from_millis(50)
+        ));
+        let agent_tray = super::AgentNativeTrayGuard::acquire(&ep_handoff).unwrap();
+        let ep_wait = ep_handoff.clone();
+        let waiter = std::thread::spawn(move || {
+            super::wait_for_agent_native_tray_release(&ep_wait, std::time::Duration::from_secs(2))
+        });
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        drop(agent_tray);
+        assert!(
+            waiter.join().unwrap(),
+            "Desktop must wake immediately once Agent drops its native tray guard"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn verified_agent_connection_retries_file_not_found_between_oneshot_pipe_instances() {
+        let endpoint = test_endpoint();
+        let server_ep = endpoint.clone();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let server_thread = std::thread::spawn(move || {
+            let server = super::IpcServer::bind(server_ep).unwrap();
+            ready_tx.send(()).unwrap();
+            for seq in 0..3 {
+                if seq > 0 {
+                    // Deliberate 40ms gap between one-shot pipe instances so the
+                    // client's reconnect genuinely hits ERROR_FILE_NOT_FOUND while
+                    // this bound process handle stays alive.
+                    std::thread::sleep(std::time::Duration::from_millis(40));
+                }
+                server
+                    .serve_once(|_| Ok(crate::AgentResponse::InventoryStatuses(Vec::new())))
+                    .unwrap();
+            }
+        });
+        ready_rx.recv().unwrap();
+
+        let client = super::IpcClient::new(endpoint, std::time::Duration::from_secs(3));
+        let exe = std::env::current_exe().unwrap();
+        let mut conn = {
+            let started = std::time::Instant::now();
+            loop {
+                if let Some(conn) = client.connect_verified_installation_agent(&exe).unwrap() {
+                    break conn;
+                }
+                assert!(
+                    started.elapsed() < std::time::Duration::from_secs(2),
+                    "test server failed to create initial pipe instance"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+        for id in 1..=3 {
+            let resp = conn
+                .call(IpcRequest {
+                    protocol_version: IPC_PROTOCOL_VERSION,
+                    request_id: id,
+                    command: AgentCommand::GetVersion,
+                })
+                .expect("sequential authenticated call across pipe gap must succeed");
+            assert_eq!(resp.request_id, id);
+        }
+        server_thread.join().unwrap();
     }
 
     #[cfg(windows)]

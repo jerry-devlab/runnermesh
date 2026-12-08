@@ -2997,8 +2997,8 @@ impl<B: ScmControlBackend> ScmControlExecutor<B> {
             };
         }
 
-        let (after, worker_busy) = match self.observe_verified_effective() {
-            Ok(obs) => obs,
+        let snap = match self.query_bound_snapshot() {
+            Ok(snap) => snap,
             Err(error) => {
                 return ScmTransactionReceipt {
                     service_name: plan.service_name.clone(),
@@ -3011,11 +3011,13 @@ impl<B: ScmControlBackend> ScmControlExecutor<B> {
                 };
             }
         };
-        let running_now = matches!(
+        let (after, worker_busy) = effective_observation(&snap, false);
+        if !lifecycle_matches_restore_target(
+            snap.observation.state,
             after.state,
-            DiscoveredLifecycle::Listening | DiscoveredLifecycle::Busy
-        );
-        if running_now != plan.restore_running {
+            worker_busy,
+            plan.restore_running,
+        ) {
             return ScmTransactionReceipt {
                 service_name: plan.service_name.clone(),
                 stage: ScmTransactionStage::RestoreFailed,
@@ -3077,6 +3079,27 @@ fn effective_observation(
         observed.state = listener;
     }
     (observed, worker_busy)
+}
+
+/// Strictly checks whether observed SCM + Listener/Worker evidence proves the
+/// restore target. NEVER treats `Unknown` (or raw SCM `SERVICE_RUNNING` with
+/// no observed Listener) as `Stopped`.
+fn lifecycle_matches_restore_target(
+    raw_scm_state: DiscoveredLifecycle,
+    effective_state: DiscoveredLifecycle,
+    worker_busy: bool,
+    restore_running: bool,
+) -> bool {
+    if restore_running {
+        matches!(
+            effective_state,
+            DiscoveredLifecycle::Listening | DiscoveredLifecycle::Busy
+        )
+    } else {
+        raw_scm_state == DiscoveredLifecycle::Stopped
+            && effective_state == DiscoveredLifecycle::Stopped
+            && !worker_busy
+    }
 }
 
 fn refused_receipt(
@@ -4477,8 +4500,8 @@ pub fn reconcile_interrupted_scm_journal<B: ScmControlBackend, A: AdmissionSelec
         }
     }
 
-    let current_observation = match executor.observe_verified() {
-        Ok(obs) => obs,
+    let current_snapshot = match executor.query_bound_snapshot() {
+        Ok(snap) => snap,
         Err(error) => {
             journal.record_stage(ScmTransactionStage::Interrupted, current_time_unix_ms);
             return ScmTransactionReceipt {
@@ -4492,6 +4515,7 @@ pub fn reconcile_interrupted_scm_journal<B: ScmControlBackend, A: AdmissionSelec
             };
         }
     };
+    let (current_observation, worker_busy) = effective_observation(&current_snapshot, false);
 
     let admission_absent = match admission.observe_selector_absent() {
         Ok(absent) => absent,
@@ -4501,7 +4525,7 @@ pub fn reconcile_interrupted_scm_journal<B: ScmControlBackend, A: AdmissionSelec
                 service_name: journal.service_name.clone(),
                 stage: ScmTransactionStage::Interrupted,
                 api_accepted: false,
-                achieved: achieved_from_observation(&current_observation, false),
+                achieved: achieved_from_observation(&current_observation, worker_busy),
                 reason: Some(format!(
                     "resume-admission-observe-failed: {}",
                     error.as_str()
@@ -4512,14 +4536,15 @@ pub fn reconcile_interrupted_scm_journal<B: ScmControlBackend, A: AdmissionSelec
         }
     };
 
-    let running_now = matches!(
+    // Check if the host is already in the fully restored state without ever
+    // treating `Unknown` or raw SCM `SERVICE_RUNNING` as `Stopped`.
+    let state_restored = lifecycle_matches_restore_target(
+        current_snapshot.observation.state,
         current_observation.state,
-        DiscoveredLifecycle::Listening | DiscoveredLifecycle::Busy
-    );
-
-    // Check if the host is already in the fully restored state
-    let state_restored = running_now == journal.restore_plan.restore_running
-        && current_observation.start_mode == journal.restore_plan.restore_start_mode
+        worker_busy,
+        journal.restore_plan.restore_running,
+    ) && current_observation.start_mode
+        == journal.restore_plan.restore_start_mode
         && admission_absent == journal.restore_plan.admission_selector_absent;
 
     if state_restored {
@@ -4528,7 +4553,7 @@ pub fn reconcile_interrupted_scm_journal<B: ScmControlBackend, A: AdmissionSelec
             service_name: journal.service_name.clone(),
             stage: ScmTransactionStage::Completed,
             api_accepted: true,
-            achieved: achieved_from_observation(&current_observation, false),
+            achieved: achieved_from_observation(&current_observation, worker_busy),
             reason: None,
             restore: Some(journal.restore_plan.clone()),
             restore_pass: true,
@@ -7258,5 +7283,83 @@ mod tests {
             AchievedServiceControl::Unknown,
             "start readback must NOT claim Running from raw SCM alone without observed Listener"
         );
+    }
+
+    #[test]
+    fn stopped_restore_plan_never_treats_scm_running_with_unknown_listener_as_stopped() {
+        let mock = MockScmBackend::new();
+        mock.insert(MockServiceRecord {
+            observation: ServiceObservation {
+                service_name: "fixture.scm.a".to_owned(),
+                // Raw SCM still reports SERVICE_RUNNING (Listening)
+                state: DiscoveredLifecycle::Listening,
+                start_mode: ServiceStartMode::Manual,
+                image_path_matches: true,
+                ownership_verified: true,
+            },
+            worker_busy: false,
+            image_token: "fixture-image".to_owned(),
+            execution_identity_token: "fixture-identity".to_owned(),
+        });
+        // Independent Listener observation is Unknown (no Listener process seen).
+        mock.set_listener_observation("fixture.scm.a", Some((DiscoveredLifecycle::Unknown, false)));
+
+        let prestate = ServicePrestateCapture {
+            service_name: "fixture.scm.a".to_owned(),
+            state: DiscoveredLifecycle::Stopped,
+            start_mode: ServiceStartMode::Manual,
+            image_path_matches: true,
+            ownership_verified: true,
+            worker_busy: false,
+            admission_selector_absent: true,
+            image_token: "fixture-image".to_owned(),
+            execution_identity_token: "fixture-identity".to_owned(),
+            transaction_id: "tx-stopped-unknown".to_owned(),
+        };
+        let mut journal =
+            ScmTransactionJournal::new(prestate, "fixture-image", "fixture-identity", 1_000);
+        let mut admission = StaticAdmission {
+            absent: true,
+            fail: None,
+        };
+
+        // 1. reconcile_interrupted_scm_journal with closed gate MUST NOT see
+        //    Unknown as Stopped and record restore_pass=true; it must attempt
+        //    restore (which refuses under closed gate with restore_pass=false).
+        let exec_closed = executor(mock.clone(), LiveScmExecutionGate::CLOSED);
+        let resume_receipt =
+            reconcile_interrupted_scm_journal(&mut journal, &exec_closed, &mut admission, 2_000);
+        assert!(
+            !resume_receipt.restore_pass,
+            "stopped restore plan MUST NOT record restore_pass=true while SCM is SERVICE_RUNNING with Unknown listener"
+        );
+        assert_ne!(resume_receipt.stage, ScmTransactionStage::Completed);
+
+        // 2. Even if SCM reports Stopped ONLY in listener_state while raw SCM is
+        //    still SERVICE_RUNNING, lifecycle_matches_restore_target must be false.
+        assert!(!lifecycle_matches_restore_target(
+            DiscoveredLifecycle::Listening,
+            DiscoveredLifecycle::Stopped,
+            false,
+            false
+        ));
+        assert!(!lifecycle_matches_restore_target(
+            DiscoveredLifecycle::Listening,
+            DiscoveredLifecycle::Unknown,
+            false,
+            false
+        ));
+        assert!(!lifecycle_matches_restore_target(
+            DiscoveredLifecycle::Stopped,
+            DiscoveredLifecycle::Unknown,
+            false,
+            false
+        ));
+        assert!(lifecycle_matches_restore_target(
+            DiscoveredLifecycle::Stopped,
+            DiscoveredLifecycle::Stopped,
+            false,
+            false
+        ));
     }
 }

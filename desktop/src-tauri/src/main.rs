@@ -281,7 +281,16 @@ fn main() {
                     match runnermesh::DesktopTrayOwnerGuard::acquire(&endpoint)
                         .map_err(|error| error.to_string())?
                     {
-                        Some(guard) => Some(guard),
+                        Some(guard) => {
+                            // Wait briefly for a live Agent to finish tearing down its
+                            // native tray icon before creating Desktop's tray icon so
+                            // both icons are never displayed simultaneously.
+                            let _ = runnermesh::wait_for_agent_native_tray_release(
+                                &endpoint,
+                                Duration::from_millis(1500),
+                            );
+                            Some(guard)
+                        }
                         None => {
                             // Another live Desktop instance already owns the tray mutex;
                             // open the main window cleanly without creating a 2nd tray icon.

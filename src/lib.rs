@@ -125,12 +125,12 @@ pub use installation::{
     VersionManifest, DESKTOP_TRAY_MARKER_BYTES, DESKTOP_TRAY_MARKER_FILE,
 };
 pub use ipc::{
-    is_desktop_tray_owner_held, wake_listener, IpcClient, IpcEndpoint, IpcError, IpcErrorCode,
-    IpcRequest, IpcResponse, IpcResponseBody, IpcServer, IpcTransportError,
-    IPC_LEGACY_READ_ONLY_PROTOCOL_VERSION, IPC_PROTOCOL_VERSION,
+    is_desktop_tray_owner_held, wait_for_agent_native_tray_release, wake_listener, IpcClient,
+    IpcEndpoint, IpcError, IpcErrorCode, IpcRequest, IpcResponse, IpcResponseBody, IpcServer,
+    IpcTransportError, IPC_LEGACY_READ_ONLY_PROTOCOL_VERSION, IPC_PROTOCOL_VERSION,
 };
 #[cfg(windows)]
-pub use ipc::{DesktopTrayOwnerGuard, VerifiedAgentConnection};
+pub use ipc::{AgentNativeTrayGuard, DesktopTrayOwnerGuard, VerifiedAgentConnection};
 pub use lrm_integration::{
     run_lrm_synthetic_matrix, LrmOwnerPrepReceipt, LrmPrepDisposition, LrmSyntheticMatrixReport,
     LrmSyntheticMatrixRow, LRM_OWNER_PREP_SCHEMA_VERSION, LRM_SYNTHETIC_MATRIX_ID,

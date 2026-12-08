@@ -54,9 +54,15 @@ powershell.exe -NoProfile -NonInteractive -Command ^
   "    throw ('Malformed stop-after-drain JSON: ' + $stopRaw);" ^
   "  }" ^
   "  Write-Host ('[RunnerMesh] Drain/stop status: ' + $stopRaw);" ^
-  "  if (-not $stopJson.exited) {" ^
+  "  if ($stopJson.exited -eq $false) {" ^
+  "    if ($stopJson.result -cne 'stop-after-drain-accepted') {" ^
+  "      throw ('Unexpected non-exited stop-after-drain JSON: ' + $stopRaw);" ^
+  "    }" ^
   "    Write-Host '[RunnerMesh] Agent is still draining an active Runner job and has not exited yet. Uninstall aborted safely without deleting files or killing Workers.';" ^
   "    exit 3;" ^
+  "  }" ^
+  "  if ($stopJson.result -cne 'stopped' -and $stopJson.result -cne 'not-running') {" ^
+  "    throw ('Contradictory stop-after-drain JSON result: ' + $stopRaw);" ^
   "  }" ^
   "}" ^
   "if ($manageAutostart) {" ^

@@ -5183,5 +5183,64 @@ fn regression_windows_scripts_apostrophe_path_data_only_and_verify_desktop() {
     );
     let _ = saved_sums;
 
+    // 5. Uninstall.cmd MUST reject contradictory stop-after-drain JSON such as
+    //    {"result":"stop-after-drain-accepted","exited":true} and only allow
+    //    exited:true with result in ('stopped', 'not-running').
+    let uninstall_script = std::fs::read_to_string(repo_scripts.join("Uninstall.cmd")).unwrap();
+    let ps_guard_lines: Vec<&str> = uninstall_script
+        .lines()
+        .skip_while(|line| !line.contains("$stopJson = $stopRaw | ConvertFrom-Json;"))
+        .take_while(|line| !line.contains("if ($manageAutostart)"))
+        .map(|line| {
+            let trimmed = line.trim();
+            let trimmed = trimmed.strip_suffix('^').unwrap_or(trimmed).trim();
+            trimmed
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or(trimmed)
+        })
+        .collect();
+    let mut ps_guard = ps_guard_lines.join("\n");
+    // Strip the closing brace of `if (Test-Path ...)` from the extracted snippet.
+    if let Some(pos) = ps_guard.rfind('}') {
+        ps_guard.truncate(pos);
+    }
+    let eval_stop_json = |payload: &str| {
+        std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                &format!(
+                    "$ErrorActionPreference = 'Stop'; $stopRaw = $env:RM_TEST_JSON;\n{ps_guard}\nWrite-Host 'GUARD_PASSED'"
+                ),
+            ])
+            .env("RM_TEST_JSON", payload)
+            .output()
+            .expect("evaluate Uninstall.cmd stop-after-drain JSON guard")
+    };
+    let contradictory = eval_stop_json(r#"{"result":"stop-after-drain-accepted","exited":true}"#);
+    assert!(
+        !contradictory.status.success(),
+        "Uninstall.cmd must reject contradictory stop-after-drain-accepted + exited:true"
+    );
+    let deferred = eval_stop_json(r#"{"result":"stop-after-drain-accepted","exited":false}"#);
+    assert_eq!(
+        deferred.status.code(),
+        Some(3),
+        "Uninstall.cmd must exit 3 on honest active-job deferral"
+    );
+    for allowed in [
+        r#"{"result":"stopped","exited":true}"#,
+        r#"{"result":"not-running","exited":true}"#,
+    ] {
+        let ok = eval_stop_json(allowed);
+        assert!(
+            ok.status.success() && String::from_utf8_lossy(&ok.stdout).contains("GUARD_PASSED"),
+            "Uninstall.cmd must accept valid stop-after-drain payload {allowed}: {}",
+            String::from_utf8_lossy(&ok.stderr)
+        );
+    }
+
     let _ = std::fs::remove_dir_all(&base);
 }
