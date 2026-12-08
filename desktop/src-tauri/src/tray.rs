@@ -428,7 +428,7 @@ fn menu_command(app: &AppHandle, mode: Option<UserMode>) -> Result<(), String> {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum IconState {
     Stopped,
     Listening,
@@ -538,53 +538,15 @@ fn epoch_ms() -> u64 {
         .unwrap_or_default()
 }
 
-#[cfg(test)]
-mod placement_tests {
-    use super::*;
-
-    #[test]
-    fn bottom_tray_keeps_the_near_edge_at_mixed_dpi() {
-        let placement = PopupPlacement::from_rects(
-            PhysicalPosition::new(-1200, 0),
-            PhysicalSize::new(1200, 800),
-            Rect {
-                position: PhysicalPosition::new(-75, 800).into(),
-                size: PhysicalSize::new(35, 45).into(),
-            },
-            2.0,
-        );
-        let (short, short_size) = placement.geometry(150.0);
-        let (long, long_size) = placement.geometry(320.0);
-        assert_eq!(
-            short.y + short_size.height as i32,
-            long.y + long_size.height as i32
-        );
-        assert_eq!(short.x, long.x);
-        assert_eq!(short.x + long_size.width as i32, 0);
-        assert_eq!(long_size.height, 640);
-    }
-
-    #[test]
-    fn top_tray_clamps_to_the_work_area() {
-        let placement = PopupPlacement::from_rects(
-            PhysicalPosition::new(0, 40),
-            PhysicalSize::new(280, 260),
-            Rect {
-                position: PhysicalPosition::new(200, 0).into(),
-                size: PhysicalSize::new(30, 40).into(),
-            },
-            1.0,
-        );
-        let (position, size) = placement.geometry(500.0);
-        assert_eq!(position, PhysicalPosition::new(0, 48));
-        assert_eq!(size, PhysicalSize::new(280, 252));
-    }
-}
-
 fn icon_state(row: &RunnerRecordView, service: Option<&InventoryStatus>) -> IconState {
+    // Authoritative RunnersStatus presentation wins over inventory when the
+    // control plane reports Unknown/Refused/Draining/Busy.
     match row.presentation_status {
         RunnerPresentationStatus::Draining => return IconState::Draining,
-        RunnerPresentationStatus::Refused => return IconState::Attention,
+        RunnerPresentationStatus::Refused | RunnerPresentationStatus::Unknown => {
+            return IconState::Attention;
+        }
+        RunnerPresentationStatus::Busy => return IconState::Busy,
         _ => {}
     }
     if let Some(service) =
@@ -645,4 +607,103 @@ fn mesh_icon(state: IconState) -> Image<'static> {
         }
     }
     Image::new_owned(rgba, SIZE as u32, SIZE as u32)
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use super::*;
+
+    #[test]
+    fn bottom_tray_keeps_the_near_edge_at_mixed_dpi() {
+        let placement = PopupPlacement::from_rects(
+            PhysicalPosition::new(-1200, 0),
+            PhysicalSize::new(1200, 800),
+            Rect {
+                position: PhysicalPosition::new(-75, 800).into(),
+                size: PhysicalSize::new(35, 45).into(),
+            },
+            2.0,
+        );
+        let (short, short_size) = placement.geometry(150.0);
+        let (long, long_size) = placement.geometry(320.0);
+        assert_eq!(
+            short.y + short_size.height as i32,
+            long.y + long_size.height as i32
+        );
+        assert_eq!(short.x, long.x);
+        assert_eq!(short.x + long_size.width as i32, 0);
+        assert_eq!(long_size.height, 640);
+    }
+
+    #[test]
+    fn top_tray_clamps_to_the_work_area() {
+        let placement = PopupPlacement::from_rects(
+            PhysicalPosition::new(0, 40),
+            PhysicalSize::new(280, 260),
+            Rect {
+                position: PhysicalPosition::new(200, 0).into(),
+                size: PhysicalSize::new(30, 40).into(),
+            },
+            1.0,
+        );
+        let (position, size) = placement.geometry(500.0);
+        assert_eq!(position, PhysicalPosition::new(0, 48));
+        assert_eq!(size, PhysicalSize::new(280, 252));
+    }
+
+    #[test]
+    fn icon_state_prefers_authoritative_status_over_stale_inventory() {
+        let stale_listening = InventoryStatus {
+            key: "runner-a".to_owned(),
+            lifecycle: DiscoveredLifecycle::Listening,
+            checked_at_unix_ms: epoch_ms(),
+            reason: None,
+            service_state: None,
+            resources: Vec::new(),
+        };
+        let make_row = |status: RunnerPresentationStatus| RunnerRecordView {
+            local_runner_key: "runner-a".to_owned(),
+            runner_id: 1,
+            expected_runner_name: "fixture".to_owned(),
+            desired_enabled: true,
+            enrollment_state: EnrollmentState::Enrolled,
+            managed_admission: true,
+            backend_kind: "windows-service".to_owned(),
+            presentation_status: status,
+            memory_samples: Vec::new(),
+            resource_samples: Vec::new(),
+            item_applied: None,
+            item_reason_code: None,
+            observation: None,
+        };
+
+        assert_eq!(
+            icon_state(
+                &make_row(RunnerPresentationStatus::Unknown),
+                Some(&stale_listening)
+            ),
+            IconState::Attention
+        );
+        assert_eq!(
+            icon_state(
+                &make_row(RunnerPresentationStatus::Refused),
+                Some(&stale_listening)
+            ),
+            IconState::Attention
+        );
+        assert_eq!(
+            icon_state(
+                &make_row(RunnerPresentationStatus::Draining),
+                Some(&stale_listening)
+            ),
+            IconState::Draining
+        );
+        assert_eq!(
+            icon_state(
+                &make_row(RunnerPresentationStatus::Busy),
+                Some(&stale_listening)
+            ),
+            IconState::Busy
+        );
+    }
 }

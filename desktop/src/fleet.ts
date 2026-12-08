@@ -8,16 +8,20 @@ export const fleetOrder: FleetBucket[] = ['listening', 'busy', 'draining', 'atte
 const priorities: FleetBucket[] = ['attention', 'draining', 'busy']
 
 export function fleetBucket(runner: Runner, service?: InventoryStatus): FleetBucket {
+  // Authoritative RunnersStatus wins over inventory when control readiness is
+  // Unknown/Refused/Draining, so a stale Listening inventory row cannot hide it.
   if (runner.presentation_status === 'DRAINING') return 'draining'
   if (runner.presentation_status === 'REFUSED') return 'attention'
+  if (runner.presentation_status === 'UNKNOWN') return 'attention'
+  if (runner.presentation_status === 'BUSY') return 'busy'
+  if (runner.presentation_status === 'ENABLED') return 'listening'
+  if (runner.presentation_status === 'STOPPED' && !runner.desired_enabled) return 'stopped'
   if (service) {
     if (service.lifecycle === 'listening') return 'listening'
     if (service.lifecycle === 'busy') return 'busy'
     return service.lifecycle === 'stopped' && !runner.desired_enabled ? 'stopped' : 'attention'
   }
-  if (runner.presentation_status === 'BUSY') return 'busy'
-  if (runner.presentation_status === 'ENABLED') return 'listening'
-  return runner.presentation_status === 'STOPPED' && !runner.desired_enabled ? 'stopped' : 'attention'
+  return 'attention'
 }
 
 export function fleetOverview(records: Runner[], services: InventoryStatus[], time: number) {
