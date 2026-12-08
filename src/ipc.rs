@@ -210,6 +210,105 @@ impl IpcClient {
             Err(IpcTransportError::UnsupportedPlatform)
         }
     }
+    /// Performs a single read-only probe of the local Agent pipe to identify
+    /// the current-user server executable image without sending any command.
+    /// Returns `Ok(None)` immediately when no pipe exists.
+    pub fn probe_server_image(&self) -> Result<Option<std::path::PathBuf>, IpcTransportError> {
+        #[cfg(windows)]
+        {
+            use std::{
+                ffi::OsString,
+                os::windows::{
+                    ffi::OsStringExt,
+                    io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle},
+                },
+                time::Instant,
+            };
+            use windows_sys::Win32::{
+                Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, INVALID_HANDLE_VALUE},
+                Storage::FileSystem::{
+                    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+                    OPEN_EXISTING,
+                },
+                System::{
+                    Pipes::{GetNamedPipeServerProcessId, WaitNamedPipeW},
+                    Threading::{
+                        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+                        PROCESS_QUERY_LIMITED_INFORMATION,
+                    },
+                },
+            };
+
+            let started = Instant::now();
+            let name = to_wide(&self.endpoint.pipe_name());
+            let handle = loop {
+                let remaining = self.timeout.saturating_sub(started.elapsed());
+                if remaining.is_zero() {
+                    return Err(IpcTransportError::Timeout);
+                }
+                let candidate = unsafe {
+                    CreateFileW(
+                        name.as_ptr(),
+                        FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+                        0,
+                        std::ptr::null(),
+                        OPEN_EXISTING,
+                        FILE_ATTRIBUTE_NORMAL,
+                        std::ptr::null_mut(),
+                    )
+                };
+                if candidate != INVALID_HANDLE_VALUE {
+                    break candidate;
+                }
+                let error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+                if error == ERROR_FILE_NOT_FOUND {
+                    return Ok(None);
+                }
+                if error == ERROR_PIPE_BUSY {
+                    let wait_millis = remaining.as_millis().min(50) as u32;
+                    let _ = unsafe { WaitNamedPipeW(name.as_ptr(), wait_millis) };
+                    continue;
+                }
+                return Err(IpcTransportError::Io(io::Error::from_raw_os_error(
+                    error as i32,
+                )));
+            };
+            let pipe = unsafe { std::fs::File::from_raw_handle(handle as RawHandle) };
+            let mut pid = 0;
+            if unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle() as _, &mut pid) } == 0 {
+                return Err(io::Error::last_os_error().into());
+            }
+            let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+            if process.is_null() {
+                return Err(io::Error::last_os_error().into());
+            }
+            let process = unsafe { OwnedHandle::from_raw_handle(process as RawHandle) };
+            if !process_matches_current_user(process.as_raw_handle() as _)? {
+                return Err(IpcTransportError::UnauthorizedClient);
+            }
+            let mut image_name = vec![0u16; 32_768];
+            let mut length = image_name.len() as u32;
+            if unsafe {
+                QueryFullProcessImageNameW(
+                    process.as_raw_handle() as _,
+                    PROCESS_NAME_WIN32,
+                    image_name.as_mut_ptr(),
+                    &mut length,
+                )
+            } == 0
+            {
+                return Err(io::Error::last_os_error().into());
+            }
+            let path =
+                std::path::PathBuf::from(OsString::from_wide(&image_name[..length as usize]));
+            Ok(Some(std::fs::canonicalize(path)?))
+        }
+        #[cfg(not(windows))]
+        {
+            Err(IpcTransportError::UnsupportedPlatform)
+        }
+    }
+
     /// Sends one voucher only to the verified Agent, on the same pipe used
     /// to obtain and check its build provenance.
     pub fn submit_owner_authorization(

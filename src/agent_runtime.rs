@@ -153,6 +153,10 @@ pub fn run_installed_agent(install_root: PathBuf) -> Result<(), AgentRunError> {
             "installed Agent is not the ledger-owned stable executable".to_owned(),
         ));
     }
+    let desktop_installed = installation
+        .active_desktop_path()
+        .map_err(|error| AgentRunError::Startup(error.to_string()))?
+        .is_some();
     let binding = installation
         .runtime_binding()
         .map_err(|error| AgentRunError::Startup(error.to_string()))?;
@@ -220,7 +224,7 @@ pub fn run_installed_agent(install_root: PathBuf) -> Result<(), AgentRunError> {
         ))),
     );
 
-    run_agent(
+    run_agent_internal(
         installation.agent_config_path(),
         state_root,
         observer,
@@ -228,6 +232,8 @@ pub fn run_installed_agent(install_root: PathBuf) -> Result<(), AgentRunError> {
         Some(authoritative_backend),
         false,
         binding.as_ref(),
+        Duration::from_secs(5),
+        desktop_installed,
     )
 }
 
@@ -996,6 +1002,40 @@ pub fn run_agent_with_shutdown_timeout(
     runtime_binding: Option<&crate::InstalledRuntimeBinding>,
     shutdown_timeout: Duration,
 ) -> Result<(), AgentRunError> {
+    let desktop_installed = !development_controls
+        && runtime_state_root
+            .parent()
+            .and_then(Path::parent)
+            .is_some_and(|root| {
+                let candidate = root.join("bin").join("runnermesh-desktop.exe");
+                candidate.is_file()
+                    && !crate::installation::is_reparse_point(&candidate).unwrap_or(true)
+            });
+    run_agent_internal(
+        config_path,
+        runtime_state_root,
+        observer,
+        reconciler,
+        multi_runner_backend,
+        development_controls,
+        runtime_binding,
+        shutdown_timeout,
+        desktop_installed,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_agent_internal(
+    config_path: PathBuf,
+    runtime_state_root: PathBuf,
+    observer: RuntimeObserver,
+    reconciler: RuntimeReconciler,
+    multi_runner_backend: Option<Arc<dyn MultiRunnerLifecycleBackend>>,
+    development_controls: bool,
+    runtime_binding: Option<&crate::InstalledRuntimeBinding>,
+    shutdown_timeout: Duration,
+    desktop_installed: bool,
+) -> Result<(), AgentRunError> {
     // Acquire the user-scoped authority guard before constructing a configured
     // core or performing any observation/reconciliation that could mutate the
     // remote admission selector.
@@ -1008,7 +1048,7 @@ pub fn run_agent_with_shutdown_timeout(
     let mut readiness =
         RuntimeReadiness::from_runner_home(runner_home.as_deref(), runner_control_configured);
     readiness.desktop_tray_external =
-        !development_controls && desktop_tray_selected(&runtime_state_root);
+        select_external_desktop_tray(development_controls, desktop_installed, &runtime_state_root);
     let readiness = Arc::new(readiness);
     let mut core = assemble_installed_core(config_path, observer, reconciler, multi_runner_backend)
         .map_err(AgentRunError::Startup)?;
@@ -1081,12 +1121,20 @@ pub fn run_agent_with_shutdown_timeout(
     finish_agent_session(session, result, shutdown_timeout)
 }
 
+fn select_external_desktop_tray(
+    development_controls: bool,
+    desktop_installed: bool,
+    root: &Path,
+) -> bool {
+    !development_controls && desktop_installed && desktop_tray_selected(root)
+}
+
 fn desktop_tray_selected(root: &Path) -> bool {
     use std::os::windows::fs::MetadataExt;
     use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
-    let path = root.join("desktop-tray.enabled");
-    let expected = b"runnermesh-tauri-tray-v1\n";
+    let path = root.join(crate::DESKTOP_TRAY_MARKER_FILE);
+    let expected = crate::DESKTOP_TRAY_MARKER_BYTES;
     fs::symlink_metadata(&path).is_ok_and(|metadata| {
         metadata.is_file()
             && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
@@ -2314,6 +2362,33 @@ mod tests {
             admission_control_doctor_status(AdmissionLifecycleState::Drained),
             DoctorStatus::Pass
         );
+    }
+
+    #[test]
+    fn external_desktop_tray_requires_installed_desktop_and_exact_marker() {
+        let root = std::env::temp_dir().join(format!(
+            "runnermesh-agent-tray-fallback-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        assert!(!super::select_external_desktop_tray(false, true, &root));
+
+        let marker = root.join(crate::DESKTOP_TRAY_MARKER_FILE);
+        std::fs::write(&marker, crate::DESKTOP_TRAY_MARKER_BYTES).unwrap();
+        assert!(super::select_external_desktop_tray(false, true, &root));
+        // Absent Desktop executable always falls back to Agent native tray.
+        assert!(!super::select_external_desktop_tray(false, false, &root));
+        // Development controls never enable external desktop tray.
+        assert!(!super::select_external_desktop_tray(true, true, &root));
+
+        // CRLF or foreign bytes fall back safely to Agent native tray.
+        std::fs::write(&marker, b"runnermesh-tauri-tray-v1\r\n").unwrap();
+        assert!(!super::select_external_desktop_tray(false, true, &root));
+
+        let _ = std::fs::remove_dir_all(root);
     }
 }
 

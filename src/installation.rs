@@ -30,6 +30,9 @@ const CONFIG_DIR: &str = "config";
 const STATE_DIR: &str = "state";
 const LOGS_DIR: &str = "logs";
 const STABLE_AGENT_ENTRY: &str = "runnermesh-agent.exe";
+const STABLE_DESKTOP_ENTRY: &str = "runnermesh-desktop.exe";
+pub const DESKTOP_TRAY_MARKER_FILE: &str = "desktop-tray.enabled";
+pub const DESKTOP_TRAY_MARKER_BYTES: &[u8] = b"runnermesh-tauri-tray-v1\n";
 const RUNTIME_BINDING_FILE: &str = "runtime-binding.json";
 #[cfg(windows)]
 const AGENT_CONFIG_FILE: &str = "agent.json";
@@ -65,13 +68,20 @@ impl Installation {
         self.root.join(BIN_DIR).join(STABLE_AGENT_ENTRY)
     }
 
+    pub fn stable_desktop_entry(&self) -> PathBuf {
+        self.root.join(BIN_DIR).join(STABLE_DESKTOP_ENTRY)
+    }
+
     pub(crate) fn state_dir(&self) -> PathBuf {
         self.root.join(STATE_DIR)
     }
 
-    #[cfg(windows)]
-    pub(crate) fn agent_state_dir(&self) -> PathBuf {
+    pub fn agent_state_dir(&self) -> PathBuf {
         self.state_dir().join("agent")
+    }
+
+    pub fn desktop_tray_marker_path(&self) -> PathBuf {
+        self.agent_state_dir().join(DESKTOP_TRAY_MARKER_FILE)
     }
 
     #[cfg(windows)]
@@ -220,6 +230,7 @@ impl Installation {
             staging_name: None,
             phase: InstallationTransactionPhase::Intent,
         };
+        self.ensure_activation_artifacts_known(&transaction)?;
         self.begin_transaction(&transaction)?;
         if let Err(error) = self.finish_transaction(&mut transaction) {
             if let Err(recovery) = self.recover_pending_transaction() {
@@ -269,6 +280,127 @@ impl Installation {
             return Err(InstallError::OwnershipDrift(path));
         }
         Ok(path)
+    }
+
+    /// Returns the active immutable Desktop executable when the active slot is
+    /// a paired package, or `None` for legacy three-member slots.
+    pub fn active_desktop_path(&self) -> Result<Option<PathBuf>, InstallError> {
+        let state = self.state()?;
+        let version = state
+            .active_version
+            .as_deref()
+            .ok_or(InstallError::NoActiveVersion)?;
+        self.active_desktop_path_without_state(&state, version)
+    }
+
+    /// Enables external Desktop tray mode for this installation root by
+    /// atomically writing the exact owned marker under `<install-root>/state/agent/desktop-tray.enabled`.
+    /// Requires the active immutable slot to include an owned `runnermesh-desktop.exe`.
+    pub fn enable_desktop_tray(&self) -> Result<bool, InstallError> {
+        self.assert_runtime_root_safe()?;
+        let owned_guards = self.guard_owned_directories()?;
+        owned_guards.verify()?;
+        let state = self.state()?;
+        let version = state
+            .active_version
+            .as_deref()
+            .ok_or(InstallError::NoActiveVersion)?;
+        if self
+            .active_desktop_path_without_state(&state, version)?
+            .is_none()
+        {
+            return Err(InstallError::DesktopNotInstalled);
+        }
+        let agent_state = self.agent_state_dir();
+        if agent_state.exists() {
+            if !agent_state.is_dir() || is_reparse_point(&agent_state)? {
+                return Err(InstallError::OwnershipDrift(agent_state));
+            }
+        } else {
+            owned_guards.verify()?;
+            fs::create_dir(&agent_state).map_err(InstallError::io)?;
+        }
+        let state_guards = guard_existing_directories(&agent_state)?;
+        state_guards.verify()?;
+        let marker = self.desktop_tray_marker_path();
+        if let Some(existing) = read_optional_owned_file(&marker)? {
+            if existing == DESKTOP_TRAY_MARKER_BYTES {
+                return Ok(false);
+            }
+            return Err(InstallError::OwnershipDrift(marker));
+        }
+        atomic_write(&marker, DESKTOP_TRAY_MARKER_BYTES).map_err(InstallError::io)?;
+        owned_guards.verify()?;
+        state_guards.verify()?;
+        if read_optional_owned_file(&marker)?.as_deref() != Some(DESKTOP_TRAY_MARKER_BYTES) {
+            return Err(InstallError::OwnershipDrift(marker));
+        }
+        Ok(true)
+    }
+
+    /// Removes only the exact owned `desktop-tray.enabled` marker under this
+    /// installation root, refusing reparse points or unexpected foreign bytes.
+    pub fn disable_desktop_tray(&self) -> Result<bool, InstallError> {
+        self.assert_runtime_root_safe()?;
+        let owned_guards = self.guard_owned_directories()?;
+        owned_guards.verify()?;
+        let _ = self.state()?;
+        self.remove_owned_desktop_tray_marker()
+    }
+
+    /// Reports whether the exact owned `desktop-tray.enabled` marker is present.
+    /// Reparse points or foreign marker bytes fail closed with `OwnershipDrift`.
+    pub fn is_desktop_tray_enabled(&self) -> Result<bool, InstallError> {
+        let agent_state = self.agent_state_dir();
+        if !agent_state.exists() {
+            return Ok(false);
+        }
+        if !agent_state.is_dir() || is_reparse_point(&agent_state)? {
+            return Err(InstallError::OwnershipDrift(agent_state));
+        }
+        let marker = self.desktop_tray_marker_path();
+        match read_optional_owned_file(&marker)? {
+            None => Ok(false),
+            Some(bytes) if bytes == DESKTOP_TRAY_MARKER_BYTES => Ok(true),
+            Some(_) => Err(InstallError::OwnershipDrift(marker)),
+        }
+    }
+
+    fn remove_owned_desktop_tray_marker(&self) -> Result<bool, InstallError> {
+        let agent_state = self.agent_state_dir();
+        if !agent_state.exists() {
+            return Ok(false);
+        }
+        if !agent_state.is_dir() || is_reparse_point(&agent_state)? {
+            return Err(InstallError::OwnershipDrift(agent_state));
+        }
+        let state_guards = guard_existing_directories(&agent_state)?;
+        state_guards.verify()?;
+        let marker = self.desktop_tray_marker_path();
+        if is_reparse_point(&marker)? {
+            return Err(InstallError::OwnershipDrift(marker));
+        }
+        #[cfg(windows)]
+        {
+            match delete_windows_file_if_exact(&marker, DESKTOP_TRAY_MARKER_BYTES)
+                .map_err(InstallError::io)?
+            {
+                AutostartChange::Changed => Ok(true),
+                AutostartChange::Unchanged => Ok(false),
+                AutostartChange::Drift => Err(InstallError::OwnershipDrift(marker)),
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let Some(bytes) = read_optional_owned_file(&marker)? else {
+                return Ok(false);
+            };
+            if bytes != DESKTOP_TRAY_MARKER_BYTES {
+                return Err(InstallError::OwnershipDrift(marker));
+            }
+            remove_owned_file(&marker)?;
+            Ok(true)
+        }
     }
 
     /// Reads the optional non-secret runtime binding from persistent config.
@@ -347,29 +479,108 @@ impl Installation {
     }
 
     /// Enables exactly the RunnerMesh named autostart value, and only when it
-    /// references the stable installed activation entry.
+    /// references the stable installed activation entry. When the active slot
+    /// includes owned Desktop and `desktop-tray.enabled` is present, also
+    /// enables the owned installed stable Desktop startup entry (`--start-in-tray`).
     pub fn enable_autostart(&self, backend: &impl AutostartBackend) -> Result<bool, InstallError> {
         self.assert_runtime_root_safe()?;
         let _ = self.active_agent_path()?;
         let expected = self.expected_autostart_entry();
-        if is_development_or_worktree_path(&self.stable_agent_entry()) {
+        if is_development_or_worktree_path(&self.stable_agent_entry())
+            || is_development_or_worktree_path(&self.stable_desktop_entry())
+        {
             return Err(InstallError::SourceRuntimeOverlap);
         }
-        match backend.install_exact(&expected).map_err(InstallError::io)? {
+        let agent_changed = match backend.install_exact(&expected).map_err(InstallError::io)? {
+            AutostartChange::Changed => true,
+            AutostartChange::Unchanged => false,
+            AutostartChange::Drift => return Err(InstallError::AutostartDrift),
+        };
+        let desktop_changed = self.sync_desktop_autostart_assuming_agent_enabled(backend)?;
+        Ok(agent_changed || desktop_changed)
+    }
+
+    /// Synchronizes the optional owned Desktop startup entry when Agent
+    /// autostart is already enabled (or removes owned Desktop startup when
+    /// Desktop tray is disabled or a legacy slot is active).
+    pub fn sync_desktop_autostart(
+        &self,
+        backend: &impl AutostartBackend,
+    ) -> Result<bool, InstallError> {
+        self.assert_runtime_root_safe()?;
+        let expected_agent = self.expected_autostart_entry();
+        let agent_enabled = match backend.read() {
+            Ok(Some(actual)) if actual == expected_agent => true,
+            Ok(Some(_)) => return Err(InstallError::AutostartDrift),
+            Ok(None) => false,
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                return Err(InstallError::AutostartDrift);
+            }
+            Err(error) => return Err(InstallError::io(error)),
+        };
+        if agent_enabled {
+            self.sync_desktop_autostart_assuming_agent_enabled(backend)
+        } else {
+            let expected_desktop = self.expected_desktop_autostart_entry();
+            match backend
+                .remove_desktop_exact(&expected_desktop)
+                .map_err(InstallError::io)?
+            {
+                AutostartChange::Changed => Ok(true),
+                AutostartChange::Unchanged => Ok(false),
+                AutostartChange::Drift => Err(InstallError::AutostartDrift),
+            }
+        }
+    }
+
+    fn sync_desktop_autostart_assuming_agent_enabled(
+        &self,
+        backend: &impl AutostartBackend,
+    ) -> Result<bool, InstallError> {
+        let expected_desktop = self.expected_desktop_autostart_entry();
+        let should_enable_desktop =
+            self.active_desktop_path()?.is_some() && self.is_desktop_tray_enabled()?;
+        let change = if should_enable_desktop {
+            if is_development_or_worktree_path(&self.stable_desktop_entry()) {
+                return Err(InstallError::SourceRuntimeOverlap);
+            }
+            backend
+                .install_desktop_exact(&expected_desktop)
+                .map_err(InstallError::io)?
+        } else {
+            backend
+                .remove_desktop_exact(&expected_desktop)
+                .map_err(InstallError::io)?
+        };
+        match change {
             AutostartChange::Changed => Ok(true),
             AutostartChange::Unchanged => Ok(false),
             AutostartChange::Drift => Err(InstallError::AutostartDrift),
         }
     }
 
-    /// Disables only the exact owned RunnerMesh value. A foreign value refuses.
+    /// Disables only the exact owned RunnerMesh Agent and optional Desktop
+    /// startup entries. A foreign value refuses.
     pub fn disable_autostart(&self, backend: &impl AutostartBackend) -> Result<bool, InstallError> {
-        let expected = self.expected_autostart_entry();
-        match backend.remove_exact(&expected).map_err(InstallError::io)? {
-            AutostartChange::Changed => Ok(true),
-            AutostartChange::Unchanged => Ok(false),
-            AutostartChange::Drift => Err(InstallError::AutostartDrift),
-        }
+        let expected_agent = self.expected_autostart_entry();
+        let expected_desktop = self.expected_desktop_autostart_entry();
+        let agent_changed = match backend
+            .remove_exact(&expected_agent)
+            .map_err(InstallError::io)?
+        {
+            AutostartChange::Changed => true,
+            AutostartChange::Unchanged => false,
+            AutostartChange::Drift => return Err(InstallError::AutostartDrift),
+        };
+        let desktop_changed = match backend
+            .remove_desktop_exact(&expected_desktop)
+            .map_err(InstallError::io)?
+        {
+            AutostartChange::Changed => true,
+            AutostartChange::Unchanged => false,
+            AutostartChange::Drift => return Err(InstallError::AutostartDrift),
+        };
+        Ok(agent_changed || desktop_changed)
     }
 
     /// Removes only ledger-verified runtime content, including an anchored
@@ -441,6 +652,16 @@ impl Installation {
         AutostartEntry {
             owner: AUTOSTART_OWNER.to_owned(),
             command: format!("\"{}\"", self.stable_agent_entry().display()),
+        }
+    }
+
+    pub fn expected_desktop_autostart_entry(&self) -> AutostartEntry {
+        AutostartEntry {
+            owner: AUTOSTART_OWNER.to_owned(),
+            command: format!(
+                "\"{}\" --start-in-tray",
+                self.stable_desktop_entry().display()
+            ),
         }
     }
 
@@ -656,6 +877,10 @@ impl Installation {
                 fs::remove_dir(&directory).map_err(InstallError::io)?;
             }
         }
+        let agent_state = self.agent_state_dir();
+        if agent_state.exists() && !is_reparse_point(&agent_state)? && is_empty_dir(&agent_state)? {
+            fs::remove_dir(&agent_state).map_err(InstallError::io)?;
+        }
 
         let state_entries = fs::read_dir(self.state_dir())
             .map_err(InstallError::io)?
@@ -775,11 +1000,16 @@ impl Installation {
             &quarantine.bin,
             &transaction.state,
         )?;
-        if let Some((current, _)) = activation_artifacts(&transaction.state)? {
-            quarantine_file(&self.root.join(CURRENT_FILE), &quarantine.current, &current)?;
+        if let Some(artifacts) = activation_artifacts(&transaction.state)? {
+            quarantine_file(
+                &self.root.join(CURRENT_FILE),
+                &quarantine.current,
+                &artifacts.current_bytes,
+            )?;
         } else if self.root.join(CURRENT_FILE).exists() || quarantine.current.exists() {
             return Err(InstallError::OwnershipDrift(self.root.join(CURRENT_FILE)));
         }
+        quarantine_desktop_tray_marker(self, &quarantine.desktop_tray_marker)?;
         quarantine_runtime_binding(self, transaction, &quarantine.binding)?;
         quarantine_file(
             &self.root.join(LEDGER_FILE),
@@ -802,7 +1032,12 @@ impl Installation {
                 fs::remove_dir_all(&directory).map_err(InstallError::io)?;
             }
         }
-        for file in [quarantine.current, quarantine.binding, quarantine.ledger] {
+        for file in [
+            quarantine.current,
+            quarantine.desktop_tray_marker,
+            quarantine.binding,
+            quarantine.ledger,
+        ] {
             remove_owned_file(&file)?;
         }
         Ok(())
@@ -900,8 +1135,10 @@ impl Installation {
         let desired = activation_artifacts(&transaction.desired)?;
         let path = self.root.join(CURRENT_FILE);
         {
-            let previous_bytes = previous.as_ref().map(|value| value.0.as_slice());
-            let desired_bytes = desired.as_ref().map(|value| value.0.as_slice());
+            let previous_bytes = previous
+                .as_ref()
+                .map(|value| value.current_bytes.as_slice());
+            let desired_bytes = desired.as_ref().map(|value| value.current_bytes.as_slice());
             if is_reparse_point(&path)? {
                 return Err(InstallError::OwnershipDrift(path.clone()));
             }
@@ -929,13 +1166,39 @@ impl Installation {
         };
         let known = match observed.as_deref() {
             Some(digest) => {
-                previous.as_ref().map(|value| value.1.as_str()) == Some(digest)
-                    || desired.as_ref().map(|value| value.1.as_str()) == Some(digest)
+                previous.as_ref().map(|value| value.agent_digest.as_str()) == Some(digest)
+                    || desired.as_ref().map(|value| value.agent_digest.as_str()) == Some(digest)
             }
             None => previous.is_none() || desired.is_none(),
         };
         if !known {
             return Err(InstallError::OwnershipDrift(path));
+        }
+
+        let desktop_path = self.stable_desktop_entry();
+        if is_reparse_point(&desktop_path)? {
+            return Err(InstallError::OwnershipDrift(desktop_path));
+        }
+        let observed_desktop = match fs::read(&desktop_path) {
+            Ok(bytes) => Some(sha256_bytes(&bytes)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(InstallError::io(error)),
+        };
+        let previous_desktop = previous
+            .as_ref()
+            .and_then(|value| value.desktop_digest.as_deref());
+        let desired_desktop = desired
+            .as_ref()
+            .and_then(|value| value.desktop_digest.as_deref());
+        let desktop_known = observed_desktop.as_deref() == previous_desktop
+            || observed_desktop.as_deref() == desired_desktop;
+        if !desktop_known {
+            return Err(InstallError::OwnershipDrift(desktop_path));
+        }
+        if desired_desktop.is_none() {
+            // Rolling back or switching to a legacy slot removes only an owned
+            // desktop-tray marker; fail closed before mutating ledger if foreign.
+            let _ = self.is_desktop_tray_enabled()?;
         }
         Ok(())
     }
@@ -1059,10 +1322,7 @@ impl Installation {
         if directory_names(&self.versions_dir())? != expected {
             return Err(InstallError::OwnershipDrift(self.versions_dir()));
         }
-        let bin_expected = match &state.active_version {
-            Some(_) => BTreeSet::from([STABLE_AGENT_ENTRY.to_owned()]),
-            None => BTreeSet::new(),
-        };
+        let bin_expected = expected_bin_files(state);
         if file_names(&self.root.join(BIN_DIR))? != bin_expected {
             return Err(InstallError::OwnershipDrift(self.root.join(BIN_DIR)));
         }
@@ -1095,7 +1355,19 @@ impl Installation {
                 {
                     return Err(InstallError::OwnershipDrift(stable));
                 }
-                self.active_agent_path_without_state(version).map(|_| ())
+                self.active_agent_path_without_state(version)?;
+                if let Some(expected_desktop_digest) = active_desktop_digest(state, version)? {
+                    let stable_desktop = self.stable_desktop_entry();
+                    if !stable_desktop.is_file()
+                        || is_reparse_point(&stable_desktop)?
+                        || sha256_file(&stable_desktop).map_err(InstallError::io)?
+                            != expected_desktop_digest
+                    {
+                        return Err(InstallError::OwnershipDrift(stable_desktop));
+                    }
+                    let _ = self.active_desktop_path_without_state(state, version)?;
+                }
+                Ok(())
             }
         }?;
         match state.runtime_binding_sha256.as_deref() {
@@ -1123,6 +1395,21 @@ impl Installation {
         Ok(path)
     }
 
+    fn active_desktop_path_without_state(
+        &self,
+        state: &InstallationState,
+        version: &str,
+    ) -> Result<Option<PathBuf>, InstallError> {
+        if active_desktop_digest(state, version)?.is_none() {
+            return Ok(None);
+        }
+        let path = self.versions_dir().join(version).join(STABLE_DESKTOP_ENTRY);
+        if !path.is_file() || is_reparse_point(&path)? {
+            return Err(InstallError::OwnershipDrift(path));
+        }
+        Ok(Some(path))
+    }
+
     fn write_activation(&self, state: &InstallationState) -> Result<(), InstallError> {
         let version = state
             .active_version
@@ -1139,7 +1426,15 @@ impl Installation {
         .map_err(InstallError::io)?;
         let active_agent = self.active_agent_path_without_state(version)?;
         let bytes = fs::read(active_agent).map_err(InstallError::io)?;
-        atomic_write(&self.stable_agent_entry(), &bytes).map_err(InstallError::io)
+        atomic_write(&self.stable_agent_entry(), &bytes).map_err(InstallError::io)?;
+        if let Some(active_desktop) = self.active_desktop_path_without_state(state, version)? {
+            let desktop_bytes = fs::read(active_desktop).map_err(InstallError::io)?;
+            atomic_write(&self.stable_desktop_entry(), &desktop_bytes).map_err(InstallError::io)?;
+        } else {
+            remove_owned_file(&self.stable_desktop_entry())?;
+            let _ = self.remove_owned_desktop_tray_marker()?;
+        }
+        Ok(())
     }
 
     fn write_state(&self, state: &InstallationState) -> Result<(), InstallError> {
@@ -1272,6 +1567,7 @@ struct UninstallQuarantinePaths {
     versions: PathBuf,
     bin: PathBuf,
     current: PathBuf,
+    desktop_tray_marker: PathBuf,
     binding: PathBuf,
     ledger: PathBuf,
 }
@@ -1303,6 +1599,18 @@ pub trait AutostartBackend {
     fn read(&self) -> io::Result<Option<AutostartEntry>>;
     fn install_exact(&self, entry: &AutostartEntry) -> io::Result<AutostartChange>;
     fn remove_exact(&self, expected: &AutostartEntry) -> io::Result<AutostartChange>;
+
+    fn read_desktop(&self) -> io::Result<Option<AutostartEntry>> {
+        Ok(None)
+    }
+
+    fn install_desktop_exact(&self, _entry: &AutostartEntry) -> io::Result<AutostartChange> {
+        Ok(AutostartChange::Unchanged)
+    }
+
+    fn remove_desktop_exact(&self, _expected: &AutostartEntry) -> io::Result<AutostartChange> {
+        Ok(AutostartChange::Unchanged)
+    }
 }
 
 /// JSON-backed named-value store used solely for deterministic sandbox tests.
@@ -1345,12 +1653,16 @@ impl SandboxAutostartBackend {
     }
 }
 
-impl AutostartBackend for SandboxAutostartBackend {
-    fn read(&self) -> io::Result<Option<AutostartEntry>> {
-        Ok(self.load()?.remove(&self.value_name))
+impl SandboxAutostartBackend {
+    fn desktop_value_name(&self) -> String {
+        format!("{}Desktop", self.value_name)
     }
 
-    fn install_exact(&self, entry: &AutostartEntry) -> io::Result<AutostartChange> {
+    fn install_named_exact(
+        &self,
+        key: &str,
+        entry: &AutostartEntry,
+    ) -> io::Result<AutostartChange> {
         if entry.owner != AUTOSTART_OWNER {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -1361,29 +1673,59 @@ impl AutostartBackend for SandboxAutostartBackend {
             .lock()
             .map_err(|_| io::Error::other("autostart lock poisoned"))?;
         let mut entries = self.load()?;
-        match entries.get(&self.value_name) {
+        match entries.get(key) {
             Some(actual) if actual == entry => return Ok(AutostartChange::Unchanged),
             Some(_) => return Ok(AutostartChange::Drift),
             None => {}
         }
-        entries.insert(self.value_name.clone(), entry.clone());
+        entries.insert(key.to_owned(), entry.clone());
         self.store(&entries)?;
         Ok(AutostartChange::Changed)
     }
 
-    fn remove_exact(&self, expected: &AutostartEntry) -> io::Result<AutostartChange> {
+    fn remove_named_exact(
+        &self,
+        key: &str,
+        expected: &AutostartEntry,
+    ) -> io::Result<AutostartChange> {
         let _guard = SANDBOX_AUTOSTART_LOCK
             .lock()
             .map_err(|_| io::Error::other("autostart lock poisoned"))?;
         let mut entries = self.load()?;
-        match entries.get(&self.value_name) {
+        match entries.get(key) {
             None => return Ok(AutostartChange::Unchanged),
             Some(actual) if actual != expected => return Ok(AutostartChange::Drift),
             Some(_) => {}
         }
-        entries.remove(&self.value_name);
+        entries.remove(key);
         self.store(&entries)?;
         Ok(AutostartChange::Changed)
+    }
+}
+
+impl AutostartBackend for SandboxAutostartBackend {
+    fn read(&self) -> io::Result<Option<AutostartEntry>> {
+        Ok(self.load()?.remove(&self.value_name))
+    }
+
+    fn install_exact(&self, entry: &AutostartEntry) -> io::Result<AutostartChange> {
+        self.install_named_exact(&self.value_name, entry)
+    }
+
+    fn remove_exact(&self, expected: &AutostartEntry) -> io::Result<AutostartChange> {
+        self.remove_named_exact(&self.value_name, expected)
+    }
+
+    fn read_desktop(&self) -> io::Result<Option<AutostartEntry>> {
+        Ok(self.load()?.remove(&self.desktop_value_name()))
+    }
+
+    fn install_desktop_exact(&self, entry: &AutostartEntry) -> io::Result<AutostartChange> {
+        self.install_named_exact(&self.desktop_value_name(), entry)
+    }
+
+    fn remove_desktop_exact(&self, expected: &AutostartEntry) -> io::Result<AutostartChange> {
+        self.remove_named_exact(&self.desktop_value_name(), expected)
     }
 }
 
@@ -1451,10 +1793,17 @@ impl WindowsUserStartupBackend {
         &self.path
     }
 
-    fn validate_path(&self) -> io::Result<()> {
-        validate_explicit_path(&self.path)
+    pub fn desktop_path(&self) -> PathBuf {
+        self.path
+            .parent()
+            .map(|parent| parent.join("RunnerMeshDesktop.vbs"))
+            .unwrap_or_else(|| PathBuf::from("RunnerMeshDesktop.vbs"))
+    }
+
+    fn validate_entry_path(path: &Path) -> io::Result<()> {
+        validate_explicit_path(path)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-        let parent = self.path.parent().ok_or_else(|| {
+        let parent = path.parent().ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "startup path has no parent")
         })?;
         if !parent.is_dir() || is_reparse_point(parent).map_err(io::Error::other)? {
@@ -1465,6 +1814,10 @@ impl WindowsUserStartupBackend {
         }
         Ok(())
     }
+
+    fn validate_path(&self) -> io::Result<()> {
+        Self::validate_entry_path(&self.path)
+    }
 }
 
 #[cfg(windows)]
@@ -1474,7 +1827,7 @@ impl AutostartBackend for WindowsUserStartupBackend {
             .lock
             .lock()
             .map_err(|_| io::Error::other("autostart lock poisoned"))?;
-        self.read_unlocked()
+        Self::read_unlocked_at(&self.path)
     }
 
     fn install_exact(&self, entry: &AutostartEntry) -> io::Result<AutostartChange> {
@@ -1482,14 +1835,73 @@ impl AutostartBackend for WindowsUserStartupBackend {
             .lock
             .lock()
             .map_err(|_| io::Error::other("autostart lock poisoned"))?;
-        self.validate_path()?;
-        let directory_guards = guard_existing_directories(&self.path)
+        Self::install_exact_at(&self.path, ".RunnerMesh", entry)
+    }
+
+    fn remove_exact(&self, expected: &AutostartEntry) -> io::Result<AutostartChange> {
+        let _guard = self
+            .lock
+            .lock()
+            .map_err(|_| io::Error::other("autostart lock poisoned"))?;
+        Self::remove_exact_at(&self.path, expected)
+    }
+
+    fn read_desktop(&self) -> io::Result<Option<AutostartEntry>> {
+        let _guard = self
+            .lock
+            .lock()
+            .map_err(|_| io::Error::other("autostart lock poisoned"))?;
+        Self::read_unlocked_at(&self.desktop_path())
+    }
+
+    fn install_desktop_exact(&self, entry: &AutostartEntry) -> io::Result<AutostartChange> {
+        let _guard = self
+            .lock
+            .lock()
+            .map_err(|_| io::Error::other("autostart lock poisoned"))?;
+        Self::install_exact_at(&self.desktop_path(), ".RunnerMeshDesktop", entry)
+    }
+
+    fn remove_desktop_exact(&self, expected: &AutostartEntry) -> io::Result<AutostartChange> {
+        let _guard = self
+            .lock
+            .lock()
+            .map_err(|_| io::Error::other("autostart lock poisoned"))?;
+        Self::remove_exact_at(&self.desktop_path(), expected)
+    }
+}
+
+#[cfg(windows)]
+impl WindowsUserStartupBackend {
+    fn read_unlocked_at(path: &Path) -> io::Result<Option<AutostartEntry>> {
+        Self::validate_entry_path(path)?;
+        let bytes = match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if bytes.len() > 32 * 1024 || is_reparse_point(path).map_err(io::Error::other)? {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "startup entry is foreign or unsafe",
+            ));
+        }
+        parse_windows_startup_entry(&bytes).map(Some)
+    }
+
+    fn install_exact_at(
+        path: &Path,
+        staging_prefix: &str,
+        entry: &AutostartEntry,
+    ) -> io::Result<AutostartChange> {
+        Self::validate_entry_path(path)?;
+        let directory_guards = guard_existing_directories(path)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         directory_guards
             .verify()
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         let bytes = windows_startup_entry_bytes(entry)?;
-        match self.read_unlocked() {
+        match Self::read_unlocked_at(path) {
             Ok(Some(actual)) if actual == *entry => return Ok(AutostartChange::Unchanged),
             Ok(Some(_)) => return Ok(AutostartChange::Drift),
             Ok(None) => {}
@@ -1498,10 +1910,10 @@ impl AutostartBackend for WindowsUserStartupBackend {
             }
             Err(error) => return Err(error),
         }
-        let parent = self.path.parent().ok_or_else(|| {
+        let parent = path.parent().ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "startup path has no parent")
         })?;
-        let staging = parent.join(format!(".RunnerMesh.{:032x}.tmp", unique_suffix()));
+        let staging = parent.join(format!("{staging_prefix}.{:032x}.tmp", unique_suffix()));
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -1515,14 +1927,14 @@ impl AutostartBackend for WindowsUserStartupBackend {
         directory_guards
             .verify()
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-        match fs::rename(&staging, &self.path) {
-            Ok(()) => match self.read_unlocked()? {
+        match fs::rename(&staging, path) {
+            Ok(()) => match Self::read_unlocked_at(path)? {
                 Some(actual) if actual == *entry => Ok(AutostartChange::Changed),
                 _ => Ok(AutostartChange::Drift),
             },
             Err(error) => {
                 let _ = fs::remove_file(&staging);
-                match self.read_unlocked() {
+                match Self::read_unlocked_at(path) {
                     Ok(Some(actual)) if actual == *entry => Ok(AutostartChange::Unchanged),
                     Ok(Some(_)) => Ok(AutostartChange::Drift),
                     Ok(None) => Err(error),
@@ -1535,37 +1947,14 @@ impl AutostartBackend for WindowsUserStartupBackend {
         }
     }
 
-    fn remove_exact(&self, expected: &AutostartEntry) -> io::Result<AutostartChange> {
-        let _guard = self
-            .lock
-            .lock()
-            .map_err(|_| io::Error::other("autostart lock poisoned"))?;
-        self.validate_path()?;
-        let directory_guards = guard_existing_directories(&self.path)
+    fn remove_exact_at(path: &Path, expected: &AutostartEntry) -> io::Result<AutostartChange> {
+        Self::validate_entry_path(path)?;
+        let directory_guards = guard_existing_directories(path)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         directory_guards
             .verify()
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-        delete_windows_startup_file_if_exact(&self.path, &windows_startup_entry_bytes(expected)?)
-    }
-}
-
-#[cfg(windows)]
-impl WindowsUserStartupBackend {
-    fn read_unlocked(&self) -> io::Result<Option<AutostartEntry>> {
-        self.validate_path()?;
-        let bytes = match fs::read(&self.path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        if bytes.len() > 32 * 1024 || is_reparse_point(&self.path).map_err(io::Error::other)? {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "startup entry is foreign or unsafe",
-            ));
-        }
-        parse_windows_startup_entry(&bytes).map(Some)
+        delete_windows_file_if_exact(path, &windows_startup_entry_bytes(expected)?)
     }
 }
 
@@ -1613,10 +2002,7 @@ fn parse_windows_startup_entry(bytes: &[u8]) -> io::Result<AutostartEntry> {
 }
 
 #[cfg(windows)]
-fn delete_windows_startup_file_if_exact(
-    path: &Path,
-    expected: &[u8],
-) -> io::Result<AutostartChange> {
+fn delete_windows_file_if_exact(path: &Path, expected: &[u8]) -> io::Result<AutostartChange> {
     use std::{
         os::windows::{
             ffi::OsStrExt,
@@ -1708,6 +2094,7 @@ pub enum InstallError {
     PayloadManifestMismatch,
     DamagedRuntimeBinding,
     RuntimeBindingDrift,
+    DesktopNotInstalled,
     RecoveryFailed(String),
 }
 
@@ -1762,6 +2149,9 @@ impl fmt::Display for InstallError {
             }
             Self::RuntimeBindingDrift => {
                 formatter.write_str("installed runtime binding differs from the accepted binding")
+            }
+            Self::DesktopNotInstalled => {
+                formatter.write_str("active installation slot does not include RunnerMesh Desktop")
             }
             Self::RecoveryFailed(error) => {
                 write!(formatter, "installation recovery failed: {error}")
@@ -1893,12 +2283,33 @@ fn uninstall_quarantine_paths(
         current: installation
             .state_dir()
             .join(format!("{prefix}-current.json")),
+        desktop_tray_marker: installation
+            .state_dir()
+            .join(format!("{prefix}-desktop-tray.enabled")),
         binding: installation
             .state_dir()
             .join(format!("{prefix}-runtime-binding.json")),
         ledger: installation
             .state_dir()
             .join(format!("{prefix}-ledger.json")),
+    }
+}
+
+fn quarantine_desktop_tray_marker(
+    installation: &Installation,
+    destination: &Path,
+) -> Result<(), InstallError> {
+    let source = installation.desktop_tray_marker_path();
+    let agent_state = installation.agent_state_dir();
+    if agent_state.exists() && (!agent_state.is_dir() || is_reparse_point(&agent_state)?) {
+        return Err(InstallError::OwnershipDrift(agent_state));
+    }
+    match (source.exists(), destination.exists()) {
+        (false, false) => Ok(()),
+        (true, true) => Err(InstallError::OwnershipDrift(destination.to_path_buf())),
+        (true, false) | (false, true) => {
+            quarantine_file(&source, destination, DESKTOP_TRAY_MARKER_BYTES)
+        }
     }
 }
 
@@ -1981,11 +2392,7 @@ fn verify_bin_root(root: &Path, state: &InstallationState) -> Result<(), Install
     if !root.is_dir() || is_reparse_point(root)? {
         return Err(InstallError::OwnershipDrift(root.to_path_buf()));
     }
-    let expected_files = if state.active_version.is_some() {
-        BTreeSet::from([STABLE_AGENT_ENTRY.to_owned()])
-    } else {
-        BTreeSet::new()
-    };
+    let expected_files = expected_bin_files(state);
     if file_names(root)? != expected_files {
         return Err(InstallError::OwnershipDrift(root.to_path_buf()));
     }
@@ -1997,6 +2404,16 @@ fn verify_bin_root(root: &Path, state: &InstallationState) -> Result<(), Install
                 != active_agent_digest(state, active)?
         {
             return Err(InstallError::OwnershipDrift(stable));
+        }
+        if let Some(expected_desktop_digest) = active_desktop_digest(state, active)? {
+            let stable_desktop = root.join(STABLE_DESKTOP_ENTRY);
+            if !stable_desktop.is_file()
+                || is_reparse_point(&stable_desktop)?
+                || sha256_file(&stable_desktop).map_err(InstallError::io)?
+                    != expected_desktop_digest
+            {
+                return Err(InstallError::OwnershipDrift(stable_desktop));
+            }
         }
     }
     Ok(())
@@ -2213,6 +2630,21 @@ pub(crate) fn sha256_bytes(bytes: &[u8]) -> String {
     format!("{:x}", hasher.finalize())
 }
 
+fn expected_bin_files(state: &InstallationState) -> BTreeSet<String> {
+    let Some(active) = state.active_version.as_deref() else {
+        return BTreeSet::new();
+    };
+    let mut expected = BTreeSet::from([STABLE_AGENT_ENTRY.to_owned()]);
+    if state
+        .versions
+        .get(active)
+        .is_some_and(|manifest| manifest.files.contains_key(STABLE_DESKTOP_ENTRY))
+    {
+        expected.insert(STABLE_DESKTOP_ENTRY.to_owned());
+    }
+    expected
+}
+
 fn active_agent_digest(state: &InstallationState, version: &str) -> Result<String, InstallError> {
     state
         .versions
@@ -2224,9 +2656,25 @@ fn active_agent_digest(state: &InstallationState, version: &str) -> Result<Strin
         })
 }
 
+fn active_desktop_digest(
+    state: &InstallationState,
+    version: &str,
+) -> Result<Option<String>, InstallError> {
+    let manifest = state.versions.get(version).ok_or_else(|| {
+        InstallError::DamagedMetadata("active version is absent from ledger".to_owned())
+    })?;
+    Ok(manifest.files.get(STABLE_DESKTOP_ENTRY).cloned())
+}
+
+struct ActivationArtifacts {
+    current_bytes: Vec<u8>,
+    agent_digest: String,
+    desktop_digest: Option<String>,
+}
+
 fn activation_artifacts(
     state: &InstallationState,
-) -> Result<Option<(Vec<u8>, String)>, InstallError> {
+) -> Result<Option<ActivationArtifacts>, InstallError> {
     let Some(version) = state.active_version.as_deref() else {
         return Ok(None);
     };
@@ -2236,11 +2684,15 @@ fn activation_artifacts(
             "active version is absent from ledger".to_owned(),
         ));
     }
-    let current = serde_json::to_vec_pretty(&ActiveVersion {
+    let current_bytes = serde_json::to_vec_pretty(&ActiveVersion {
         version: version.to_owned(),
     })
     .map_err(|error| InstallError::DamagedMetadata(error.to_string()))?;
-    Ok(Some((current, active_agent_digest(state, version)?)))
+    Ok(Some(ActivationArtifacts {
+        current_bytes,
+        agent_digest: active_agent_digest(state, version)?,
+        desktop_digest: active_desktop_digest(state, version)?,
+    }))
 }
 
 /// Persist a complete replacement without deleting the destination first.
@@ -3051,5 +3503,276 @@ mod tests {
             git_install.enable_autostart(&backend),
             Err(InstallError::SourceRuntimeOverlap)
         );
+    }
+
+    fn paired_payload(root: &Path, name: &str) -> PathBuf {
+        let dir = payload(root, name);
+        fs::write(
+            dir.join("runnermesh-desktop.exe"),
+            format!("desktop-{name}"),
+        )
+        .unwrap();
+        dir
+    }
+
+    #[test]
+    fn paired_slot_activation_tracks_stable_desktop_and_legacy_rollback_cleans_only_owned_files() {
+        let base = root("paired-lifecycle");
+        let install = Installation::new(base.join("installed"));
+        let legacy = payload(&base, "rc2");
+        let paired = paired_payload(&base, "rc3");
+
+        assert!(install.install("0.2.0-rc.2", &legacy).unwrap().activated);
+        assert!(!install.stable_desktop_entry().exists());
+        assert_eq!(install.active_desktop_path().unwrap(), None);
+        assert_eq!(
+            install.enable_desktop_tray(),
+            Err(InstallError::DesktopNotInstalled)
+        );
+
+        assert!(!install.install("0.2.0-rc.3", &paired).unwrap().activated);
+        assert!(!install.stable_desktop_entry().exists());
+
+        install.select_active("0.2.0-rc.3").unwrap();
+        assert_eq!(
+            fs::read(install.stable_desktop_entry()).unwrap(),
+            b"desktop-rc3"
+        );
+        assert_eq!(
+            install.active_desktop_path().unwrap(),
+            Some(
+                install
+                    .versions_dir()
+                    .join("0.2.0-rc.3")
+                    .join("runnermesh-desktop.exe")
+            )
+        );
+
+        assert!(install.enable_desktop_tray().unwrap());
+        assert!(!install.enable_desktop_tray().unwrap());
+        assert_eq!(
+            fs::read(install.desktop_tray_marker_path()).unwrap(),
+            super::DESKTOP_TRAY_MARKER_BYTES
+        );
+        assert!(install.is_desktop_tray_enabled().unwrap());
+
+        let unrelated = install.agent_state_dir().join("keep-user-state.json");
+        fs::write(&unrelated, b"{\"keep\":true}").unwrap();
+
+        // Rollback to legacy slot removes ONLY owned bin/runnermesh-desktop.exe
+        // and owned desktop-tray.enabled, preserving unrelated state files.
+        install.select_active("0.2.0-rc.2").unwrap();
+        assert!(!install.stable_desktop_entry().exists());
+        assert!(!install.desktop_tray_marker_path().exists());
+        assert!(!install.is_desktop_tray_enabled().unwrap());
+        assert_eq!(fs::read(&unrelated).unwrap(), b"{\"keep\":true}");
+        assert_eq!(
+            fs::read(install.stable_agent_entry()).unwrap(),
+            b"agent-rc2"
+        );
+
+        // Switch back to paired, enable tray, then uninstall cleanly removing
+        // owned Desktop binary + marker while preserving unrelated file.
+        install.select_active("0.2.0-rc.3").unwrap();
+        assert!(install.enable_desktop_tray().unwrap());
+        let startup = SandboxAutostartBackend::new(base.join("autostart.json"));
+        let receipt = install.uninstall(&startup).unwrap();
+        assert_eq!(receipt.removed_versions, 2);
+        assert!(receipt.foreign_content_preserved);
+        assert!(!install.desktop_tray_marker_path().exists());
+        assert!(!install.stable_desktop_entry().exists());
+        assert_eq!(fs::read(&unrelated).unwrap(), b"{\"keep\":true}");
+    }
+
+    #[test]
+    fn foreign_desktop_binary_and_foreign_tray_marker_refuse_with_ownership_drift() {
+        let base = root("paired-drift");
+        let install = Installation::new(base.join("installed"));
+        let legacy = payload(&base, "rc2");
+        let paired = paired_payload(&base, "rc3");
+        install.install("0.2.0-rc.2", &legacy).unwrap();
+        install.install("0.2.0-rc.3", &paired).unwrap();
+        install.select_active("0.2.0-rc.3").unwrap();
+
+        // Tampered bin/runnermesh-desktop.exe fails verification & rollback.
+        fs::write(install.stable_desktop_entry(), b"foreign-desktop").unwrap();
+        assert!(matches!(
+            install.state(),
+            Err(InstallError::OwnershipDrift(_))
+        ));
+        assert!(matches!(
+            install.select_active("0.2.0-rc.2"),
+            Err(InstallError::OwnershipDrift(_))
+        ));
+        assert_eq!(
+            fs::read(install.stable_desktop_entry()).unwrap(),
+            b"foreign-desktop"
+        );
+
+        // Restore owned desktop binary, then plant foreign desktop-tray.enabled.
+        fs::write(install.stable_desktop_entry(), b"desktop-rc3").unwrap();
+        fs::create_dir_all(install.agent_state_dir()).unwrap();
+        fs::write(install.desktop_tray_marker_path(), b"foreign-marker\r\n").unwrap();
+        assert!(matches!(
+            install.enable_desktop_tray(),
+            Err(InstallError::OwnershipDrift(_))
+        ));
+        assert!(matches!(
+            install.disable_desktop_tray(),
+            Err(InstallError::OwnershipDrift(_))
+        ));
+        assert!(matches!(
+            install.select_active("0.2.0-rc.2"),
+            Err(InstallError::OwnershipDrift(_))
+        ));
+        assert!(matches!(
+            install.uninstall(&SandboxAutostartBackend::new(base.join("auto.json"))),
+            Err(InstallError::OwnershipDrift(_))
+        ));
+        assert_eq!(
+            fs::read(install.desktop_tray_marker_path()).unwrap(),
+            b"foreign-marker\r\n"
+        );
+    }
+
+    #[test]
+    fn interrupted_paired_activation_and_legacy_rollback_reconcile_deterministically() {
+        let base = root("paired-recovery");
+        let install = Installation::new(base.join("installed"));
+        install
+            .install("0.2.0-rc.2", &payload(&base, "rc2"))
+            .unwrap();
+        install
+            .install("0.2.0-rc.3", &paired_payload(&base, "rc3"))
+            .unwrap();
+
+        let previous = install.state().unwrap();
+        let mut desired = previous.clone();
+        desired.active_version = Some("0.2.0-rc.3".to_owned());
+        let tx = InstallationTransaction {
+            schema_version: INSTALL_TRANSACTION_SCHEMA_VERSION,
+            previous: previous.clone(),
+            desired: desired.clone(),
+            staging_name: None,
+            phase: InstallationTransactionPhase::Intent,
+        };
+        install.begin_transaction(&tx).unwrap();
+        install.write_state(&desired).unwrap();
+        // Simulate crash before bin/runnermesh-desktop.exe was written.
+        assert_eq!(
+            install.state().unwrap().active_version.as_deref(),
+            Some("0.2.0-rc.3")
+        );
+        assert_eq!(
+            fs::read(install.stable_desktop_entry()).unwrap(),
+            b"desktop-rc3"
+        );
+
+        install.enable_desktop_tray().unwrap();
+        let previous = install.state().unwrap();
+        let mut rollback = previous.clone();
+        rollback.active_version = Some("0.2.0-rc.2".to_owned());
+        let tx = InstallationTransaction {
+            schema_version: INSTALL_TRANSACTION_SCHEMA_VERSION,
+            previous,
+            desired: rollback.clone(),
+            staging_name: None,
+            phase: InstallationTransactionPhase::Intent,
+        };
+        install.begin_transaction(&tx).unwrap();
+        install.write_state(&rollback).unwrap();
+        // Simulate crash before bin/runnermesh-desktop.exe and marker were removed.
+        assert_eq!(
+            install.state().unwrap().active_version.as_deref(),
+            Some("0.2.0-rc.2")
+        );
+        assert!(!install.stable_desktop_entry().exists());
+        assert!(!install.desktop_tray_marker_path().exists());
+    }
+
+    #[test]
+    fn desktop_autostart_coordinates_with_desktop_tray_and_cleans_on_uninstall() {
+        let base = root("paired-autostart");
+        let install = Installation::new(base.join("installed"));
+        install
+            .install("0.2.0-rc.3", &paired_payload(&base, "rc3"))
+            .unwrap();
+        let backend = SandboxAutostartBackend::new(base.join("startup.json"));
+
+        // Before desktop-tray is enabled, autostart enables Agent only.
+        assert!(install.enable_autostart(&backend).unwrap());
+        assert_eq!(
+            backend.read().unwrap(),
+            Some(install.expected_autostart_entry())
+        );
+        assert_eq!(backend.read_desktop().unwrap(), None);
+
+        // Enabling desktop-tray + syncing enables Desktop --start-in-tray.
+        assert!(install.enable_desktop_tray().unwrap());
+        assert!(install.sync_desktop_autostart(&backend).unwrap());
+        let desktop_entry = backend.read_desktop().unwrap().unwrap();
+        assert_eq!(desktop_entry, install.expected_desktop_autostart_entry());
+        assert!(desktop_entry.command.ends_with("--start-in-tray"));
+        assert!(desktop_entry
+            .command
+            .contains(&install.stable_desktop_entry().display().to_string()));
+        assert!(!desktop_entry.command.contains("versions"));
+
+        // Disabling desktop-tray + syncing removes Desktop startup while keeping Agent startup.
+        assert!(install.disable_desktop_tray().unwrap());
+        assert!(install.sync_desktop_autostart(&backend).unwrap());
+        assert_eq!(backend.read_desktop().unwrap(), None);
+        assert_eq!(
+            backend.read().unwrap(),
+            Some(install.expected_autostart_entry())
+        );
+
+        // Re-enable both, then uninstall cleanly removes root + both startup entries.
+        assert!(install.enable_desktop_tray().unwrap());
+        assert!(install.sync_desktop_autostart(&backend).unwrap());
+        let receipt = install.uninstall(&backend).unwrap();
+        assert!(receipt.root_removed);
+        assert_eq!(backend.read().unwrap(), None);
+        assert_eq!(backend.read_desktop().unwrap(), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_startup_backend_manages_owned_desktop_entry_and_refuses_drift() {
+        let base = root("windows-paired-startup");
+        let install = Installation::new(base.join("installed"));
+        install
+            .install("0.2.0-rc.3", &paired_payload(&base, "rc3"))
+            .unwrap();
+        install.enable_desktop_tray().unwrap();
+        let startup = base.join("Startup");
+        fs::create_dir(&startup).unwrap();
+        fs::write(startup.join("OtherApp.cmd"), b"keep").unwrap();
+        let backend = WindowsUserStartupBackend::new(&startup);
+
+        assert!(install.enable_autostart(&backend).unwrap());
+        assert!(backend.path().is_file());
+        assert!(backend.desktop_path().is_file());
+        let desktop_vbs = fs::read_to_string(backend.desktop_path()).unwrap();
+        assert!(desktop_vbs.contains("--start-in-tray"));
+        assert!(desktop_vbs.contains("runnermesh-desktop.exe"));
+        assert!(!desktop_vbs.contains("versions"));
+
+        assert!(install.disable_autostart(&backend).unwrap());
+        assert!(!backend.path().exists());
+        assert!(!backend.desktop_path().exists());
+        assert_eq!(fs::read(startup.join("OtherApp.cmd")).unwrap(), b"keep");
+
+        // Foreign RunnerMeshDesktop.vbs must refuse disable/enable with AutostartDrift.
+        fs::write(backend.desktop_path(), b"foreign-vbs").unwrap();
+        assert_eq!(
+            install.enable_autostart(&backend),
+            Err(InstallError::AutostartDrift)
+        );
+        assert_eq!(
+            install.disable_autostart(&backend),
+            Err(InstallError::AutostartDrift)
+        );
+        assert_eq!(fs::read(backend.desktop_path()).unwrap(), b"foreign-vbs");
     }
 }

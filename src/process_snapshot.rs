@@ -320,6 +320,23 @@ pub(crate) fn current_user_identity_sha256() -> Result<String, ProcessSnapshotEr
     Ok(format!("{:x}", Sha256::digest(sid_bytes)))
 }
 
+/// Checks whether any currently running process matches the exact canonicalized
+/// executable path on disk. Read-only; never spawns a child process.
+#[cfg(windows)]
+pub fn is_exact_process_image_running(image: &std::path::Path) -> std::io::Result<bool> {
+    let target = std::fs::canonicalize(image)?;
+    let images = executable_images()
+        .map_err(|_| std::io::Error::other("local process snapshot unavailable"))?;
+    for process in images {
+        if let Some(path) = process.executable_path {
+            if std::fs::canonicalize(path).is_ok_and(|canonical| canonical == target) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 #[cfg(all(test, windows))]
 mod windows_tests {
     use super::{

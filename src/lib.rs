@@ -122,7 +122,7 @@ pub use installation::WindowsUserStartupBackend;
 pub use installation::{
     manifest_for_payload, AutostartBackend, AutostartChange, AutostartEntry, InstallError,
     InstallReceipt, Installation, InstallationState, SandboxAutostartBackend, UninstallReceipt,
-    VersionManifest,
+    VersionManifest, DESKTOP_TRAY_MARKER_BYTES, DESKTOP_TRAY_MARKER_FILE,
 };
 pub use ipc::{
     wake_listener, IpcClient, IpcEndpoint, IpcError, IpcErrorCode, IpcRequest, IpcResponse,
@@ -144,6 +144,8 @@ pub use probe::{
     SteamGameProbe, UserActivityProbe, UserActivitySource, WindowsProcessSource,
     WindowsSteamAppIdSource, WindowsUserActivitySource,
 };
+#[cfg(windows)]
+pub use process_snapshot::is_exact_process_image_running;
 pub use process_snapshot::ProcessImage;
 pub use qualification::{
     assess_h1_workflow_source, assess_h1_workflow_template, h1_workflow_template,
