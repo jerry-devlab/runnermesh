@@ -608,8 +608,7 @@ fn classify_agent_safe_point(
             }
             if let Some(obs) = &record.observation {
                 if matches!(obs.listener_state, Some(DiscoveredLifecycle::Unknown))
-                    || (obs.listener_state.is_none()
-                        && matches!(obs.scm_state, Some(DiscoveredLifecycle::Unknown)))
+                    || matches!(obs.scm_state, Some(DiscoveredLifecycle::Unknown))
                 {
                     return SafePointObservation::Unknown;
                 }
@@ -617,6 +616,15 @@ fn classify_agent_safe_point(
         }
     }
     SafePointObservation::Idle
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn classify_stable_agent_presence(exists: io::Result<bool>) -> Option<SafePointObservation> {
+    match exists {
+        Ok(false) => Some(SafePointObservation::Idle),
+        Ok(true) => None,
+        Err(_) => Some(SafePointObservation::Unknown),
+    }
 }
 
 #[cfg(windows)]
@@ -659,8 +667,8 @@ fn observe_live_agent_safe_point(
     installation: &Installation,
 ) -> Result<SafePointObservation, String> {
     let stable_agent = installation.stable_agent_entry();
-    if !stable_agent.exists() {
-        return Ok(SafePointObservation::Idle);
+    if let Some(early) = classify_stable_agent_presence(stable_agent.try_exists()) {
+        return Ok(early);
     }
     let endpoint = IpcEndpoint::for_current_user().map_err(|error| error.to_string())?;
     let client = IpcClient::new(endpoint, Duration::from_secs(5));
@@ -748,10 +756,19 @@ fn request_stop_after_drain_for_installation(install_root: &OsStr) -> Result<Val
     }
     let installation = Installation::new(root);
     let stable_agent = installation.stable_agent_entry();
-    if !stable_agent.exists() {
-        // Interrupted uninstall may already have quarantined `bin/`; report
-        // not-running cleanly so uninstall can resume its durable journal.
-        return Ok(json!({ "result": "not-running", "exited": true }));
+    match stable_agent.try_exists() {
+        Ok(false) => {
+            // Interrupted uninstall may already have quarantined `bin/`; report
+            // not-running cleanly so uninstall can resume its durable journal.
+            return Ok(json!({ "result": "not-running", "exited": true }));
+        }
+        Ok(true) => {}
+        Err(error) => {
+            return Err(format!(
+                "could not inspect installed Agent entry {}: {error}",
+                stable_agent.display()
+            ));
+        }
     }
     let endpoint = IpcEndpoint::for_current_user().map_err(|error| error.to_string())?;
     let client = IpcClient::new(endpoint, Duration::from_secs(5));
@@ -977,11 +994,43 @@ fn request_stop_after_drain() -> Result<Value, String> {
 #[cfg(windows)]
 fn uninstall(install_root: &OsStr) -> Result<Value, String> {
     let _ = accepted_operator_provenance()?;
-    let installation = Installation::new(PathBuf::from(install_root));
+    let root = PathBuf::from(install_root);
+    if !root.is_absolute() {
+        return Err("uninstall requires an absolute install root".to_owned());
+    }
+    let installation = Installation::new(root);
     let backend =
         WindowsUserStartupBackend::for_current_user().map_err(|error| error.to_string())?;
+    uninstall_with_observer_and_backend(&installation, &backend, observe_live_agent_safe_point)
+}
+
+#[cfg(not(windows))]
+fn uninstall(_install_root: &OsStr) -> Result<Value, String> {
+    Err("current-user uninstall is supported only on Windows".to_owned())
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn uninstall_with_observer_and_backend(
+    installation: &Installation,
+    backend: &impl AutostartBackend,
+    observe_safe_point: impl FnOnce(&Installation) -> Result<SafePointObservation, String>,
+) -> Result<Value, String> {
+    match observe_safe_point(installation)? {
+        SafePointObservation::Idle => {}
+        SafePointObservation::ActiveBoundWork => {
+            return Err(
+                "cannot uninstall while installed Agent reports active Runner work; drain first"
+                    .to_owned(),
+            );
+        }
+        SafePointObservation::Unknown => {
+            return Err(
+                "cannot uninstall while installed Agent safe-point state is unknown".to_owned(),
+            );
+        }
+    }
     let receipt = installation
-        .uninstall(&backend)
+        .uninstall(backend)
         .map_err(|error| error.to_string())?;
     Ok(json!({
         "result": "uninstalled",
@@ -989,11 +1038,6 @@ fn uninstall(install_root: &OsStr) -> Result<Value, String> {
         "root_removed": receipt.root_removed,
         "foreign_content_preserved": receipt.foreign_content_preserved,
     }))
-}
-
-#[cfg(not(windows))]
-fn uninstall(_install_root: &OsStr) -> Result<Value, String> {
-    Err("current-user uninstall is supported only on Windows".to_owned())
 }
 
 fn operator_provenance() -> PackageProvenance {
@@ -1319,6 +1363,28 @@ mod tests {
             ),
             SafePointObservation::Unknown
         );
+
+        // Unknown SCM state MUST fail closed (Unknown) even when listener_state
+        // is present and non-unknown.
+        let mut unknown_scm = disabled_unknown;
+        unknown_scm.records[0].presentation_status = RunnerPresentationStatus::Stopped;
+        unknown_scm.records[0].observation = Some(RunnerObservationEvidence {
+            scm_state: Some(runnermesh::DiscoveredLifecycle::Unknown),
+            listener_state: Some(runnermesh::DiscoveredLifecycle::Stopped),
+            worker_present: false,
+            ownership_verified: true,
+            selector_present: Some(false),
+            selector_observation_unknown: false,
+            reason_code: None,
+            observed_at_unix_ms: 1,
+        });
+        assert_eq!(
+            super::classify_agent_safe_point(
+                &make_snapshot(RunnerPhase::Listening),
+                Some(&unknown_scm)
+            ),
+            SafePointObservation::Unknown
+        );
     }
 
     #[test]
@@ -1465,6 +1531,35 @@ mod tests {
         .unwrap();
         assert_eq!(isolated["autostart_converged"], false);
         assert_eq!(foreign_backend.read_desktop().unwrap(), None);
+
+        // Safe-point inspection error on stable_agent must return Unknown, never Idle.
+        assert_eq!(
+            super::classify_stable_agent_presence(Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "access denied"
+            ))),
+            Some(SafePointObservation::Unknown)
+        );
+        assert_eq!(
+            super::classify_stable_agent_presence(Ok(false)),
+            Some(SafePointObservation::Idle)
+        );
+        assert_eq!(super::classify_stable_agent_presence(Ok(true)), None);
+
+        // Uninstall must fail closed on ActiveBoundWork or Unknown safe-point before mutating.
+        assert!(
+            super::uninstall_with_observer_and_backend(&install, &backend, |_| {
+                Ok(SafePointObservation::ActiveBoundWork)
+            })
+            .is_err()
+        );
+        assert!(
+            super::uninstall_with_observer_and_backend(&install, &backend, |_| {
+                Ok(SafePointObservation::Unknown)
+            })
+            .is_err()
+        );
+        assert!(install.stable_agent_entry().exists());
 
         let _ = fs::remove_dir_all(base);
     }

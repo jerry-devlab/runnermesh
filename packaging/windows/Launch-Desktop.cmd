@@ -16,25 +16,28 @@ powershell.exe -NoProfile -NonInteractive -Command ^
   "$helper = Join-Path $dist $helperName;" ^
   "if (-not (Test-Path -LiteralPath $helper -PathType Leaf)) { throw ('Missing required verification helper: ' + $helper) }" ^
   "$sumsPath = Join-Path $dist 'SHA256SUMS';" ^
-  "if (Test-Path -LiteralPath $sumsPath -PathType Leaf) {" ^
-  "  $sha = [System.Security.Cryptography.SHA256]::Create();" ^
-  "  try {" ^
-  "    $stream = [System.IO.File]::OpenRead($helper);" ^
-  "    try { $actual = ([System.BitConverter]::ToString($sha.ComputeHash($stream))).Replace('-', '').ToLowerInvariant() }" ^
-  "    finally { $stream.Dispose() }" ^
-  "  } finally { $sha.Dispose() }" ^
-  "  $matched = $false;" ^
-  "  foreach ($line in [System.IO.File]::ReadAllLines($sumsPath)) {" ^
-  "    if ($line -match '^([0-9a-f]{64})  (.+)$' -and $Matches[2].Trim() -ceq $helperName) {" ^
-  "      if ($Matches[1] -cne $actual) { throw 'SHA-256 mismatch for runnermesh-package.exe' }" ^
-  "      $matched = $true; break;" ^
-  "    }" ^
-  "  }" ^
-  "  if (-not $matched) { throw 'SHA256SUMS does not list runnermesh-package.exe' }" ^
+  "if (-not (Test-Path -LiteralPath $sumsPath -PathType Leaf)) { throw 'Missing SHA256SUMS next to Launch-Desktop.cmd' }" ^
+  "$expected = @{};" ^
+  "foreach ($line in [System.IO.File]::ReadAllLines($sumsPath)) {" ^
+  "  if ([string]::IsNullOrWhiteSpace($line)) { continue }" ^
+  "  if ($line -notmatch '^([0-9a-f]{64})  (.+)$') { throw ('Malformed SHA256SUMS line: ' + $line) }" ^
+  "  $expected[$Matches[2].Trim()] = $Matches[1];" ^
   "}" ^
-  "$verifyOut = (& $helper verify-desktop $installRoot) -join '';" ^
-  "if ($LASTEXITCODE -ne 0 -or $verifyOut -notmatch '\x22result\x22\s*:\s*\x22verified-desktop\x22') {" ^
-  "  throw ('Desktop installation verification failed for ' + $installRoot + ': ' + $verifyOut);" ^
+  "if (-not $expected.ContainsKey($helperName)) { throw ('SHA256SUMS does not list ' + $helperName) }" ^
+  "$sha = [System.Security.Cryptography.SHA256]::Create();" ^
+  "try {" ^
+  "  $stream = [System.IO.File]::OpenRead($helper);" ^
+  "  try { $actual = ([System.BitConverter]::ToString($sha.ComputeHash($stream))).Replace('-', '').ToLowerInvariant() }" ^
+  "  finally { $stream.Dispose() }" ^
+  "} finally { $sha.Dispose() }" ^
+  "if ($actual -cne $expected[$helperName]) { throw ('SHA-256 mismatch for ' + $helperName) }" ^
+  "$verifyRaw = (& $helper verify-desktop $installRoot) -join [Environment]::NewLine;" ^
+  "if ($LASTEXITCODE -ne 0) {" ^
+  "  throw ('Desktop installation verification failed for ' + $installRoot + ': ' + $verifyRaw);" ^
+  "}" ^
+  "$verifyJson = $verifyRaw | ConvertFrom-Json;" ^
+  "if ($null -eq $verifyJson -or (-not ($verifyJson.result -is [string])) -or ($verifyJson.result -cne 'verified-desktop')) {" ^
+  "  throw ('Malformed verify-desktop JSON for ' + $installRoot + ': ' + $verifyRaw);" ^
   "}" ^
   "$desktopExe = Join-Path $installRoot 'bin\runnermesh-desktop.exe';" ^
   "$argsList = @();" ^

@@ -74,17 +74,21 @@ powershell.exe -NoProfile -NonInteractive -Command ^
   "$archiveSha = $expected[$archiveName];" ^
   "$stageDir = Join-Path $env:TEMP ('runnermesh-stage-' + [guid]::NewGuid().ToString('N'));" ^
   "try {" ^
-  "  $installOut = (& $helper install $archive $archiveSha $stageDir $installRoot) -join '';" ^
+  "  $installRaw = (& $helper install $archive $archiveSha $stageDir $installRoot) -join [Environment]::NewLine;" ^
   "  if ($LASTEXITCODE -ne 0) { throw 'runnermesh-package install failed' }" ^
-  "  Write-Host ('[RunnerMesh] Installed slot: ' + $installOut);" ^
-  "  $activateRaw = (& $helper activate $installRoot $version) -join '';" ^
+  "  $installJson = $installRaw | ConvertFrom-Json;" ^
+  "  if ($null -eq $installJson -or (-not ($installJson.result -is [string])) -or ($installJson.result -cne 'installed')) { throw ('Malformed install JSON: ' + $installRaw) }" ^
+  "  Write-Host ('[RunnerMesh] Installed slot: ' + $installRaw);" ^
+  "  $activateRaw = (& $helper activate $installRoot $version) -join [Environment]::NewLine;" ^
   "  if ($LASTEXITCODE -ne 0) { throw 'runnermesh-package activate failed' }" ^
-  "  if ($activateRaw -match '\x22result\x22\s*:\s*\x22deferred-for-active-job\x22') {" ^
+  "  $activateJson = $activateRaw | ConvertFrom-Json;" ^
+  "  if ($null -eq $activateJson -or (-not ($activateJson.result -is [string]))) { throw ('Malformed activate JSON: ' + $activateRaw) }" ^
+  "  if ($activateJson.result -ceq 'deferred-for-active-job') {" ^
   "    Write-Host '[RunnerMesh] An active Runner job is currently running. Activation was safely deferred without stopping the Worker.';" ^
   "    Write-Host ('[RunnerMesh] Once idle, run: ' + [char]34 + $helper + [char]34 + ' activate ' + [char]34 + $installRoot + [char]34 + ' ' + $version);" ^
   "    exit 3;" ^
   "  }" ^
-  "  if ($activateRaw -notmatch '\x22result\x22\s*:\s*\x22(activated|already-active)\x22') {" ^
+  "  if ($activateJson.result -cne 'activated' -and $activateJson.result -cne 'already-active') {" ^
   "    throw ('runnermesh-package activate did not commit: ' + $activateRaw);" ^
   "  }" ^
   "  Write-Host ('[RunnerMesh] Activated: ' + $activateRaw);" ^

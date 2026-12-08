@@ -1110,7 +1110,10 @@ fn run_agent_internal(
         pipe_native_handle,
     );
 
-    let mut controller = TrayOwnershipController::new(initial_external, 5);
+    let mut controller = TrayOwnershipController::new(
+        initial_external || (!development_controls && crate::is_desktop_tray_owner_held(&endpoint)),
+        5,
+    );
     let mut current_snapshot = initial_snapshot;
     let mut result = Ok(());
     while !exit.requested.load(Ordering::Acquire) {
@@ -1125,6 +1128,7 @@ fn run_agent_internal(
                     &mut current_snapshot,
                     &snapshot_receiver,
                     &exit,
+                    &endpoint,
                     stable_desktop.as_deref(),
                     &mut controller,
                 ) {
@@ -1146,6 +1150,7 @@ fn run_agent_internal(
                     Arc::clone(&exit),
                     Arc::clone(&readiness),
                     development_controls,
+                    &endpoint,
                     stable_desktop.as_deref(),
                     &mut controller,
                 ) {
@@ -1201,16 +1206,14 @@ impl TrayOwnershipController {
         self.mode
     }
 
-    fn step(&mut self, external_configured: bool, desktop_running: bool) -> TrayTransition {
-        if !external_configured {
-            self.grace_polls_remaining = 0;
-            if self.mode == TrayOwnershipMode::ExternalDesktop {
-                self.mode = TrayOwnershipMode::NativeAgent;
-                return TrayTransition::FallbackToNativeAgent;
-            }
-            return TrayTransition::None;
-        }
-        if desktop_running {
+    fn step(&mut self, external_configured: bool, desktop_tray_held: bool) -> TrayTransition {
+        // Live tray ownership mutex is authoritative over the on-disk marker:
+        // - If Desktop holds the mutex (even if the marker was later disabled),
+        //   Agent stays yielded -> NEVER 2 trays.
+        // - If Desktop does NOT hold the mutex (even if a trayless Desktop is
+        //   running and the marker was just enabled), Agent keeps its native
+        //   tray once any startup grace window elapses -> NEVER 0 trays.
+        if desktop_tray_held {
             self.grace_polls_remaining = 0;
             if self.mode == TrayOwnershipMode::NativeAgent {
                 self.mode = TrayOwnershipMode::ExternalDesktop;
@@ -1219,25 +1222,16 @@ impl TrayOwnershipController {
             return TrayTransition::None;
         }
         if self.mode == TrayOwnershipMode::ExternalDesktop {
-            if self.grace_polls_remaining > 0 {
+            if external_configured && self.grace_polls_remaining > 0 {
                 self.grace_polls_remaining -= 1;
                 return TrayTransition::None;
             }
+            self.grace_polls_remaining = 0;
             self.mode = TrayOwnershipMode::NativeAgent;
             return TrayTransition::FallbackToNativeAgent;
         }
         TrayTransition::None
     }
-}
-
-fn observe_installed_desktop_running(stable_desktop: Option<&Path>) -> bool {
-    let Some(desktop) = stable_desktop else {
-        return false;
-    };
-    matches!(
-        crate::is_exact_process_image_running(desktop),
-        Ok(crate::ProcessImagePresence::Present)
-    )
 }
 
 fn select_external_desktop_tray(
@@ -1267,6 +1261,7 @@ fn run_external_tray_loop(
     current_snapshot: &mut AgentSnapshot,
     snapshots: &Receiver<AgentSnapshot>,
     exit: &RuntimeExitState,
+    endpoint: &IpcEndpoint,
     stable_desktop: Option<&Path>,
     controller: &mut TrayOwnershipController,
 ) -> Result<(), String> {
@@ -1299,8 +1294,8 @@ fn run_external_tray_loop(
             last_liveness_check = Instant::now();
             let external_configured =
                 select_external_desktop_tray(false, stable_desktop.is_some(), root);
-            let desktop_running = observe_installed_desktop_running(stable_desktop);
-            if controller.step(external_configured, desktop_running)
+            let desktop_tray_held = crate::is_desktop_tray_owner_held(endpoint);
+            if controller.step(external_configured, desktop_tray_held)
                 == TrayTransition::FallbackToNativeAgent
             {
                 return Ok(());
@@ -1442,6 +1437,7 @@ fn run_native_tray_loop(
     exit: Arc<RuntimeExitState>,
     readiness: Arc<RuntimeReadiness>,
     development_controls: bool,
+    endpoint: &IpcEndpoint,
     stable_desktop: Option<&Path>,
     controller: &mut TrayOwnershipController,
 ) -> Result<(), String> {
@@ -1644,15 +1640,12 @@ fn run_native_tray_loop(
             }
         }
 
-        if !development_controls
-            && stable_desktop.is_some()
-            && last_desktop_check.elapsed() >= Duration::from_secs(1)
-        {
+        if !development_controls && last_desktop_check.elapsed() >= Duration::from_secs(1) {
             last_desktop_check = Instant::now();
             let external_configured =
                 select_external_desktop_tray(false, stable_desktop.is_some(), runtime_state_root);
-            let desktop_running = observe_installed_desktop_running(stable_desktop);
-            if controller.step(external_configured, desktop_running)
+            let desktop_tray_held = crate::is_desktop_tray_owner_held(endpoint);
+            if controller.step(external_configured, desktop_tray_held)
                 == TrayTransition::YieldToExternalDesktop
             {
                 readiness.native_tray_ready.store(false, Ordering::Release);
@@ -2548,34 +2541,54 @@ mod tests {
     fn tray_ownership_controller_prevents_zero_and_duplicate_trays() {
         use super::{TrayOwnershipController, TrayOwnershipMode, TrayTransition};
 
-        // 1. Starts in ExternalDesktop with 2-poll startup grace window.
+        // 1. Normal startup grace -> fallback if Desktop never acquires tray mutex,
+        //    then clean handoff once Desktop acquires the mutex.
         let mut ctrl = TrayOwnershipController::new(true, 2);
         assert_eq!(ctrl.mode(), TrayOwnershipMode::ExternalDesktop);
         assert_eq!(ctrl.step(true, false), TrayTransition::None);
         assert_eq!(ctrl.step(true, false), TrayTransition::None);
-        // Desktop did not come up after grace -> fallback to NativeAgent (never 0 trays).
         assert_eq!(
             ctrl.step(true, false),
             TrayTransition::FallbackToNativeAgent
         );
         assert_eq!(ctrl.mode(), TrayOwnershipMode::NativeAgent);
 
-        // 2. Desktop launches later -> Agent yields cleanly to ExternalDesktop (never 2 trays).
+        // 2. Marker enabled while a trayless Desktop is running (mutex NOT held):
+        //    Agent MUST keep its native tray (never 0 trays).
+        assert_eq!(ctrl.step(true, false), TrayTransition::None);
+        assert_eq!(ctrl.mode(), TrayOwnershipMode::NativeAgent);
+
+        // 3. Normal handoff: tray-owning Desktop acquires the mutex -> Agent yields
+        //    cleanly to ExternalDesktop (never 2 trays).
         assert_eq!(
             ctrl.step(true, true),
             TrayTransition::YieldToExternalDesktop
         );
         assert_eq!(ctrl.mode(), TrayOwnershipMode::ExternalDesktop);
 
-        // 3. Desktop exits cleanly or crashes -> immediate fallback (grace already spent).
+        // 4. Marker disabled on disk while tray-owning Desktop is STILL running
+        //    (mutex STILL held): Agent MUST stay yielded (never 2 trays).
+        assert_eq!(ctrl.step(false, true), TrayTransition::None);
+        assert_eq!(ctrl.mode(), TrayOwnershipMode::ExternalDesktop);
+
+        // 5. Desktop exits cleanly or crashes (kernel releases mutex):
+        //    Agent immediately restores native tray (never 0 trays).
         assert_eq!(
-            ctrl.step(true, false),
+            ctrl.step(false, false),
             TrayTransition::FallbackToNativeAgent
         );
         assert_eq!(ctrl.mode(), TrayOwnershipMode::NativeAgent);
 
-        // 4. Marker disabled while Desktop running -> never yields to Desktop.
-        assert_eq!(ctrl.step(false, true), TrayTransition::None);
+        // 6. Desktop exits while marker is still enabled (grace already spent):
+        //    immediate fallback to native tray.
+        assert_eq!(
+            ctrl.step(true, true),
+            TrayTransition::YieldToExternalDesktop
+        );
+        assert_eq!(
+            ctrl.step(true, false),
+            TrayTransition::FallbackToNativeAgent
+        );
         assert_eq!(ctrl.mode(), TrayOwnershipMode::NativeAgent);
     }
 }

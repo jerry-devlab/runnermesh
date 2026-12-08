@@ -577,10 +577,8 @@ impl Installation {
         self.assert_runtime_root_safe()?;
         let expected_agent = self.expected_autostart_entry();
         let expected_desktop = self.expected_desktop_autostart_entry();
-        let agent_owned_by_this_root = matches!(
-            backend.read(),
-            Ok(Some(ref actual)) if actual == &expected_agent
-        );
+        let current_agent = backend.read().map_err(InstallError::io)?;
+        let agent_owned_by_this_root = current_agent.as_ref() == Some(&expected_agent);
         let should_enable_desktop = agent_owned_by_this_root
             && self.active_desktop_path()?.is_some()
             && self.is_desktop_tray_enabled()?;
@@ -596,20 +594,20 @@ impl Installation {
                 AutostartChange::Unchanged => Ok(false),
                 AutostartChange::Drift => Err(InstallError::AutostartDrift),
             }
-        } else if matches!(
-            backend.read_desktop(),
-            Ok(Some(ref actual)) if actual == &expected_desktop
-        ) {
-            match backend
-                .remove_desktop_exact(&expected_desktop)
-                .map_err(InstallError::io)?
-            {
-                AutostartChange::Changed => Ok(true),
-                AutostartChange::Unchanged => Ok(false),
-                AutostartChange::Drift => Err(InstallError::AutostartDrift),
-            }
         } else {
-            Ok(false)
+            let current_desktop = backend.read_desktop().map_err(InstallError::io)?;
+            if current_desktop.as_ref() == Some(&expected_desktop) {
+                match backend
+                    .remove_desktop_exact(&expected_desktop)
+                    .map_err(InstallError::io)?
+                {
+                    AutostartChange::Changed => Ok(true),
+                    AutostartChange::Unchanged => Ok(false),
+                    AutostartChange::Drift => Err(InstallError::AutostartDrift),
+                }
+            } else {
+                Ok(false)
+            }
         }
     }
 
@@ -740,7 +738,10 @@ impl Installation {
             match existing_transaction {
                 Some(transaction) => transaction,
                 None => {
-                    let state = self.open_existing()?;
+                    // Use strictly read-only `state()` so uninstall NEVER
+                    // silently completes a pending activation transaction or
+                    // rewrites `bin/` outside the safe-point guard.
+                    let state = self.state()?;
                     self.verify_state(&state)?;
                     let transaction = UninstallTransaction {
                         schema_version: UNINSTALL_TRANSACTION_SCHEMA_VERSION,
@@ -4100,5 +4101,112 @@ mod tests {
             Err(InstallError::AutostartDrift)
         );
         assert_eq!(fs::read(backend.desktop_path()).unwrap(), b"foreign-vbs");
+    }
+
+    #[test]
+    fn uninstall_refuses_pending_activation_without_rewriting_live_bin() {
+        let base = root("uninstall-pending-tx");
+        let install = Installation::new(base.join("installed"));
+        install
+            .install("0.2.0-rc.2", &payload(&base, "rc2"))
+            .unwrap();
+        install
+            .install("0.2.0-rc.3", &paired_payload(&base, "rc3"))
+            .unwrap();
+        let live_agent_before = fs::read(install.stable_agent_entry()).unwrap();
+
+        // Simulate an interrupted activation transaction from rc.2 -> rc.3.
+        let previous = install.state().unwrap();
+        let mut desired = previous.clone();
+        desired.active_version = Some("0.2.0-rc.3".to_owned());
+        let pending = InstallationTransaction {
+            schema_version: INSTALL_TRANSACTION_SCHEMA_VERSION,
+            previous,
+            desired,
+            staging_name: None,
+            phase: InstallationTransactionPhase::MetadataCommitted,
+        };
+        fs::write(
+            install.transaction_path(),
+            serde_json::to_vec_pretty(&pending).unwrap(),
+        )
+        .unwrap();
+
+        let backend = SandboxAutostartBackend::new(base.join("autostart.json"));
+        assert_eq!(
+            install.uninstall(&backend),
+            Err(InstallError::UnreconciledTransaction),
+            "uninstall must fail closed on a pending activation transaction"
+        );
+        assert_eq!(
+            fs::read(install.stable_agent_entry()).unwrap(),
+            live_agent_before,
+            "uninstall refusal must never rewrite live bin/runnermesh-agent.exe"
+        );
+        assert!(
+            !install.stable_desktop_entry().exists(),
+            "uninstall refusal must never publish staged rc.3 Desktop binary into bin/"
+        );
+        assert!(install.transaction_path().exists());
+    }
+
+    #[test]
+    fn converge_owned_desktop_autostart_propagates_backend_read_errors() {
+        struct FailingReadBackend {
+            fail_agent_read: bool,
+            fail_desktop_read: bool,
+        }
+        impl AutostartBackend for FailingReadBackend {
+            fn read(&self) -> std::io::Result<Option<AutostartEntry>> {
+                if self.fail_agent_read {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "agent startup read denied",
+                    ))
+                } else {
+                    Ok(None)
+                }
+            }
+            fn install_exact(&self, _entry: &AutostartEntry) -> std::io::Result<AutostartChange> {
+                Ok(AutostartChange::Unchanged)
+            }
+            fn remove_exact(&self, _entry: &AutostartEntry) -> std::io::Result<AutostartChange> {
+                Ok(AutostartChange::Unchanged)
+            }
+            fn read_desktop(&self) -> std::io::Result<Option<AutostartEntry>> {
+                if self.fail_desktop_read {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "desktop startup read denied",
+                    ))
+                } else {
+                    Ok(None)
+                }
+            }
+        }
+
+        let base = root("converge-read-err");
+        let install = Installation::new(base.join("installed"));
+        install
+            .install("0.2.0-rc.3", &paired_payload(&base, "rc3"))
+            .unwrap();
+
+        let fail_agent = FailingReadBackend {
+            fail_agent_read: true,
+            fail_desktop_read: false,
+        };
+        assert!(matches!(
+            install.converge_owned_desktop_autostart(&fail_agent),
+            Err(InstallError::Io(_))
+        ));
+
+        let fail_desktop = FailingReadBackend {
+            fail_agent_read: false,
+            fail_desktop_read: true,
+        };
+        assert!(matches!(
+            install.converge_owned_desktop_autostart(&fail_desktop),
+            Err(InstallError::Io(_))
+        ));
     }
 }

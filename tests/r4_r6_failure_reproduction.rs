@@ -5113,5 +5113,75 @@ fn regression_windows_scripts_apostrophe_path_data_only_and_verify_desktop() {
         "Uninstall.cmd must never fail with PowerShell ParserError on apostrophe paths: {uninstall_combined}"
     );
 
+    // 4. Launch-Desktop.cmd MUST fail closed when SHA256SUMS is missing,
+    //    malformed, or mismatches runnermesh-package.exe BEFORE invoking helper.
+    let sums_path = dist.join("SHA256SUMS");
+    let saved_sums = std::fs::read_to_string(&sums_path).unwrap();
+
+    // 4a. Missing SHA256SUMS
+    std::fs::remove_file(&sums_path).unwrap();
+    let missing_sums = std::process::Command::new("cmd")
+        .args([
+            "/C",
+            dist.join("Launch-Desktop.cmd").to_str().unwrap(),
+            install_root.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run Launch-Desktop.cmd without SHA256SUMS");
+    assert!(!missing_sums.status.success());
+    let missing_text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&missing_sums.stdout),
+        String::from_utf8_lossy(&missing_sums.stderr)
+    );
+    assert!(
+        missing_text.contains("Missing SHA256SUMS next to Launch-Desktop.cmd"),
+        "Launch-Desktop.cmd must fail closed when SHA256SUMS is missing: {missing_text}"
+    );
+
+    // 4b. Malformed SHA256SUMS
+    std::fs::write(&sums_path, "not-a-valid-sha256-line\n").unwrap();
+    let malformed_sums = std::process::Command::new("cmd")
+        .args([
+            "/C",
+            dist.join("Launch-Desktop.cmd").to_str().unwrap(),
+            install_root.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run Launch-Desktop.cmd with malformed SHA256SUMS");
+    assert!(!malformed_sums.status.success());
+    let malformed_text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&malformed_sums.stdout),
+        String::from_utf8_lossy(&malformed_sums.stderr)
+    );
+    assert!(
+        malformed_text.contains("Malformed SHA256SUMS line"),
+        "Launch-Desktop.cmd must fail closed on malformed SHA256SUMS: {malformed_text}"
+    );
+
+    // 4c. Hash mismatch for runnermesh-package.exe
+    let wrong_sha = "0".repeat(64);
+    std::fs::write(&sums_path, format!("{wrong_sha}  runnermesh-package.exe\n")).unwrap();
+    let mismatch_sums = std::process::Command::new("cmd")
+        .args([
+            "/C",
+            dist.join("Launch-Desktop.cmd").to_str().unwrap(),
+            install_root.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run Launch-Desktop.cmd with mismatched SHA256SUMS");
+    assert!(!mismatch_sums.status.success());
+    let mismatch_text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&mismatch_sums.stdout),
+        String::from_utf8_lossy(&mismatch_sums.stderr)
+    );
+    assert!(
+        mismatch_text.contains("SHA-256 mismatch for runnermesh-package.exe"),
+        "Launch-Desktop.cmd must fail closed on helper SHA-256 mismatch: {mismatch_text}"
+    );
+    let _ = saved_sums;
+
     let _ = std::fs::remove_dir_all(&base);
 }

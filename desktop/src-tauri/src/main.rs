@@ -119,6 +119,14 @@ struct DesktopConnection {
     owns_tray: bool,
 }
 
+#[cfg(windows)]
+#[derive(Default)]
+struct DesktopTrayOwnerState(std::sync::Mutex<Option<runnermesh::DesktopTrayOwnerGuard>>);
+
+#[cfg(not(windows))]
+#[derive(Default)]
+struct DesktopTrayOwnerState;
+
 fn should_create_desktop_tray(sandbox: bool, marker_enabled: bool) -> bool {
     sandbox || marker_enabled
 }
@@ -256,18 +264,49 @@ fn main() {
     }
     builder
         .manage(connection)
+        .manage(DesktopTrayOwnerState::default())
         .manage(tray::TrayState::default())
         .manage(host_metrics::HostMetricsSource::default())
         .setup(|app| {
             let state = app.state::<DesktopConnection>();
             if state.owns_tray {
+                #[cfg(windows)]
+                let acquired_guard = if !state.sandbox {
+                    let endpoint = match &state.endpoint {
+                        Some(endpoint) => endpoint.clone(),
+                        None => {
+                            IpcEndpoint::for_current_user().map_err(|error| error.to_string())?
+                        }
+                    };
+                    match runnermesh::DesktopTrayOwnerGuard::acquire(&endpoint)
+                        .map_err(|error| error.to_string())?
+                    {
+                        Some(guard) => Some(guard),
+                        None => {
+                            // Another live Desktop instance already owns the tray mutex;
+                            // open the main window cleanly without creating a 2nd tray icon.
+                            tray::show_main(app.handle(), None)?;
+                            return Ok(());
+                        }
+                    }
+                } else {
+                    None
+                };
                 tray::create_tray(app.handle())?;
+                #[cfg(windows)]
+                if let Some(guard) = acquired_guard {
+                    *app.state::<DesktopTrayOwnerState>()
+                        .0
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner()) = Some(guard);
+                }
                 if !state.start_in_tray {
                     tray::show_main(app.handle(), None)?;
                 }
             } else {
-                // Marker disabled: never create a duplicate second tray icon;
-                // open the main window cleanly even if --start-in-tray was passed.
+                // Marker disabled: never acquire the tray mutex or create a duplicate
+                // second tray icon; open the main window cleanly even if --start-in-tray
+                // was passed.
                 tray::show_main(app.handle(), None)?;
             }
             Ok(())

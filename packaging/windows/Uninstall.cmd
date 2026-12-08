@@ -47,10 +47,14 @@ powershell.exe -NoProfile -NonInteractive -Command ^
   "if ($actual -cne $expected[$helperName]) { throw ('SHA-256 mismatch for ' + $helperName) }" ^
   "Write-Host '[RunnerMesh] Verified SHA-256 for runnermesh-package.exe.';" ^
   "if (Test-Path -LiteralPath $installRoot -PathType Container) {" ^
-  "  $stopOut = (& $helper stop-after-drain $installRoot) -join '';" ^
+  "  $stopRaw = (& $helper stop-after-drain $installRoot) -join [Environment]::NewLine;" ^
   "  if ($LASTEXITCODE -ne 0) { throw 'runnermesh-package stop-after-drain failed (no process was force-killed)' }" ^
-  "  Write-Host ('[RunnerMesh] Drain/stop status: ' + $stopOut);" ^
-  "  if ($stopOut -notmatch '\x22exited\x22\s*:\s*true') {" ^
+  "  $stopJson = $stopRaw | ConvertFrom-Json;" ^
+  "  if ($null -eq $stopJson -or (-not ($stopJson.result -is [string])) -or (-not ($stopJson.exited -is [bool]))) {" ^
+  "    throw ('Malformed stop-after-drain JSON: ' + $stopRaw);" ^
+  "  }" ^
+  "  Write-Host ('[RunnerMesh] Drain/stop status: ' + $stopRaw);" ^
+  "  if (-not $stopJson.exited) {" ^
   "    Write-Host '[RunnerMesh] Agent is still draining an active Runner job and has not exited yet. Uninstall aborted safely without deleting files or killing Workers.';" ^
   "    exit 3;" ^
   "  }" ^

@@ -20,8 +20,6 @@ pub const IPC_LEGACY_READ_ONLY_PROTOCOL_VERSION: u32 = 1;
 const IPC_TRANSPORT_ENDPOINT_VERSION: u32 = 1;
 #[cfg_attr(not(windows), allow(dead_code))]
 const MAX_FRAME_BYTES: usize = 1024 * 1024;
-#[cfg_attr(not(windows), allow(dead_code))]
-const MAX_REQUESTS_PER_CONNECTION: usize = 4;
 
 /// A user-local request sent by a CLI or Tray frontend.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -175,6 +173,15 @@ impl IpcEndpoint {
         )
     }
 
+    /// Named mutex held exclusively by the Desktop process while it actively
+    /// owns the current user's system tray icon.
+    pub fn desktop_tray_owner_mutex_name(&self) -> String {
+        format!(
+            r"Local\runnermesh-desktop-tray-v{}-{}",
+            IPC_TRANSPORT_ENDPOINT_VERSION, self.scope
+        )
+    }
+
     pub fn for_test_scope(scope: impl Into<String>) -> Self {
         Self {
             scope: scope.into(),
@@ -246,7 +253,7 @@ impl IpcClient {
             return Ok(None);
         }
         Ok(Some(VerifiedAgentConnection {
-            pipe: Some(pipe),
+            initial_pipe: Some(pipe),
             process: peer.process,
             pid: peer.pid,
             creation_time: peer.creation_time,
@@ -528,12 +535,17 @@ fn connect_and_identify_peer(
     )))
 }
 
-/// An authenticated connection bound to one exact current-user installation
-/// Agent process (`pid`, `creation_time`, canonical executable image, and open
+/// An authenticated peer binding to one exact current-user installation Agent
+/// process (`pid`, `creation_time`, canonical executable image, and open
 /// `SYNCHRONIZE` process handle).
+///
+/// Each request uses a single-frame connection and closes immediately after the
+/// reply so the synchronous Agent IPC server never blocks waiting for another
+/// frame. Every subsequent connection re-authenticates the exact same `(pid,
+/// creation_time, canonical_image)` BEFORE writing any bytes to the pipe.
 #[cfg(windows)]
 pub struct VerifiedAgentConnection {
-    pipe: Option<std::fs::File>,
+    initial_pipe: Option<std::fs::File>,
     process: std::os::windows::io::OwnedHandle,
     pid: u32,
     creation_time: u64,
@@ -544,47 +556,32 @@ pub struct VerifiedAgentConnection {
 
 #[cfg(windows)]
 impl VerifiedAgentConnection {
-    /// Sends one request on the verified connection. If an older single-request
-    /// Agent closed the pipe after the previous reply, reconnects ONLY after
-    /// re-verifying the exact same `(pid, creation_time, canonical_image)`.
+    /// Sends one request on a peer-authenticated connection bound to the exact
+    /// same `(pid, creation_time, canonical_image)` process instance, then
+    /// closes the pipe immediately after reading the single reply.
     pub fn call(&mut self, request: IpcRequest) -> Result<IpcResponse, IpcTransportError> {
-        if let Some(ref mut pipe) = self.pipe {
-            let attempt = (|| -> Result<IpcResponse, IpcTransportError> {
-                write_frame(pipe, &request)?;
-                let mut reader = BufReader::new(pipe);
-                read_frame(&mut reader)
-            })();
-            match attempt {
-                Ok(response) => return Ok(response),
-                Err(IpcTransportError::EmptyFrame)
-                | Err(IpcTransportError::IncompleteFrame)
-                | Err(IpcTransportError::Io(_)) => {
-                    self.pipe = None;
-                }
-                Err(error) => return Err(error),
+        let mut pipe = if let Some(initial) = self.initial_pipe.take() {
+            initial
+        } else {
+            let Some((pipe, peer)) = connect_and_identify_peer(&self.endpoint, self.timeout)?
+            else {
+                return Err(IpcTransportError::EmptyFrame);
+            };
+            if peer.pid != self.pid
+                || peer.creation_time != self.creation_time
+                || peer.canonical_image != self.expected_image
+            {
+                return Err(IpcTransportError::UnauthorizedClient);
             }
-        }
-        let Some((mut pipe, peer)) = connect_and_identify_peer(&self.endpoint, self.timeout)?
-        else {
-            return Err(IpcTransportError::EmptyFrame);
+            pipe
         };
-        if peer.pid != self.pid
-            || peer.creation_time != self.creation_time
-            || peer.canonical_image != self.expected_image
-        {
-            return Err(IpcTransportError::UnauthorizedClient);
-        }
         write_frame(&mut pipe, &request)?;
-        let response: IpcResponse = {
-            let mut reader = BufReader::new(&mut pipe);
-            read_frame(&mut reader)?
-        };
-        self.pipe = Some(pipe);
-        Ok(response)
+        let mut reader = BufReader::new(&mut pipe);
+        read_frame(&mut reader)
     }
 
-    /// Closes the pipe client end and waits strictly on the exact bound
-    /// Agent process handle (`WaitForSingleObject`). Never force-kills.
+    /// Closes any unused initial pipe handle and waits strictly on the exact
+    /// bound Agent process handle (`WaitForSingleObject`). Never force-kills.
     pub fn wait_for_exit(mut self, timeout: Duration) -> Result<bool, IpcTransportError> {
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::{
@@ -592,7 +589,7 @@ impl VerifiedAgentConnection {
             System::Threading::WaitForSingleObject,
         };
 
-        self.pipe = None;
+        self.initial_pipe = None;
         let millis = timeout.as_millis().min(u32::MAX as u128) as u32;
         let status = unsafe { WaitForSingleObject(self.process.as_raw_handle() as _, millis) };
         if status == WAIT_OBJECT_0 {
@@ -838,14 +835,8 @@ where
 {
     let mut reader = BufReader::new(stream);
     let mut expect_owner_submission = false;
-    for index in 0..MAX_REQUESTS_PER_CONNECTION {
-        let request: IpcRequest = match read_frame(&mut reader) {
-            Ok(request) => request,
-            Err(IpcTransportError::EmptyFrame) if index > 0 && !expect_owner_submission => {
-                return Ok(());
-            }
-            Err(error) => return Err(error),
-        };
+    for index in 0..2 {
+        let request: IpcRequest = read_frame(&mut reader)?;
         let owner_handshake =
             index == 0 && matches!(request.command, AgentCommand::GetOwnerAuthorizationSnapshot);
         let response = command_response(request, handle_command, expect_owner_submission);
@@ -853,10 +844,10 @@ where
             && matches!(&response.body, IpcResponseBody::Success(response)
             if matches!(**response, AgentResponse::Snapshot(_)));
         write_frame(reader.get_mut(), &response)?;
-        if expect_owner_submission {
+        if !owner_ready {
             return Ok(());
         }
-        expect_owner_submission = owner_ready;
+        expect_owner_submission = true;
     }
     Ok(())
 }
@@ -1029,6 +1020,94 @@ impl Drop for InstanceGuard {
             windows_sys::Win32::Foundation::CloseHandle(self.0 as _);
         }
     }
+}
+
+/// Process-lifetime guard for the named Windows mutex held exclusively by
+/// RunnerMesh Desktop while it actively owns the user's system tray icon.
+///
+/// The Windows kernel automatically releases/destroys this mutex if Desktop
+/// exits cleanly or crashes, allowing the Agent to detect tray handoff and
+/// fallback without racing on disk markers.
+#[cfg(windows)]
+pub struct DesktopTrayOwnerGuard(isize);
+
+#[cfg(windows)]
+impl DesktopTrayOwnerGuard {
+    /// Acquires exclusive ownership of the current user's Desktop tray mutex.
+    /// Returns `Ok(None)` if another live Desktop process already holds it.
+    pub fn acquire(endpoint: &IpcEndpoint) -> Result<Option<Self>, IpcTransportError> {
+        use windows_sys::Win32::{
+            Foundation::{
+                CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, WAIT_ABANDONED,
+                WAIT_OBJECT_0, WAIT_TIMEOUT,
+            },
+            System::Threading::{CreateMutexW, WaitForSingleObject},
+        };
+
+        let name = to_wide(&endpoint.desktop_tray_owner_mutex_name());
+        let handle: HANDLE = unsafe { CreateMutexW(std::ptr::null(), 1, name.as_ptr()) };
+        if handle.is_null() {
+            return Err(IpcTransportError::Io(io::Error::last_os_error()));
+        }
+        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            let wait = unsafe { WaitForSingleObject(handle, 0) };
+            if wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED {
+                unsafe {
+                    CloseHandle(handle);
+                }
+                if wait == WAIT_TIMEOUT {
+                    return Ok(None);
+                }
+                return Err(IpcTransportError::Io(io::Error::last_os_error()));
+            }
+        }
+        Ok(Some(Self(handle as isize)))
+    }
+}
+
+#[cfg(windows)]
+impl Drop for DesktopTrayOwnerGuard {
+    fn drop(&mut self) {
+        unsafe {
+            windows_sys::Win32::System::Threading::ReleaseMutex(self.0 as _);
+            windows_sys::Win32::Foundation::CloseHandle(self.0 as _);
+        }
+    }
+}
+
+/// Returns `true` when a live Desktop process currently holds the named
+/// Desktop tray ownership mutex for `endpoint`.
+#[cfg(windows)]
+pub fn is_desktop_tray_owner_held(endpoint: &IpcEndpoint) -> bool {
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT},
+        Storage::FileSystem::SYNCHRONIZE,
+        System::Threading::{OpenMutexW, ReleaseMutex, WaitForSingleObject},
+    };
+
+    const MUTEX_MODIFY_STATE: u32 = 0x0001;
+    let name = to_wide(&endpoint.desktop_tray_owner_mutex_name());
+    let handle = unsafe { OpenMutexW(SYNCHRONIZE | MUTEX_MODIFY_STATE, 0, name.as_ptr()) };
+    if handle.is_null() {
+        return false;
+    }
+    let wait = unsafe { WaitForSingleObject(handle, 0) };
+    if wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED {
+        unsafe {
+            ReleaseMutex(handle);
+            CloseHandle(handle);
+        }
+        return false;
+    }
+    unsafe {
+        CloseHandle(handle);
+    }
+    wait == WAIT_TIMEOUT
+}
+
+#[cfg(not(windows))]
+pub fn is_desktop_tray_owner_held(_endpoint: &IpcEndpoint) -> bool {
+    false
 }
 
 /// Owns the LocalAlloc-backed descriptor for exactly one CreateNamedPipeW
@@ -1763,6 +1842,75 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    #[test]
+    fn serve_stream_closes_immediately_after_single_ordinary_request() {
+        // Two ordinary frames queued back-to-back on one stream: serve_stream
+        // must process strictly the first frame and return immediately without
+        // attempting to read a second frame (preventing synchronous server starvation).
+        let first = IpcRequest {
+            protocol_version: IPC_PROTOCOL_VERSION,
+            request_id: 1,
+            command: AgentCommand::GetVersion,
+        };
+        let second = IpcRequest {
+            protocol_version: IPC_PROTOCOL_VERSION,
+            request_id: 2,
+            command: AgentCommand::GetVersion,
+        };
+        let mut combined = frame_bytes(&first);
+        combined.extend_from_slice(&frame_bytes(&second));
+        let mut stream = Cursor::new(combined);
+        let mut handled = 0usize;
+        serve_stream(&mut stream, &mut |_| {
+            handled += 1;
+            Ok(crate::AgentResponse::InventoryStatuses(Vec::new()))
+        })
+        .unwrap();
+        assert_eq!(
+            handled, 1,
+            "ordinary IPC connections must strictly serve 1 frame and close immediately"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn desktop_tray_owner_mutex_tracks_live_ownership_across_threads() {
+        let endpoint = test_endpoint();
+        assert!(!super::is_desktop_tray_owner_held(&endpoint));
+
+        let guard = super::DesktopTrayOwnerGuard::acquire(&endpoint)
+            .unwrap()
+            .expect("first acquire succeeds");
+
+        // Probe from another thread (simulating Agent checking Desktop's mutex).
+        let ep_check = endpoint.clone();
+        let held_while_owned =
+            std::thread::spawn(move || super::is_desktop_tray_owner_held(&ep_check))
+                .join()
+                .unwrap();
+        assert!(held_while_owned, "mutex must report held while owned");
+
+        // Second acquire from another thread must return Ok(None).
+        let ep_second = endpoint.clone();
+        let second_acquired =
+            std::thread::spawn(move || super::DesktopTrayOwnerGuard::acquire(&ep_second).unwrap())
+                .join()
+                .unwrap();
+        assert!(second_acquired.is_none());
+
+        drop(guard);
+
+        let ep_after = endpoint.clone();
+        let held_after_drop =
+            std::thread::spawn(move || super::is_desktop_tray_owner_held(&ep_after))
+                .join()
+                .unwrap();
+        assert!(
+            !held_after_drop,
+            "mutex must report released immediately after owner drops"
+        );
     }
 
     #[cfg(windows)]
