@@ -1240,6 +1240,9 @@ fn p03_f3_ordinary_ipc_runners_disable_enable_reconcile_full_chain_with_helper_a
             selector_observation_unknown: false,
             legacy_generic_label_routing: false,
             same_scope_managed_collision: false,
+            scm_state: None,
+            listener_state: None,
+            reason_code: None,
         },
         PerRunnerObservation {
             local_runner_key: "runner-p03-isolated".to_string(),
@@ -1250,6 +1253,9 @@ fn p03_f3_ordinary_ipc_runners_disable_enable_reconcile_full_chain_with_helper_a
             selector_observation_unknown: false,
             legacy_generic_label_routing: false,
             same_scope_managed_collision: false,
+            scm_state: None,
+            listener_state: None,
+            reason_code: None,
         },
     ]);
 
@@ -1363,6 +1369,9 @@ fn p03_f3_ordinary_ipc_runners_disable_enable_reconcile_full_chain_with_helper_a
             selector_observation_unknown: false,
             legacy_generic_label_routing: false,
             same_scope_managed_collision: false,
+            scm_state: None,
+            listener_state: None,
+            reason_code: None,
         },
         PerRunnerObservation {
             local_runner_key: "runner-p03-isolated".to_string(),
@@ -1373,6 +1382,9 @@ fn p03_f3_ordinary_ipc_runners_disable_enable_reconcile_full_chain_with_helper_a
             selector_observation_unknown: false,
             legacy_generic_label_routing: false,
             same_scope_managed_collision: false,
+            scm_state: None,
+            listener_state: None,
+            reason_code: None,
         },
     ]);
 
@@ -1426,6 +1438,9 @@ fn p03_f3_ordinary_ipc_runners_disable_enable_reconcile_full_chain_with_helper_a
             selector_observation_unknown: false,
             legacy_generic_label_routing: false,
             same_scope_managed_collision: false,
+            scm_state: None,
+            listener_state: None,
+            reason_code: None,
         },
         PerRunnerObservation {
             local_runner_key: "runner-p03-isolated".to_string(),
@@ -1436,6 +1451,9 @@ fn p03_f3_ordinary_ipc_runners_disable_enable_reconcile_full_chain_with_helper_a
             selector_observation_unknown: false,
             legacy_generic_label_routing: false,
             same_scope_managed_collision: false,
+            scm_state: None,
+            listener_state: None,
+            reason_code: None,
         },
     ]);
 

@@ -25,6 +25,28 @@ pub enum RunnerPresentationStatus {
     Refused,
 }
 
+/// Independent read-only observation facets for one Runner.
+///
+/// SCM, Listener, Worker, remote admission, and control readiness stay
+/// separate. A missing sample is distinct from zero; a running SCM service is
+/// distinct from a verified Listener.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunnerObservationEvidence {
+    #[serde(default)]
+    pub scm_state: Option<DiscoveredLifecycle>,
+    #[serde(default)]
+    pub listener_state: Option<DiscoveredLifecycle>,
+    pub worker_present: bool,
+    pub ownership_verified: bool,
+    #[serde(default)]
+    pub selector_present: Option<bool>,
+    pub selector_observation_unknown: bool,
+    #[serde(default)]
+    pub reason_code: Option<ReasonCode>,
+    pub observed_at_unix_ms: u64,
+}
+
 /// Stable machine-facing summary of one registry record for IPC/CLI JSON.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -46,6 +68,9 @@ pub struct RunnerRecordView {
     pub item_applied: Option<bool>,
     #[serde(default)]
     pub item_reason_code: Option<ReasonCode>,
+    /// Separated observation facets for Desktop/CLI/tray consumers.
+    #[serde(default)]
+    pub observation: Option<RunnerObservationEvidence>,
 }
 
 fn default_presentation_status() -> RunnerPresentationStatus {
@@ -72,6 +97,7 @@ impl From<&RunnerRecord> for RunnerRecordView {
             resource_samples: Vec::new(),
             item_applied: None,
             item_reason_code: None,
+            observation: None,
         }
     }
 }
@@ -910,5 +936,60 @@ mod tests {
         assert_eq!(applied.records.len(), 2);
         assert!(applied.records.iter().all(|r| !r.desired_enabled));
         assert!(applied.records.iter().all(|r| r.item_applied == Some(true)));
+    }
+
+    #[test]
+    fn observation_facets_stay_separate_and_tolerate_older_read_only_payloads() {
+        let legacy_json = serde_json::json!({
+            "local_runner_key": "key-a",
+            "runner_id": 7,
+            "expected_runner_name": "fixture-7",
+            "desired_enabled": true,
+            "enrollment_state": "enrolled",
+            "managed_admission": true,
+            "backend_kind": "windows-service",
+            "presentation_status": "ENABLED"
+        });
+        let legacy: RunnerRecordView = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(legacy.observation, None);
+        assert!(legacy.resource_samples.is_empty());
+
+        let mut drifted = legacy;
+        drifted.presentation_status = RunnerPresentationStatus::Unknown;
+        drifted.observation = Some(RunnerObservationEvidence {
+            scm_state: Some(DiscoveredLifecycle::Listening),
+            listener_state: Some(DiscoveredLifecycle::Listening),
+            worker_present: false,
+            ownership_verified: false,
+            selector_present: None,
+            selector_observation_unknown: true,
+            reason_code: Some(ReasonCode::new("runners-service-binding-drift").unwrap()),
+            observed_at_unix_ms: 1_700_000_000_000,
+        });
+        let round_trip: RunnerRecordView =
+            serde_json::from_str(&serde_json::to_string(&drifted).unwrap()).unwrap();
+        assert_eq!(
+            round_trip.presentation_status,
+            RunnerPresentationStatus::Unknown
+        );
+        let obs = round_trip.observation.as_ref().unwrap();
+        assert_eq!(obs.scm_state, Some(DiscoveredLifecycle::Listening));
+        assert!(!obs.ownership_verified);
+        assert!(obs.selector_observation_unknown);
+        assert_eq!(
+            obs.reason_code.as_ref().map(ReasonCode::as_str),
+            Some("runners-service-binding-drift")
+        );
+
+        let unsupported_state = serde_json::json!({
+            "local_runner_key": "key-a",
+            "runner_id": 7,
+            "expected_runner_name": "fixture-7",
+            "desired_enabled": true,
+            "enrollment_state": "unsupported-future-state",
+            "managed_admission": true,
+            "backend_kind": "windows-service"
+        });
+        assert!(serde_json::from_value::<RunnerRecordView>(unsupported_state).is_err());
     }
 }

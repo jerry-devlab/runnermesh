@@ -27,6 +27,12 @@ pub struct PerRunnerObservation {
     pub legacy_generic_label_routing: bool,
     /// Another enrolled managed-admission runner shares this registration scope.
     pub same_scope_managed_collision: bool,
+    /// Raw SCM service state when the backend is a Windows Service.
+    pub scm_state: Option<DiscoveredLifecycle>,
+    /// Listener facet independent from SCM/Worker when process evidence exists.
+    pub listener_state: Option<DiscoveredLifecycle>,
+    /// Stable reason when observation is incomplete, drifted, or unavailable.
+    pub reason_code: Option<&'static str>,
 }
 
 /// Desired capacity for one runner after policy + per-runner intent.
@@ -483,6 +489,9 @@ mod tests {
             selector_observation_unknown: false,
             legacy_generic_label_routing: false,
             same_scope_managed_collision: false,
+            scm_state: None,
+            listener_state: None,
+            reason_code: None,
         }
     }
 

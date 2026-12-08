@@ -140,6 +140,9 @@ mod fixture {
                         selector_observation_unknown: false,
                         legacy_generic_label_routing: false,
                         same_scope_managed_collision: false,
+                        scm_state: None,
+                        listener_state: None,
+                        reason_code: None,
                     })
                 })
                 .collect()

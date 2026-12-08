@@ -1006,6 +1006,33 @@ mod tests {
     }
 
     #[test]
+    fn protocol_mismatch_refuses_mutating_runner_write_before_handler() {
+        let request = IpcRequest {
+            protocol_version: IPC_PROTOCOL_VERSION + 1,
+            request_id: 8,
+            command: AgentCommand::RunnersEnable {
+                local_runner_key: "key-a".to_owned(),
+                prepare_only: false,
+            },
+        };
+        let mut stream = Cursor::new(frame_bytes(&request));
+        serve_stream(&mut stream, &mut |_| {
+            unreachable!("mixed-version write must be refused before agent mutation")
+        })
+        .unwrap();
+        stream.set_position(request_frame_len(&request) as u64);
+        let response: IpcResponse = read_frame(&mut stream).unwrap();
+
+        assert_eq!(response.request_id, 8);
+        assert!(matches!(
+            response.body,
+            IpcResponseBody::Failure(ref failure)
+                if failure.code == IpcErrorCode::ProtocolVersionMismatch
+                    && failure.supported_protocol_version == Some(IPC_PROTOCOL_VERSION)
+        ));
+    }
+
+    #[test]
     fn agent_failure_is_a_typed_response_not_a_transport_string() {
         let request = IpcRequest {
             protocol_version: IPC_PROTOCOL_VERSION,
