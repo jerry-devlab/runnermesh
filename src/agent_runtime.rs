@@ -821,7 +821,7 @@ pub(crate) fn spawn_periodic_loop(
                 }
                 if let Ok(snapshot) = core.observe_decide_reconcile() {
                     if exit.after_drain.load(Ordering::Acquire)
-                        && snapshot.achieved_node_state == Some(crate::NodeState::Drained)
+                        && is_exit_after_drain_ready(&snapshot)
                     {
                         exit.requested.store(true, Ordering::Release);
                     }
@@ -1377,7 +1377,9 @@ fn spawn_pipe_loop(
                     .lock()
                     .map_err(|_| static_reason("agent-runtime-poisoned"))?;
                 let response = if matches!(command, AgentCommand::ExitAfterDrain) {
-                    if development_controls || !readiness.runner_control_configured {
+                    let has_runner_control =
+                        core.has_runner_control_authority(readiness.runner_control_configured);
+                    if development_controls || !has_runner_control {
                         // Development and unconfigured installed runtimes have
                         // no selector authority, so only the Agent exits.
                         exit.requested.store(true, Ordering::Release);
@@ -1385,10 +1387,10 @@ fn spawn_pipe_loop(
                             snapshot: core.snapshot(),
                         }
                     } else {
-                        // A configured runtime persists the conservative Work
-                        // intent, withdraws through the normal reconciler, and
-                        // remains alive until independent readback proves the
-                        // selector absent and any active Worker has completed.
+                        // A configured runtime (legacy binding and/or active
+                        // managed multi-runner records) persists Work, withdraws
+                        // through the normal cycle, and remains alive until
+                        // aggregate readback proves Drained with no bound Worker.
                         let response = core
                             .handle_command(AgentCommand::SetMode {
                                 mode: crate::UserMode::Work,
@@ -1396,7 +1398,7 @@ fn spawn_pipe_loop(
                             .map_err(|_| static_reason("agent-runtime-command-failed"))?;
                         if let AgentResponse::Accepted { snapshot } = &response {
                             exit.after_drain.store(true, Ordering::Release);
-                            if snapshot.achieved_node_state == Some(crate::NodeState::Drained) {
+                            if is_exit_after_drain_ready(snapshot) {
                                 exit.requested.store(true, Ordering::Release);
                             }
                         }
@@ -2290,12 +2292,14 @@ fn append_runtime_doctor_checks(
     let native_tray_ready = readiness.native_tray_ready.load(Ordering::Acquire);
     let desktop_tray_external = readiness.desktop_tray_external.load(Ordering::Acquire);
     let runtime_ready = (native_tray_ready || desktop_tray_external) && probes_ready;
-    let control_status = if readiness.runner_control_configured {
+    let runner_control_active = readiness.runner_control_configured
+        || snapshot.admission_control.lifecycle != crate::AdmissionLifecycleState::NotConfigured;
+    let control_status = if runner_control_active {
         admission_control_doctor_status(snapshot.admission_control.lifecycle)
     } else {
         DoctorStatus::Warn
     };
-    let local_binding_status = if !readiness.runner_control_configured {
+    let local_binding_status = if !runner_control_active {
         DoctorStatus::Warn
     } else if snapshot
         .admission_control
@@ -2366,15 +2370,18 @@ fn append_runtime_doctor_checks(
         check(
             "runner-admission-control",
             control_status,
-            (control_status != DoctorStatus::Pass).then_some(
-                if readiness.runner_control_configured {
-                    "runner-control-unhealthy"
-                } else {
-                    "runner-control-not-configured"
-                },
-            ),
+            (control_status != DoctorStatus::Pass).then_some(if runner_control_active {
+                "runner-control-unhealthy"
+            } else {
+                "runner-control-not-configured"
+            }),
         ),
     ]);
+}
+
+fn is_exit_after_drain_ready(snapshot: &crate::AgentSnapshot) -> bool {
+    snapshot.achieved_node_state == Some(crate::NodeState::Drained)
+        && !snapshot.admission_control.active_bound_worker
 }
 
 fn admission_control_doctor_status(lifecycle: crate::AdmissionLifecycleState) -> DoctorStatus {

@@ -581,6 +581,26 @@ fn classify_agent_safe_point(
     snapshot: &AgentSnapshot,
     runners: Option<&RunnerCommandReport>,
 ) -> SafePointObservation {
+    // Prefer honest aggregate admission_control when managed multi-runner (or
+    // legacy) control is configured. Defer on busy/draining; fail closed on
+    // unknown/refused; proceed only when genuinely idle / drained / not configured.
+    use runnermesh::AdmissionLifecycleState::{
+        Busy, DrainPending, Drained, Listening, NotConfigured, Refused, Unknown, WithdrawRequested,
+        WithdrawalBlocked, Withdrawing,
+    };
+    if snapshot.admission_control.active_bound_worker {
+        return SafePointObservation::ActiveBoundWork;
+    }
+    match snapshot.admission_control.lifecycle {
+        Busy | DrainPending | WithdrawRequested | Withdrawing => {
+            return SafePointObservation::ActiveBoundWork;
+        }
+        Unknown | Refused | WithdrawalBlocked => {
+            return SafePointObservation::Unknown;
+        }
+        Drained | Listening | NotConfigured => {}
+        _ => {}
+    }
     match snapshot.runner_phase {
         RunnerPhase::Busy | RunnerPhase::DrainPending | RunnerPhase::Stopping => {
             return SafePointObservation::ActiveBoundWork;
@@ -1384,6 +1404,39 @@ mod tests {
                 Some(&unknown_scm)
             ),
             SafePointObservation::Unknown
+        );
+
+        // Aggregate admission_control busy/draining/unknown must dominate.
+        let mut draining = make_snapshot(RunnerPhase::Listening);
+        draining.admission_control = AdmissionControlSnapshot {
+            desired: DesiredAdmissionState::Drained,
+            lifecycle: runnermesh::AdmissionLifecycleState::Withdrawing,
+            selector: runnermesh::AdmissionSelectorState::Present,
+            exact_runner_identity: runnermesh::ExactRunnerIdentityState::Verified,
+            reserved_label_ownership: runnermesh::ReservedLabelOwnershipState::Verified,
+            active_bound_worker: false,
+            reason_code: None,
+            retry: None,
+        };
+        draining.achieved_node_state = None;
+        assert_eq!(
+            super::classify_agent_safe_point(&draining, None),
+            SafePointObservation::ActiveBoundWork
+        );
+        let mut unknown_admission = draining.clone();
+        unknown_admission.admission_control.lifecycle =
+            runnermesh::AdmissionLifecycleState::Unknown;
+        assert_eq!(
+            super::classify_agent_safe_point(&unknown_admission, None),
+            SafePointObservation::Unknown
+        );
+        let mut drained = draining;
+        drained.admission_control.lifecycle = runnermesh::AdmissionLifecycleState::Drained;
+        drained.admission_control.selector = runnermesh::AdmissionSelectorState::Absent;
+        drained.achieved_node_state = Some(NodeState::Drained);
+        assert_eq!(
+            super::classify_agent_safe_point(&drained, None),
+            SafePointObservation::Idle
         );
     }
 
