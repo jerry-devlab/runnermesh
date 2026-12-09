@@ -1849,87 +1849,103 @@ impl<B: ScmControlBackend + Send + Sync + 'static> MultiRunnerLifecycleBackend
             let mut scm_state = None;
             let mut listener_state = None;
             let mut reason_code = None;
-            let (lifecycle, ownership, worker_present) = if is_user_session {
-                if let Some(transport_obs) = self
-                    .session
-                    .as_ref()
-                    .and_then(|s| s.observe_session_for_key(key))
-                {
-                    let busy = matches!(transport_obs, DiscoveredLifecycle::Busy);
-                    let valid_obs = !matches!(transport_obs, DiscoveredLifecycle::Unknown);
-                    listener_state = Some(transport_obs);
-                    if !valid_obs {
-                        reason_code = Some("runners-session-observation-unknown");
-                    }
-                    (transport_obs, valid_obs, busy)
-                } else if let Some(home) = runner_home {
-                    let (listener_active, worker_active, obs_ok) =
-                        crate::windows_runner_discovery::observe_runner_processes_for_home(home);
-                    if worker_active {
-                        listener_state = Some(DiscoveredLifecycle::Busy);
-                        (DiscoveredLifecycle::Busy, true, true)
-                    } else if !obs_ok {
-                        reason_code = Some("runners-process-evidence-incomplete");
-                        (DiscoveredLifecycle::Unknown, false, false)
-                    } else if listener_active {
-                        listener_state = Some(DiscoveredLifecycle::Listening);
-                        (DiscoveredLifecycle::Listening, true, false)
+            let (lifecycle, ownership, worker_present, process_evidence_complete) =
+                if is_user_session {
+                    if let Some(transport_obs) = self
+                        .session
+                        .as_ref()
+                        .and_then(|s| s.observe_session_for_key(key))
+                    {
+                        let busy = matches!(transport_obs, DiscoveredLifecycle::Busy);
+                        let valid_obs = !matches!(transport_obs, DiscoveredLifecycle::Unknown);
+                        listener_state = Some(transport_obs);
+                        if !valid_obs {
+                            reason_code = Some("runners-session-observation-unknown");
+                        }
+                        (transport_obs, valid_obs, busy, valid_obs)
+                    } else if let Some(home) = runner_home {
+                        let (listener_active, worker_active, obs_ok) =
+                            crate::windows_runner_discovery::observe_runner_processes_for_home(
+                                home,
+                            );
+                        if worker_active {
+                            // Preserve busy even when process evidence is incomplete.
+                            listener_state = Some(DiscoveredLifecycle::Busy);
+                            if !obs_ok {
+                                reason_code = Some("runners-process-evidence-incomplete");
+                            }
+                            (DiscoveredLifecycle::Busy, obs_ok, true, obs_ok)
+                        } else if !obs_ok {
+                            reason_code = Some("runners-process-evidence-incomplete");
+                            (DiscoveredLifecycle::Unknown, false, false, false)
+                        } else if listener_active {
+                            listener_state = Some(DiscoveredLifecycle::Listening);
+                            (DiscoveredLifecycle::Listening, true, false, true)
+                        } else {
+                            listener_state = Some(DiscoveredLifecycle::Stopped);
+                            (DiscoveredLifecycle::Stopped, true, false, true)
+                        }
                     } else {
-                        listener_state = Some(DiscoveredLifecycle::Stopped);
-                        (DiscoveredLifecycle::Stopped, true, false)
+                        reason_code = Some("runners-session-home-unregistered");
+                        (DiscoveredLifecycle::Unknown, false, false, false)
                     }
                 } else {
-                    reason_code = Some("runners-session-home-unregistered");
-                    (DiscoveredLifecycle::Unknown, false, false)
-                }
-            } else {
-                let service_query = target_reg
-                    .and_then(|r| r.service_name.as_deref())
-                    .unwrap_or(key.as_str());
+                    let service_query = target_reg
+                        .and_then(|r| r.service_name.as_deref())
+                        .unwrap_or(key.as_str());
 
-                let snap = self.helper.backend().query_exact(service_query);
-                match snap {
-                    Ok(s) => {
-                        scm_state = Some(s.observation.state);
-                        listener_state = s.listener_state;
-                        let effective_lifecycle = s.listener_state.unwrap_or(s.observation.state);
-                        let busy = s.worker_present.unwrap_or(false)
-                            || matches!(effective_lifecycle, DiscoveredLifecycle::Busy);
-                        // Refuse drift while planning, before the Agent can write the
-                        // selector or request a change through the SCM helper.
-                        let binding_matches = target_reg
-                            .and_then(|target| target.expected_service.as_ref())
-                            .is_none_or(|expected| {
-                                s.observation
-                                    .service_name
-                                    .eq_ignore_ascii_case(service_query)
-                                    && s.image_token.eq_ignore_ascii_case(&expected.image_token)
-                                    && s.execution_identity_token
-                                        .eq_ignore_ascii_case(&expected.execution_identity_token)
-                            });
-                        if !binding_matches {
-                            reason_code = Some("runners-service-binding-drift");
-                        } else if !s.observation.ownership_verified {
-                            reason_code = Some("runners-ownership-unverified");
-                        } else if matches!(s.observation.state, DiscoveredLifecycle::Unknown) {
-                            reason_code = Some("runners-scm-state-unknown");
-                        } else if matches!(effective_lifecycle, DiscoveredLifecycle::Unknown) {
-                            reason_code = Some("runners-process-evidence-incomplete");
+                    let snap = self.helper.backend().query_exact(service_query);
+                    match snap {
+                        Ok(s) => {
+                            scm_state = Some(s.observation.state);
+                            listener_state = s.listener_state;
+                            let effective_lifecycle =
+                                s.listener_state.unwrap_or(s.observation.state);
+                            let busy = s.worker_present.unwrap_or(false)
+                                || matches!(effective_lifecycle, DiscoveredLifecycle::Busy);
+                            let evidence_complete = s.process_evidence_complete.unwrap_or(
+                                !matches!(effective_lifecycle, DiscoveredLifecycle::Unknown)
+                                    && !matches!(s.observation.state, DiscoveredLifecycle::Unknown),
+                            );
+                            // Refuse drift while planning, before the Agent can write the
+                            // selector or request a change through the SCM helper.
+                            let binding_matches = target_reg
+                                .and_then(|target| target.expected_service.as_ref())
+                                .is_none_or(|expected| {
+                                    s.observation
+                                        .service_name
+                                        .eq_ignore_ascii_case(service_query)
+                                        && s.image_token.eq_ignore_ascii_case(&expected.image_token)
+                                        && s.execution_identity_token.eq_ignore_ascii_case(
+                                            &expected.execution_identity_token,
+                                        )
+                                });
+                            if !binding_matches {
+                                reason_code = Some("runners-service-binding-drift");
+                            } else if !s.observation.ownership_verified {
+                                reason_code = Some("runners-ownership-unverified");
+                            } else if matches!(s.observation.state, DiscoveredLifecycle::Unknown) {
+                                reason_code = Some("runners-scm-state-unknown");
+                            } else if !evidence_complete
+                                || matches!(effective_lifecycle, DiscoveredLifecycle::Unknown)
+                            {
+                                reason_code = Some("runners-process-evidence-incomplete");
+                            }
+                            (
+                                effective_lifecycle,
+                                s.observation.ownership_verified
+                                    && s.observation.image_path_matches
+                                    && binding_matches,
+                                busy,
+                                evidence_complete && binding_matches,
+                            )
                         }
-                        (
-                            effective_lifecycle,
-                            s.observation.ownership_verified
-                                && s.observation.image_path_matches
-                                && binding_matches,
-                            busy,
-                        )
+                        Err(_) => {
+                            reason_code = Some("runners-scm-query-unavailable");
+                            (DiscoveredLifecycle::Unknown, false, false, false)
+                        }
                     }
-                    Err(_) => {
-                        reason_code = Some("runners-scm-query-unavailable");
-                        (DiscoveredLifecycle::Unknown, false, false)
-                    }
-                }
-            };
+                };
 
             let (selector_present, selector_unknown, remote_busy) = match target_reg {
                 Some(reg) => {
@@ -1974,6 +1990,7 @@ impl<B: ScmControlBackend + Send + Sync + 'static> MultiRunnerLifecycleBackend
                 selector_present,
                 selector_observation_unknown: selector_unknown,
                 remote_busy,
+                process_evidence_complete,
                 legacy_generic_label_routing: false,
                 same_scope_managed_collision: false,
                 scm_state,
@@ -2395,8 +2412,13 @@ where
             // selector-absent result. Re-observe local + remote busy evidence first.
             let mut worker_present = obs.map(|o| o.worker_present).unwrap_or(false);
             let mut observed_lifecycle = result.observed_lifecycle;
+            let mut ownership_verified = obs.map(|o| o.ownership_verified).unwrap_or(false);
+            let mut process_evidence_complete =
+                obs.map(|o| o.process_evidence_complete).unwrap_or(false);
+            let mut post_withdraw_refresh: Option<PerRunnerObservation> = None;
             let withdrew_this_cycle =
                 result.plan == PerRunnerPlan::WithdrawSelector && selector_confirmed_absent;
+            let mut post_withdraw_defer = false;
             if withdrew_this_cycle {
                 let refreshed =
                     backend.observe_runners(std::slice::from_ref(&result.local_runner_key));
@@ -2404,11 +2426,32 @@ where
                     worker_present = fresh.worker_present;
                     observed_lifecycle = fresh.lifecycle;
                     remote_busy = fresh.remote_busy.or(remote_busy);
+                    ownership_verified = fresh.ownership_verified;
+                    process_evidence_complete = fresh.process_evidence_complete;
+                    let refresh_contradicts =
+                        fresh.selector_present != Some(false) || fresh.selector_observation_unknown;
+                    let refresh_busy = fresh.worker_present
+                        || fresh.remote_busy == Some(true)
+                        || fresh.lifecycle == DiscoveredLifecycle::Busy;
+                    if refresh_contradicts
+                        || !fresh.process_evidence_complete
+                        || !fresh.ownership_verified
+                        || refresh_busy
+                    {
+                        post_withdraw_defer = true;
+                    }
+                    post_withdraw_refresh = Some(fresh.clone());
+                } else {
+                    // Missing refresh: keep pre-withdrawal Worker sample out of drain claims.
+                    post_withdraw_defer = true;
+                    process_evidence_complete = false;
+                    ownership_verified = false;
                 }
             }
             let worker_busy = observed_lifecycle == DiscoveredLifecycle::Busy
                 || worker_present
-                || remote_busy == Some(true);
+                || remote_busy == Some(true)
+                || post_withdraw_defer;
             let worker_idle = !worker_busy;
 
             let plan_allows_stop = result.plan == PerRunnerPlan::Noop
@@ -2533,8 +2576,10 @@ where
             let scm_or_session_failed = reports[reports_before..]
                 .iter()
                 .any(|report| report.refusal_reason.is_some() || !report.applied);
-            let local_observation_complete = obs.is_some_and(|o| {
+            let evidence_for_complete = post_withdraw_refresh.as_ref().or(obs);
+            let local_observation_complete = evidence_for_complete.is_some_and(|o| {
                 o.ownership_verified
+                    && o.process_evidence_complete
                     && o.lifecycle != DiscoveredLifecycle::Unknown
                     && o.reason_code.is_none_or(|code| {
                         !matches!(
@@ -2552,7 +2597,9 @@ where
                                 | "runners-ownership-unverified"
                         )
                     })
-            });
+            }) && process_evidence_complete
+                && ownership_verified
+                && !post_withdraw_defer;
             let observation_complete =
                 local_observation_complete && !selector_unknown && selector_present.is_some();
             let refused_or_failed = dispatch_failed
@@ -2573,7 +2620,7 @@ where
                     selector_unknown,
                     observation_complete,
                     refused_or_failed,
-                    ownership_verified: obs.map(|o| o.ownership_verified).unwrap_or(false),
+                    ownership_verified,
                 });
             }
         }
@@ -3778,21 +3825,15 @@ where
             .as_ref()
             .map(|backend| backend.observe_runners(&[local_runner_key.to_owned()]))
             .and_then(|observations| observations.into_iter().next())
-            .map(|obs| {
-                let now_unix_ms = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|duration| duration.as_millis() as u64)
-                    .unwrap_or(0);
-                crate::RunnerObservationEvidence {
-                    scm_state: obs.scm_state,
-                    listener_state: obs.listener_state,
-                    worker_present: obs.worker_present,
-                    ownership_verified: obs.ownership_verified,
-                    selector_present: obs.selector_present,
-                    selector_observation_unknown: obs.selector_observation_unknown,
-                    reason_code: obs.reason_code.and_then(|code| ReasonCode::new(code).ok()),
-                    observed_at_unix_ms: now_unix_ms,
-                }
+            .map(|obs| crate::ConfigureAdmissionLocalEvidence {
+                scm_state: obs.scm_state,
+                listener_state: obs.listener_state,
+                worker_present: obs.worker_present,
+                ownership_verified: obs.ownership_verified,
+                process_evidence_complete: obs.process_evidence_complete,
+                selector_present: obs.selector_present,
+                selector_observation_unknown: obs.selector_observation_unknown,
+                remote_busy: obs.remote_busy,
             });
 
         if let Err(error) = validate_configure_admission(
@@ -4818,6 +4859,7 @@ mod tests {
                 lifecycle: DiscoveredLifecycle::Listening,
                 worker_present: false,
                 remote_busy: None,
+                process_evidence_complete: true,
                 selector_present: Some(true),
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
@@ -4832,6 +4874,7 @@ mod tests {
                 lifecycle: DiscoveredLifecycle::Listening,
                 worker_present: false,
                 remote_busy: None,
+                process_evidence_complete: true,
                 selector_present: Some(true),
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
@@ -4895,6 +4938,7 @@ mod tests {
                 lifecycle: DiscoveredLifecycle::Listening,
                 worker_present: false,
                 remote_busy: None,
+                process_evidence_complete: true,
                 selector_present: Some(true),
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
@@ -4909,6 +4953,7 @@ mod tests {
                 lifecycle: DiscoveredLifecycle::Busy,
                 worker_present: true,
                 remote_busy: None,
+                process_evidence_complete: true,
                 selector_present: Some(true),
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
@@ -4945,6 +4990,7 @@ mod tests {
                 lifecycle: DiscoveredLifecycle::Stopped,
                 worker_present: false,
                 remote_busy: None,
+                process_evidence_complete: true,
                 selector_present: Some(false),
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
@@ -4959,6 +5005,7 @@ mod tests {
                 lifecycle: DiscoveredLifecycle::Listening,
                 worker_present: false,
                 remote_busy: None,
+                process_evidence_complete: true,
                 selector_present: Some(true),
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
@@ -5053,6 +5100,7 @@ mod tests {
                 lifecycle: DiscoveredLifecycle::Stopped,
                 worker_present: false,
                 remote_busy: None,
+                process_evidence_complete: true,
                 selector_present: Some(false),
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
@@ -5067,6 +5115,7 @@ mod tests {
                 lifecycle: DiscoveredLifecycle::Listening,
                 worker_present: false,
                 remote_busy: None,
+                process_evidence_complete: true,
                 selector_present: Some(true),
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
@@ -5206,6 +5255,7 @@ mod tests {
                 lifecycle: DiscoveredLifecycle::Listening,
                 worker_present: false,
                 remote_busy: None,
+                process_evidence_complete: true,
                 selector_present: Some(true),
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
@@ -5220,6 +5270,7 @@ mod tests {
                 lifecycle: DiscoveredLifecycle::Listening,
                 worker_present: false,
                 remote_busy: None,
+                process_evidence_complete: true,
                 selector_present: Some(true),
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
@@ -5331,6 +5382,7 @@ mod tests {
                 lifecycle: DiscoveredLifecycle::Busy,
                 worker_present: true,
                 remote_busy: None,
+                process_evidence_complete: true,
                 selector_present: Some(false),
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
@@ -5345,6 +5397,7 @@ mod tests {
                 lifecycle: DiscoveredLifecycle::Stopped,
                 worker_present: false,
                 remote_busy: None,
+                process_evidence_complete: true,
                 selector_present: Some(false),
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
@@ -5562,6 +5615,7 @@ mod tests {
                 lifecycle: DiscoveredLifecycle::Listening,
                 worker_present: false,
                 remote_busy: None,
+                process_evidence_complete: true,
                 selector_present: Some(true),
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
@@ -5576,6 +5630,7 @@ mod tests {
                 lifecycle: DiscoveredLifecycle::Listening,
                 worker_present: true,
                 remote_busy: None,
+                process_evidence_complete: true,
                 selector_present: Some(true),
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
@@ -5629,6 +5684,7 @@ mod tests {
                 lifecycle: DiscoveredLifecycle::Listening,
                 worker_present: false,
                 remote_busy: None,
+                process_evidence_complete: true,
                 selector_present: Some(true),
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
@@ -5643,6 +5699,7 @@ mod tests {
                 lifecycle: DiscoveredLifecycle::Listening,
                 worker_present: true,
                 remote_busy: None,
+                process_evidence_complete: true,
                 selector_present: Some(true),
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
@@ -5668,6 +5725,7 @@ mod tests {
                 lifecycle: DiscoveredLifecycle::Listening,
                 worker_present: false,
                 remote_busy: None,
+                process_evidence_complete: true,
                 selector_present: None,
                 selector_observation_unknown: true,
                 legacy_generic_label_routing: false,
@@ -5682,6 +5740,7 @@ mod tests {
                 lifecycle: DiscoveredLifecycle::Listening,
                 worker_present: true,
                 remote_busy: None,
+                process_evidence_complete: true,
                 selector_present: Some(true),
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
@@ -5707,6 +5766,7 @@ mod tests {
                 lifecycle: DiscoveredLifecycle::Busy,
                 worker_present: true,
                 remote_busy: None,
+                process_evidence_complete: true,
                 selector_present: Some(false),
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
@@ -5721,6 +5781,7 @@ mod tests {
                 lifecycle: DiscoveredLifecycle::Listening,
                 worker_present: true,
                 remote_busy: None,
+                process_evidence_complete: true,
                 selector_present: Some(true),
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
@@ -5742,6 +5803,7 @@ mod tests {
                 lifecycle: DiscoveredLifecycle::Listening,
                 worker_present: false,
                 remote_busy: None,
+                process_evidence_complete: true,
                 selector_present: Some(false),
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
@@ -5756,6 +5818,7 @@ mod tests {
                 lifecycle: DiscoveredLifecycle::Listening,
                 worker_present: true,
                 remote_busy: None,
+                process_evidence_complete: true,
                 selector_present: Some(true),
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
@@ -5934,6 +5997,7 @@ mod tests {
             lifecycle: DiscoveredLifecycle::Listening,
             worker_present: false,
             remote_busy: None,
+            process_evidence_complete: true,
             selector_present: Some(false), // Needs to be advertised!
             selector_observation_unknown: false,
             legacy_generic_label_routing: false,
@@ -6048,6 +6112,7 @@ mod tests {
             lifecycle: DiscoveredLifecycle::Listening,
             worker_present: false,
             remote_busy: None,
+            process_evidence_complete: true,
             selector_present: Some(false),
             selector_observation_unknown: false,
             legacy_generic_label_routing: false,
@@ -6470,6 +6535,7 @@ mod tests {
                 lifecycle: DiscoveredLifecycle::Busy,
                 worker_present: true,
                 remote_busy: None,
+                process_evidence_complete: true,
                 selector_present: Some(true),
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
@@ -6484,6 +6550,7 @@ mod tests {
                 lifecycle: DiscoveredLifecycle::Stopped,
                 worker_present: false,
                 remote_busy: None,
+                process_evidence_complete: true,
                 selector_present: Some(false),
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
@@ -7212,6 +7279,7 @@ mod tests {
             lifecycle,
             worker_present,
             remote_busy: None,
+            process_evidence_complete: true,
             selector_present,
             selector_observation_unknown: selector_unknown,
             legacy_generic_label_routing: false,
@@ -7356,6 +7424,7 @@ mod tests {
             lifecycle: DiscoveredLifecycle::Unknown,
             worker_present: false,
             remote_busy: None,
+            process_evidence_complete: true,
             selector_present: None,
             selector_observation_unknown: true,
             legacy_generic_label_routing: false,
@@ -7700,6 +7769,78 @@ mod tests {
             if reason_code.as_str() == "runners-admission-credential-invalid"
         ));
         assert!(core.runner_registry.registry() == before.registry());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn missing_post_withdrawal_refresh_defers_drained() {
+        let root = temporary_root();
+        let mock_scm = crate::MockScmBackend::new();
+        let helper = PrivilegedScmHelper::new(mock_scm, LiveScmExecutionGate::CLOSED);
+        let sandbox_backend = Arc::new(SandboxMultiRunnerLifecycleBackend::new(helper));
+        sandbox_backend.set_selector_dispatch_verified(true);
+        let mut core = AgentCore::with_registry_store(
+            QueueObserver::new(vec![healthy_observation(); 24]),
+            RecordingReconciler::default(),
+            MemoryConfigStore::new(AgentConfig::default()),
+            build(),
+            Box::new(crate::FileRegistryStore::new(root.join("reg.json"))),
+        )
+        .unwrap();
+        core.set_multi_runner_backend(sandbox_backend.clone());
+        let identity = crate::OpaqueIdentityReference::new(
+            crate::WINDOWS_SID_SHA256_IDENTITY_PROVIDER,
+            "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        )
+        .unwrap();
+        let record = RunnerRecord {
+            local_runner_key: "runner-refresh".to_owned(),
+            registration_scope: RegistrationScope::Repository {
+                owner: "fixture-owner".to_owned(),
+                repository: "refresh".to_owned(),
+            },
+            runner_id: 55,
+            expected_runner_name: "fixture-55".to_owned(),
+            runner_home: root.join("home"),
+            work_root: root.join("work"),
+            execution_identity_ref: identity,
+            backend: RegistryBackendBinding::UserSession,
+            enrollment_state: EnrollmentState::Enrolled,
+            desired_enabled: false,
+            managed_admission: true,
+            credential_ref: Some(
+                crate::CredentialReference::new(
+                    crate::WINDOWS_CREDENTIAL_MANAGER_PROVIDER,
+                    "fixture-ref",
+                )
+                .unwrap(),
+            ),
+        };
+        core.runner_registry = crate::RunnerRegistryEditor::new(RunnerRegistry {
+            schema_version: crate::RUNNER_REGISTRY_SCHEMA_VERSION,
+            records: vec![record],
+            legacy_v01_binding_key: None,
+        })
+        .unwrap();
+        // Pre-withdrawal observation shows selector present; refresh returns empty.
+        sandbox_backend.set_observations(vec![obs(
+            "runner-refresh",
+            DiscoveredLifecycle::Listening,
+            false,
+            Some(true),
+            false,
+        )]);
+        core.handle_command(AgentCommand::SetMode {
+            mode: UserMode::Work,
+        })
+        .unwrap();
+        // Clear observations so post-withdrawal refresh is missing.
+        sandbox_backend.set_observations(Vec::new());
+        let snapshot = core.observe_decide_reconcile().unwrap();
+        assert_ne!(
+            snapshot.admission_control.lifecycle,
+            AdmissionLifecycleState::Drained
+        );
         let _ = fs::remove_dir_all(root);
     }
 }

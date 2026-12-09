@@ -137,6 +137,7 @@ mod fixture {
                         ownership_verified: true,
                         worker_present: lifecycle == DiscoveredLifecycle::Busy,
                         remote_busy: None,
+                        process_evidence_complete: true,
                         selector_present: Some(entry.selector),
                         selector_observation_unknown: false,
                         legacy_generic_label_routing: false,

@@ -776,6 +776,7 @@ pub(crate) fn spawn_periodic_loop(
     interval: Duration,
     discovery_interval: Duration,
     snapshot_sender: Option<Sender<AgentSnapshot>>,
+    legacy_runner_control_configured: bool,
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let mut next_scan = Instant::now() + discovery_interval;
@@ -821,7 +822,10 @@ pub(crate) fn spawn_periodic_loop(
                 }
                 if let Ok(snapshot) = core.observe_decide_reconcile() {
                     if exit.after_drain.load(Ordering::Acquire)
-                        && is_exit_after_drain_ready(&snapshot)
+                        && should_complete_pending_exit_after_drain(
+                            &snapshot,
+                            core.has_runner_control_authority(legacy_runner_control_configured),
+                        )
                     {
                         exit.requested.store(true, Ordering::Release);
                     }
@@ -953,6 +957,7 @@ fn start_agent_sandbox(
             config.poll_interval,
             discovery_interval,
             None,
+            false,
         ))
     } else {
         None
@@ -1098,6 +1103,7 @@ fn run_agent_internal(
         Duration::from_secs(1),
         crate::runner_inventory::DISCOVERY_INTERVAL,
         Some(snapshot_sender),
+        runner_control_configured,
     );
 
     let session = InstalledAgentRuntimeSession::new(
@@ -2389,6 +2395,14 @@ fn is_exit_after_drain_ready(snapshot: &crate::AgentSnapshot) -> bool {
         )
 }
 
+fn should_complete_pending_exit_after_drain(
+    snapshot: &crate::AgentSnapshot,
+    has_runner_control: bool,
+) -> bool {
+    is_exit_after_drain_ready(snapshot)
+        || (!has_runner_control && !snapshot.admission_control.active_bound_worker)
+}
+
 fn admission_control_doctor_status(lifecycle: crate::AdmissionLifecycleState) -> DoctorStatus {
     use crate::AdmissionLifecycleState::{
         Advertising, Busy, DrainPending, Drained, Full, Listening, ReAdvertising, Refused, Unknown,
@@ -2411,7 +2425,8 @@ fn static_reason(value: &'static str) -> ReasonCode {
 #[cfg(test)]
 mod tests {
     use super::{
-        admission_control_doctor_status, hard_safety_from_host, icon_for, is_exit_after_drain_ready,
+        admission_control_doctor_status, hard_safety_from_host, icon_for,
+        is_exit_after_drain_ready, should_complete_pending_exit_after_drain,
     };
     use crate::{
         AdmissionLifecycleState, DoctorStatus, HardSafetyState, HostEvidence, HostSnapshot,
@@ -2487,6 +2502,23 @@ mod tests {
             Some(NodeState::Offline),
             false
         )));
+        // Pending ExitAfterDrain after last managed detach becomes NotConfigured.
+        assert!(should_complete_pending_exit_after_drain(
+            &make(
+                AdmissionLifecycleState::NotConfigured,
+                Some(NodeState::Offline),
+                false
+            ),
+            false
+        ));
+        assert!(!should_complete_pending_exit_after_drain(
+            &make(
+                AdmissionLifecycleState::NotConfigured,
+                Some(NodeState::Offline),
+                false
+            ),
+            true
+        ));
     }
 
     #[test]
@@ -2560,6 +2592,7 @@ mod tests {
             Duration::from_millis(20),
             Duration::from_millis(500),
             None,
+            false,
         );
         thread::sleep(Duration::from_millis(80));
         let early = cache.exists();

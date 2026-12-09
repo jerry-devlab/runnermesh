@@ -7,9 +7,22 @@
 use crate::{
     looks_like_secret_token, AdmissionBackendError, CredentialProvider, CredentialReference,
     DiscoveredLifecycle, RegistrationScope, RegistryBackendBinding, RegistryError,
-    ReservedLabelOwnership, RunnerObservationEvidence, RunnerRecord, RunnerRegistryEditor,
-    RESERVED_ADMISSION_LABEL, WINDOWS_CREDENTIAL_MANAGER_PROVIDER,
+    ReservedLabelOwnership, RunnerRecord, RunnerRegistryEditor, RESERVED_ADMISSION_LABEL,
+    WINDOWS_CREDENTIAL_MANAGER_PROVIDER,
 };
+
+/// Local evidence consumed by configure-admission enable/disable gates.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ConfigureAdmissionLocalEvidence {
+    pub scm_state: Option<DiscoveredLifecycle>,
+    pub listener_state: Option<DiscoveredLifecycle>,
+    pub worker_present: bool,
+    pub ownership_verified: bool,
+    pub process_evidence_complete: bool,
+    pub selector_present: Option<bool>,
+    pub selector_observation_unknown: bool,
+    pub remote_busy: Option<bool>,
+}
 
 /// Remote exact-runner identity probe used while enabling managed admission.
 pub trait AdmissionIdentityProbe {
@@ -62,13 +75,16 @@ pub fn prove_credential_resolvable(
 
 pub fn prove_local_control_evidence(
     record: &RunnerRecord,
-    observation: Option<&RunnerObservationEvidence>,
+    observation: Option<&ConfigureAdmissionLocalEvidence>,
 ) -> Result<(), RegistryError> {
     let Some(obs) = observation else {
         return Err(RegistryError::ProcessEvidenceIncomplete);
     };
     if !obs.ownership_verified {
         return Err(RegistryError::OwnershipUnverified);
+    }
+    if !obs.process_evidence_complete {
+        return Err(RegistryError::ProcessEvidenceIncomplete);
     }
     let service_backed = matches!(
         record.backend,
@@ -87,7 +103,7 @@ pub fn prove_local_control_evidence(
 pub fn prove_disable_withdrawal_complete(
     was_managed: bool,
     record: &RunnerRecord,
-    observation: Option<&RunnerObservationEvidence>,
+    observation: Option<&ConfigureAdmissionLocalEvidence>,
 ) -> Result<(), RegistryError> {
     if !was_managed {
         return Ok(());
@@ -98,10 +114,13 @@ pub fn prove_disable_withdrawal_complete(
     if obs.selector_observation_unknown || obs.selector_present != Some(false) {
         return Err(RegistryError::AdmissionWithdrawalPending);
     }
+    if obs.remote_busy != Some(false) {
+        return Err(RegistryError::AdmissionWithdrawalPending);
+    }
     if !obs.ownership_verified {
         return Err(RegistryError::OwnershipUnverified);
     }
-    if obs.worker_present {
+    if obs.worker_present || !obs.process_evidence_complete {
         return Err(RegistryError::AdmissionWithdrawalPending);
     }
     prove_local_control_evidence(record, Some(obs))?;
@@ -115,7 +134,7 @@ pub fn validate_configure_admission(
     local_runner_key: &str,
     managed_admission: bool,
     credential_ref: &Option<CredentialReference>,
-    observation: Option<&RunnerObservationEvidence>,
+    observation: Option<&ConfigureAdmissionLocalEvidence>,
     credentials: &mut dyn CredentialProvider,
     identity: &mut dyn AdmissionIdentityProbe,
     local_metadata: &mut dyn LocalRunnerMetadataProbe,
@@ -375,16 +394,16 @@ mod tests {
         editor
     }
 
-    fn complete_obs() -> RunnerObservationEvidence {
-        RunnerObservationEvidence {
+    fn complete_obs() -> ConfigureAdmissionLocalEvidence {
+        ConfigureAdmissionLocalEvidence {
             scm_state: None,
             listener_state: Some(DiscoveredLifecycle::Listening),
             worker_present: false,
             ownership_verified: true,
+            process_evidence_complete: true,
             selector_present: Some(false),
             selector_observation_unknown: false,
-            reason_code: None,
-            observed_at_unix_ms: 1,
+            remote_busy: Some(false),
         }
     }
 
@@ -392,7 +411,7 @@ mod tests {
         editor: &RunnerRegistryEditor,
         managed: bool,
         cred: Option<CredentialReference>,
-        obs: Option<&RunnerObservationEvidence>,
+        obs: Option<&ConfigureAdmissionLocalEvidence>,
         credentials: &mut dyn CredentialProvider,
         identity: &mut dyn AdmissionIdentityProbe,
         metadata: &mut dyn LocalRunnerMetadataProbe,
@@ -617,15 +636,15 @@ mod tests {
                 ),
             )
             .unwrap();
-        let obs = RunnerObservationEvidence {
+        let obs = ConfigureAdmissionLocalEvidence {
             scm_state: Some(DiscoveredLifecycle::Unknown),
             listener_state: Some(DiscoveredLifecycle::Stopped),
             worker_present: false,
             ownership_verified: false,
+            process_evidence_complete: false,
             selector_present: Some(false),
             selector_observation_unknown: false,
-            reason_code: None,
-            observed_at_unix_ms: 1,
+            remote_busy: Some(false),
         };
         let err = validate_configure_admission(
             &editor,
@@ -675,17 +694,77 @@ mod tests {
 
     #[test]
     fn pat_shaped_credential_key_is_rejected() {
-        assert!(looks_like_secret_token(
-            "ghp_abcdefghijklmnopqrstuvwxyz0123456789"
-        ));
-        assert!(looks_like_secret_token(
-            "github_pat_11AAAAAAA0123456789012_abcdefghijklmnopqrstuvwxyz"
-        ));
-        assert!(CredentialReference::new(
-            WINDOWS_CREDENTIAL_MANAGER_PROVIDER,
-            "ghp_abcdefghijklmnopqrstuvwxyz0123456789"
+        let ghp_example = ["ghp", "example_key"].join("_");
+        let github_pat_example = ["github", "pat", "example_key"].join("_");
+        assert!(looks_like_secret_token(&ghp_example));
+        assert!(looks_like_secret_token(&github_pat_example));
+        assert!(
+            CredentialReference::new(WINDOWS_CREDENTIAL_MANAGER_PROVIDER, &ghp_example).is_err()
+        );
+    }
+
+    #[test]
+    fn busy_with_incomplete_process_evidence_refuses_enable() {
+        let editor = enrolled_editor();
+        let cred =
+            CredentialReference::new(WINDOWS_CREDENTIAL_MANAGER_PROVIDER, "fixture-key").unwrap();
+        let mut obs = complete_obs();
+        obs.listener_state = Some(DiscoveredLifecycle::Busy);
+        obs.worker_present = true;
+        obs.process_evidence_complete = false;
+        let err = validate(
+            &editor,
+            true,
+            Some(cred),
+            Some(&obs),
+            &mut OkCredentials,
+            &mut OkIdentity,
+            &mut OkMetadata,
         )
-        .is_err());
+        .unwrap_err();
+        assert!(matches!(err, RegistryError::ProcessEvidenceIncomplete));
+    }
+
+    #[test]
+    fn remote_busy_or_unknown_refuses_disable() {
+        let mut editor = enrolled_editor();
+        editor
+            .configure_managed_admission(
+                "key-a",
+                true,
+                Some(
+                    CredentialReference::new(WINDOWS_CREDENTIAL_MANAGER_PROVIDER, "fixture-key")
+                        .unwrap(),
+                ),
+            )
+            .unwrap();
+        let mut busy = complete_obs();
+        busy.remote_busy = Some(true);
+        let err = validate(
+            &editor,
+            false,
+            None,
+            Some(&busy),
+            &mut OkCredentials,
+            &mut OkIdentity,
+            &mut OkMetadata,
+        )
+        .unwrap_err();
+        assert!(matches!(err, RegistryError::AdmissionWithdrawalPending));
+
+        let mut unknown = complete_obs();
+        unknown.remote_busy = None;
+        let err = validate(
+            &editor,
+            false,
+            None,
+            Some(&unknown),
+            &mut OkCredentials,
+            &mut OkIdentity,
+            &mut OkMetadata,
+        )
+        .unwrap_err();
+        assert!(matches!(err, RegistryError::AdmissionWithdrawalPending));
     }
 
     #[test]

@@ -588,13 +588,15 @@ fn classify_agent_safe_point(
         Busy, DrainPending, Drained, Listening, NotConfigured, Refused, Unknown, WithdrawRequested,
         WithdrawalBlocked, Withdrawing,
     };
+    use runnermesh::AgentHealth;
+    if snapshot.health != AgentHealth::Healthy {
+        return SafePointObservation::Unknown;
+    }
     if snapshot.admission_control.active_bound_worker {
         return SafePointObservation::ActiveBoundWork;
     }
-    let aggregate_drained_or_idle = matches!(
-        snapshot.admission_control.lifecycle,
-        Drained | NotConfigured
-    );
+    let aggregate_verified_drained = snapshot.admission_control.lifecycle == Drained
+        && !snapshot.admission_control.active_bound_worker;
     match snapshot.admission_control.lifecycle {
         Busy | DrainPending | WithdrawRequested | Withdrawing => {
             return SafePointObservation::ActiveBoundWork;
@@ -609,9 +611,9 @@ fn classify_agent_safe_point(
         RunnerPhase::Busy | RunnerPhase::DrainPending | RunnerPhase::Stopping => {
             return SafePointObservation::ActiveBoundWork;
         }
-        // Registry-backed drained/NotConfigured Agents keep legacy runner_phase
-        // Unknown; do not reject a verified aggregate drain on that alone.
-        RunnerPhase::Unknown if !aggregate_drained_or_idle => {
+        // Registry-backed drained Agents keep legacy runner_phase Unknown; only
+        // verified aggregate Drained may bypass that phase guard.
+        RunnerPhase::Unknown if !aggregate_verified_drained => {
             return SafePointObservation::Unknown;
         }
         RunnerPhase::Unknown
@@ -1335,7 +1337,14 @@ mod tests {
         );
         assert_eq!(
             super::classify_agent_safe_point(&make_snapshot(RunnerPhase::Unknown), None),
-            SafePointObservation::Idle
+            SafePointObservation::Unknown
+        );
+
+        let mut degraded = make_snapshot(RunnerPhase::Stopped);
+        degraded.health = AgentHealth::Degraded;
+        assert_eq!(
+            super::classify_agent_safe_point(&degraded, None),
+            SafePointObservation::Unknown
         );
 
         let busy_report = RunnerCommandReport {

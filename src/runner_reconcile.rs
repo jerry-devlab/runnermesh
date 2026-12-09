@@ -25,6 +25,8 @@ pub struct PerRunnerObservation {
     pub selector_observation_unknown: bool,
     /// GitHub exact-runner busy readback when admission observation succeeded.
     pub remote_busy: Option<bool>,
+    /// False when Worker/Listener evidence is incomplete even if a busy signal was observed.
+    pub process_evidence_complete: bool,
     /// True when workflows targeting this runner use only generic labels.
     pub legacy_generic_label_routing: bool,
     /// Another enrolled managed-admission runner shares this registration scope.
@@ -494,6 +496,7 @@ mod tests {
             lifecycle,
             worker_present: worker,
             remote_busy: None,
+            process_evidence_complete: true,
             selector_present: selector,
             selector_observation_unknown: false,
             legacy_generic_label_routing: false,

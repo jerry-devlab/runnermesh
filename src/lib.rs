@@ -209,7 +209,7 @@ pub use runner_session_backend::{
 pub use runners_admission_config::{
     admission_binding_for_record, map_identity_probe_error, prove_credential_resolvable,
     prove_disable_withdrawal_complete, prove_local_control_evidence, validate_configure_admission,
-    AdmissionIdentityProbe, LocalRunnerMetadataProbe,
+    AdmissionIdentityProbe, ConfigureAdmissionLocalEvidence, LocalRunnerMetadataProbe,
 };
 #[cfg(windows)]
 pub use runners_admission_config::{

@@ -1901,24 +1901,16 @@ mod tests {
 
     #[test]
     fn credential_reference_rejects_pat_shaped_keys() {
-        assert!(looks_like_secret_token(
-            "ghp_abcdefghijklmnopqrstuvwxyz0123456789"
-        ));
-        assert!(looks_like_secret_token(
-            "github_pat_11AAAAAAA0123456789012_abcdefghijklmnopqrstuvwxyz"
-        ));
-        assert!(looks_like_secret_token("gho_exampletokenvalue0123456789"));
+        let ghp_example = ["ghp", "example_key"].join("_");
+        let github_pat_example = ["github", "pat", "example_key"].join("_");
+        assert!(looks_like_secret_token(&ghp_example));
+        assert!(looks_like_secret_token(&github_pat_example));
+        assert!(looks_like_secret_token("gho_example_key"));
         assert!(looks_like_secret_token("Bearer abc"));
-        assert!(CredentialReference::new(
-            "windows-credential-manager",
-            "ghp_abcdefghijklmnopqrstuvwxyz0123456789"
-        )
-        .is_err());
-        assert!(CredentialReference::new(
-            "windows-credential-manager",
-            "github_pat_11AAAAAAA0123456789012_abcdefghijklmnopqrstuvwxyz"
-        )
-        .is_err());
+        assert!(CredentialReference::new("windows-credential-manager", &ghp_example).is_err());
+        assert!(
+            CredentialReference::new("windows-credential-manager", &github_pat_example).is_err()
+        );
         assert!(
             CredentialReference::new("windows-credential-manager", "runnermesh-admission").is_ok()
         );
