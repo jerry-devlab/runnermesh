@@ -362,7 +362,7 @@
     if (
       action.action === 'configure-admission'
       && !action.managed_admission
-      && (action.credential_key || action.credential_provider)
+      && (action.credential_key != null || action.credential_provider != null)
     ) {
       admissionConfigProblem = '关闭受管准入时不能附带凭证引用'
       problem = admissionConfigProblem

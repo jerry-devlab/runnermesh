@@ -2422,7 +2422,10 @@ where
             if withdrew_this_cycle {
                 let refreshed =
                     backend.observe_runners(std::slice::from_ref(&result.local_runner_key));
-                if let Some(fresh) = refreshed.first() {
+                if let Some(fresh) = refreshed
+                    .iter()
+                    .find(|o| o.local_runner_key == result.local_runner_key)
+                {
                     worker_present = fresh.worker_present;
                     observed_lifecycle = fresh.lifecycle;
                     remote_busy = fresh.remote_busy.or(remote_busy);
@@ -2442,7 +2445,7 @@ where
                     }
                     post_withdraw_refresh = Some(fresh.clone());
                 } else {
-                    // Missing refresh: keep pre-withdrawal Worker sample out of drain claims.
+                    // Missing/unmatched refresh: sibling observations must not satisfy the target.
                     post_withdraw_defer = true;
                     process_evidence_complete = false;
                     ownership_verified = false;
@@ -3824,7 +3827,11 @@ where
             .multi_runner_backend
             .as_ref()
             .map(|backend| backend.observe_runners(&[local_runner_key.to_owned()]))
-            .and_then(|observations| observations.into_iter().next())
+            .and_then(|observations| {
+                observations
+                    .into_iter()
+                    .find(|o| o.local_runner_key == local_runner_key)
+            })
             .map(|obs| crate::ConfigureAdmissionLocalEvidence {
                 scm_state: obs.scm_state,
                 listener_state: obs.listener_state,
@@ -7841,6 +7848,204 @@ mod tests {
             snapshot.admission_control.lifecycle,
             AdmissionLifecycleState::Drained
         );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn sibling_idle_post_withdrawal_refresh_does_not_satisfy_target() {
+        let root = temporary_root();
+        let mock_scm = crate::MockScmBackend::new();
+        let helper = PrivilegedScmHelper::new(mock_scm, LiveScmExecutionGate::CLOSED);
+        let sandbox_backend = Arc::new(SandboxMultiRunnerLifecycleBackend::new(helper));
+        sandbox_backend.set_selector_dispatch_verified(true);
+        let mut core = AgentCore::with_registry_store(
+            QueueObserver::new(vec![healthy_observation(); 24]),
+            RecordingReconciler::default(),
+            MemoryConfigStore::new(AgentConfig::default()),
+            build(),
+            Box::new(crate::FileRegistryStore::new(root.join("reg.json"))),
+        )
+        .unwrap();
+        core.set_multi_runner_backend(sandbox_backend.clone());
+        let identity = crate::OpaqueIdentityReference::new(
+            crate::WINDOWS_SID_SHA256_IDENTITY_PROVIDER,
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        )
+        .unwrap();
+        let record = RunnerRecord {
+            local_runner_key: "runner-target".to_owned(),
+            registration_scope: RegistrationScope::Repository {
+                owner: "fixture-owner".to_owned(),
+                repository: "target".to_owned(),
+            },
+            runner_id: 56,
+            expected_runner_name: "fixture-56".to_owned(),
+            runner_home: root.join("home"),
+            work_root: root.join("work"),
+            execution_identity_ref: identity,
+            backend: RegistryBackendBinding::UserSession,
+            enrollment_state: EnrollmentState::Enrolled,
+            desired_enabled: false,
+            managed_admission: true,
+            credential_ref: Some(
+                crate::CredentialReference::new(
+                    crate::WINDOWS_CREDENTIAL_MANAGER_PROVIDER,
+                    "fixture-ref",
+                )
+                .unwrap(),
+            ),
+        };
+        core.runner_registry = crate::RunnerRegistryEditor::new(RunnerRegistry {
+            schema_version: crate::RUNNER_REGISTRY_SCHEMA_VERSION,
+            records: vec![record],
+            legacy_v01_binding_key: None,
+        })
+        .unwrap();
+        core.handle_command(AgentCommand::SetMode {
+            mode: UserMode::Work,
+        })
+        .unwrap();
+        // Only a sibling idle observation is available on refresh; unmatched keys
+        // must not satisfy the target's post-withdrawal evidence.
+        let mut sibling = obs(
+            "runner-sibling",
+            DiscoveredLifecycle::Stopped,
+            false,
+            Some(false),
+            false,
+        );
+        sibling.remote_busy = Some(false);
+        sandbox_backend.set_observations(vec![sibling]);
+        let snapshot = core.observe_decide_reconcile().unwrap();
+        assert_ne!(
+            snapshot.admission_control.lifecycle,
+            AdmissionLifecycleState::Drained
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn configure_disable_ignores_sibling_idle_observation() {
+        struct OkCreds;
+        impl crate::CredentialProvider for OkCreds {
+            fn resolve(
+                &mut self,
+                _reference: &crate::CredentialReference,
+            ) -> Result<crate::CredentialLease, crate::AdmissionBackendError> {
+                crate::CredentialLease::from_secret(b"synthetic-token-shape")
+                    .map_err(|_| crate::AdmissionBackendError::CredentialMalformed)
+            }
+        }
+        struct OkId;
+        impl crate::AdmissionIdentityProbe for OkId {
+            fn prove_exact_runner(
+                &mut self,
+                _scope: &RegistrationScope,
+                _runner_id: u64,
+                _expected_runner_name: &str,
+                _credential_ref: &crate::CredentialReference,
+            ) -> Result<(), crate::RegistryError> {
+                Ok(())
+            }
+        }
+        struct OkMeta;
+        impl crate::LocalRunnerMetadataProbe for OkMeta {
+            fn prove_local_metadata(
+                &mut self,
+                _record: &RunnerRecord,
+                _credential_ref: &crate::CredentialReference,
+            ) -> Result<(), crate::RegistryError> {
+                Ok(())
+            }
+        }
+
+        let root = temporary_root();
+        let mock_scm = crate::MockScmBackend::new();
+        let helper = PrivilegedScmHelper::new(mock_scm, LiveScmExecutionGate::CLOSED);
+        let sandbox_backend = Arc::new(SandboxMultiRunnerLifecycleBackend::new(helper));
+        let mut core = AgentCore::with_registry_store(
+            QueueObserver::new(vec![healthy_observation(); 8]),
+            RecordingReconciler::default(),
+            MemoryConfigStore::new(AgentConfig::default()),
+            build(),
+            Box::new(crate::FileRegistryStore::new(root.join("reg.json"))),
+        )
+        .unwrap();
+        core.set_multi_runner_backend(sandbox_backend.clone());
+        let identity = crate::OpaqueIdentityReference::new(
+            crate::WINDOWS_SID_SHA256_IDENTITY_PROVIDER,
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        )
+        .unwrap();
+        let record = RunnerRecord {
+            local_runner_key: "runner-cfg".to_owned(),
+            registration_scope: RegistrationScope::Repository {
+                owner: "fixture-owner".to_owned(),
+                repository: "cfg".to_owned(),
+            },
+            runner_id: 8,
+            expected_runner_name: "fixture-8".to_owned(),
+            runner_home: root.join("home"),
+            work_root: root.join("work"),
+            execution_identity_ref: identity,
+            backend: RegistryBackendBinding::UserSession,
+            enrollment_state: EnrollmentState::Enrolled,
+            desired_enabled: true,
+            managed_admission: true,
+            credential_ref: Some(
+                crate::CredentialReference::new(
+                    crate::WINDOWS_CREDENTIAL_MANAGER_PROVIDER,
+                    "original-ref",
+                )
+                .unwrap(),
+            ),
+        };
+        core.runner_registry = crate::RunnerRegistryEditor::new(RunnerRegistry {
+            schema_version: crate::RUNNER_REGISTRY_SCHEMA_VERSION,
+            records: vec![record],
+            legacy_v01_binding_key: None,
+        })
+        .unwrap();
+        let before = core.runner_registry.clone();
+        // Sibling idle+complete is listed first so a naive .first() would pass
+        // disable gates for a still-busy target.
+        let mut sibling = obs(
+            "runner-sibling",
+            DiscoveredLifecycle::Stopped,
+            false,
+            Some(false),
+            false,
+        );
+        sibling.remote_busy = Some(false);
+        sibling.listener_state = Some(DiscoveredLifecycle::Stopped);
+        let mut target = obs(
+            "runner-cfg",
+            DiscoveredLifecycle::Busy,
+            true,
+            Some(true),
+            false,
+        );
+        target.remote_busy = Some(true);
+        sandbox_backend.set_observations(vec![sibling, target]);
+        let response = core
+            .configure_admission_with(
+                "runner-cfg",
+                false,
+                None,
+                false,
+                &mut OkCreds,
+                &mut OkId,
+                &mut OkMeta,
+            )
+            .unwrap();
+        assert!(matches!(
+            response,
+            AgentResponse::Rejected { reason_code }
+            if reason_code.as_str() == "runners-admission-withdrawal-pending"
+                || reason_code.as_str() == "runners-process-evidence-incomplete"
+                || reason_code.as_str() == "runners-ownership-unverified"
+        ));
+        assert!(core.runner_registry.registry() == before.registry());
         let _ = fs::remove_dir_all(root);
     }
 }

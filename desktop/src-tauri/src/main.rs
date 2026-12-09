@@ -146,13 +146,10 @@ impl DesktopAction {
                 credential_provider,
                 prepare,
             } => {
-                let provider_present = credential_provider
-                    .as_ref()
-                    .is_some_and(|value| !value.trim().is_empty());
-                let key_present = credential_key
-                    .as_ref()
-                    .is_some_and(|value| !value.trim().is_empty());
-                if !managed_admission && (key_present || provider_present) {
+                // Reject any Some(_) on disable before trimming — empty/whitespace
+                // must not slip past as "absent".
+                if !managed_admission && (credential_key.is_some() || credential_provider.is_some())
+                {
                     return Err(
                         "closing managed admission must not include credential fields".to_owned(),
                     );
@@ -504,6 +501,42 @@ mod tray_ownership_tests {
         .into_agent_command()
         .expect_err("provider-only disable must fail closed");
         assert!(err.contains("credential"));
+    }
+
+    #[test]
+    fn configure_admission_rejects_empty_and_whitespace_credential_on_disable() {
+        let empty = DesktopAction::ConfigureAdmission {
+            key: "runner-a".to_owned(),
+            managed_admission: false,
+            credential_key: Some(String::new()),
+            credential_provider: None,
+            prepare: false,
+        }
+        .into_agent_command()
+        .expect_err("empty credential_key on disable must fail before trim");
+        assert!(empty.contains("credential"));
+
+        let whitespace = DesktopAction::ConfigureAdmission {
+            key: "runner-a".to_owned(),
+            managed_admission: false,
+            credential_key: Some("   ".to_owned()),
+            credential_provider: None,
+            prepare: false,
+        }
+        .into_agent_command()
+        .expect_err("whitespace credential_key on disable must fail before trim");
+        assert!(whitespace.contains("credential"));
+
+        let empty_provider = DesktopAction::ConfigureAdmission {
+            key: "runner-a".to_owned(),
+            managed_admission: false,
+            credential_key: None,
+            credential_provider: Some(String::new()),
+            prepare: false,
+        }
+        .into_agent_command()
+        .expect_err("empty credential_provider on disable must fail before trim");
+        assert!(empty_provider.contains("credential"));
     }
 
     #[test]

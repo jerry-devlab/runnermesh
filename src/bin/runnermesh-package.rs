@@ -595,8 +595,7 @@ fn classify_agent_safe_point(
     if snapshot.admission_control.active_bound_worker {
         return SafePointObservation::ActiveBoundWork;
     }
-    let aggregate_verified_drained = snapshot.admission_control.lifecycle == Drained
-        && !snapshot.admission_control.active_bound_worker;
+    let aggregate_verified_drained = snapshot.admission_control.achieved_drained();
     match snapshot.admission_control.lifecycle {
         Busy | DrainPending | WithdrawRequested | Withdrawing => {
             return SafePointObservation::ActiveBoundWork;
@@ -612,7 +611,7 @@ fn classify_agent_safe_point(
             return SafePointObservation::ActiveBoundWork;
         }
         // Registry-backed drained Agents keep legacy runner_phase Unknown; only
-        // verified aggregate Drained may bypass that phase guard.
+        // achieved_drained() (selector/identity/ownership verified) may bypass.
         RunnerPhase::Unknown if !aggregate_verified_drained => {
             return SafePointObservation::Unknown;
         }
@@ -1460,6 +1459,22 @@ mod tests {
         assert_eq!(
             super::classify_agent_safe_point(&drained, None),
             SafePointObservation::Idle
+        );
+
+        // Lifecycle Drained alone is insufficient when identity/ownership is unverified.
+        let mut unverified = drained;
+        unverified.admission_control.exact_runner_identity =
+            runnermesh::ExactRunnerIdentityState::Unknown;
+        unverified.admission_control.reserved_label_ownership =
+            runnermesh::ReservedLabelOwnershipState::Unknown;
+        unverified.achieved_node_state = None;
+        assert!(
+            !unverified.admission_control.achieved_drained(),
+            "unverified selector/identity/ownership must not claim achieved_drained"
+        );
+        assert_eq!(
+            super::classify_agent_safe_point(&unverified, None),
+            SafePointObservation::Unknown
         );
     }
 
