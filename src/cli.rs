@@ -210,6 +210,9 @@ fn parse_configure_admission_cli(
     if managed_admission && credential_key.is_none() {
         return Err(CliError::Usage);
     }
+    if !managed_admission && credential_key.is_some() {
+        return Err(CliError::Usage);
+    }
     let credential_ref = match credential_key {
         Some(key) => {
             let provider = credential_provider

@@ -35,8 +35,12 @@ struct SelectorFixture {
 }
 
 impl MultiRunnerAdmissionCoordinator for SelectorFixture {
-    fn observe_selector(&self, scope: &RegistrationScope, id: u64) -> Result<Option<bool>, String> {
-        self.store.observe_selector(scope, id)
+    fn observe_selector_detail(
+        &self,
+        scope: &RegistrationScope,
+        id: u64,
+    ) -> Result<crate::AdmissionSelectorObservation, String> {
+        self.store.observe_selector_detail(scope, id)
     }
 
     fn advertise_selector(&self, scope: &RegistrationScope, id: u64) -> Result<bool, String> {
@@ -45,7 +49,11 @@ impl MultiRunnerAdmissionCoordinator for SelectorFixture {
         Ok(result)
     }
 
-    fn withdraw_selector(&self, scope: &RegistrationScope, id: u64) -> Result<bool, String> {
+    fn withdraw_selector(
+        &self,
+        scope: &RegistrationScope,
+        id: u64,
+    ) -> Result<(bool, Option<bool>), String> {
         let result = self.store.withdraw_selector(scope, id)?;
         if id == 1 {
             if let Some(scm) = self.assign_during_withdrawal.lock().unwrap().take() {

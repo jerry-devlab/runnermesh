@@ -25,6 +25,17 @@
   const format = (value: string) => statuses[value] ?? value
   const backend = (value: string) => backendNames[value] ?? value
   const explain = (error: unknown) => error instanceof Error ? error.message : String(error)
+  const looksLikeSecretToken = (value: string) => {
+    const lower = value.toLowerCase()
+    return lower.startsWith('ghp_')
+      || lower.startsWith('github_pat_')
+      || lower.startsWith('gho_')
+      || lower.startsWith('ghu_')
+      || lower.startsWith('ghs_')
+      || lower.startsWith('ghr_')
+      || lower.includes('bearer ')
+      || /\s/.test(value)
+  }
   const fmtBytes = (value: number) => `${(value / 1048576).toFixed(1)} MiB`
   const scanTime = (value: number) => new Date(value).toLocaleString('zh-CN', { hour12: false })
   const lifeNames = { listening: '监听中', stopped: '已停止', busy: '忙碌', unknown: '待核验' }
@@ -340,6 +351,19 @@
   }
 
   async function request(title: string, explanation: string, action: Action) {
+    if (action.action === 'configure-admission' && action.managed_admission) {
+      const key = (action.credential_key ?? '').trim()
+      if (!key || looksLikeSecretToken(key)) {
+        admissionConfigProblem = '请填写 Windows 凭据管理器中的名称，不要粘贴 PAT 明文'
+        problem = admissionConfigProblem
+        return
+      }
+    }
+    if (action.action === 'configure-admission' && !action.managed_admission && action.credential_key) {
+      admissionConfigProblem = '关闭受管准入时不能附带凭证引用'
+      problem = admissionConfigProblem
+      return
+    }
     pending = { title, explanation, action }
     await tick()
     dialogs.showModal()
@@ -485,7 +509,7 @@
                   <small class="muted">仅填写 Windows 凭据管理器中的名称，切勿粘贴 PAT 明文</small>
                 </div>
                 <div class="actions">
-                  <button disabled={!connected || busy || !credentialKeyDraft.trim()} onclick={() => runner && request('启用受管准入', '将核验本机证据与远端精确 Runner 身份后写入受管路由。', { action: 'configure-admission', key: runner.local_runner_key, managed_admission: true, credential_key: credentialKeyDraft.trim(), credential_provider: 'windows-credential-manager', prepare: false })}>启用受管准入</button>
+                  <button disabled={!connected || busy || !credentialKeyDraft.trim() || looksLikeSecretToken(credentialKeyDraft.trim())} onclick={() => runner && request('启用受管准入', '将核验本机证据与远端精确 Runner 身份后写入受管路由。', { action: 'configure-admission', key: runner.local_runner_key, managed_admission: true, credential_key: credentialKeyDraft.trim(), credential_provider: 'windows-credential-manager', prepare: false })}>启用受管准入</button>
                   <button disabled={!connected || busy || !runner.managed_admission} onclick={() => runner && request('关闭受管准入', '仅在确认已撤出 runnermesh-admit 且 Worker 空闲后关闭。', { action: 'configure-admission', key: runner.local_runner_key, managed_admission: false, credential_key: null, credential_provider: null, prepare: false })}>关闭受管准入</button>
                   <button disabled={!connected || busy} onclick={() => runner && run({ action: 'reconcile', key: runner.local_runner_key }, '重新核对状态', 'runners')}>重新核对状态</button>
                   {#if runner.presentation_status === 'STOPPED' && !runner.desired_enabled}<button disabled={!connected || busy} onclick={() => runner && request('移出本机管理', '保留 GitHub 注册和工作目录。', { action: 'forget', key: runner.local_runner_key })}>移出管理</button>{/if}

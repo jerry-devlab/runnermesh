@@ -142,7 +142,26 @@ impl From<DesktopAction> for AgentCommand {
                 credential_provider,
                 prepare,
             } => {
+                // Credential fields on disable are never forwarded as a silent clear.
+                if !managed_admission {
+                    let credential_ref = credential_key.as_ref().map(|_| {
+                        runnermesh::CredentialReference::new(
+                            runnermesh::WINDOWS_CREDENTIAL_MANAGER_PROVIDER,
+                            "rejected-on-disable",
+                        )
+                        .expect("synthetic reject marker")
+                    });
+                    return Self::RunnersConfigureAdmission {
+                        local_runner_key: key,
+                        managed_admission: false,
+                        credential_ref,
+                        prepare_only: prepare,
+                    };
+                }
                 let credential_ref = credential_key.and_then(|key_name| {
+                    if runnermesh::looks_like_secret_token(&key_name) {
+                        return None;
+                    }
                     let provider = credential_provider.unwrap_or_else(|| {
                         runnermesh::WINDOWS_CREDENTIAL_MANAGER_PROVIDER.to_owned()
                     });

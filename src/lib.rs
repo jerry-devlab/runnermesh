@@ -58,24 +58,25 @@ pub mod windows_supervisor;
 pub mod windows_tray_theme;
 
 pub use admission::{
-    AdmissionAgentReconciler, AdmissionBackendError, AdmissionBinding, AdmissionControlBackend,
-    AdmissionControlSnapshot, AdmissionController, AdmissionLifecycleState, AdmissionSelectorState,
-    CredentialLease, CredentialProvider, CredentialReference, DesiredAdmissionState,
-    ExactRunnerIdentityState, GithubHttpRequest, GithubHttpResponse, GithubHttpTransport,
-    GithubRestAdmissionBackend, GithubTransportError, HttpMethod, LocalAdmissionEvidence,
-    RegistrationScope, RemoteAdmissionObservation, ReservedLabelOwnership,
-    ReservedLabelOwnershipState, RetryDirective, RetryPolicy, RESERVED_ADMISSION_LABEL,
+    looks_like_secret_token, AdmissionAgentReconciler, AdmissionBackendError, AdmissionBinding,
+    AdmissionControlBackend, AdmissionControlSnapshot, AdmissionController,
+    AdmissionLifecycleState, AdmissionSelectorState, CredentialLease, CredentialProvider,
+    CredentialReference, DesiredAdmissionState, ExactRunnerIdentityState, GithubHttpRequest,
+    GithubHttpResponse, GithubHttpTransport, GithubRestAdmissionBackend, GithubTransportError,
+    HttpMethod, LocalAdmissionEvidence, RegistrationScope, RemoteAdmissionObservation,
+    ReservedLabelOwnership, ReservedLabelOwnershipState, RetryDirective, RetryPolicy,
+    RESERVED_ADMISSION_LABEL,
 };
 pub use agent::{
-    AdmissionBackendFactory, AdmissionCoordinatorFactory, AgentConfig, AgentCore, AgentCoreError,
-    AgentObservation, AgentObserver, AgentReconciler, AuthoritativeMultiRunnerLifecycleBackend,
-    BoundRunnerAdmissionCoordinator, ConfigStore, ConfigStoreError, FileConfigStore,
-    GatedUserSessionProcessTransport, InProcessAdmissionCoordinator,
-    InertUserSessionProcessTransport, LiveSessionExecutionGate, MemoryConfigStore,
-    MultiRunnerAdmissionCoordinator, MultiRunnerLifecycleBackend, MultiRunnerSessionCoordinator,
-    SandboxMultiRunnerLifecycleBackend, SimulatedUserSessionProcessTransport,
-    StandardSessionCoordinator, SyntheticSessionTestGrant, UserSessionProcessTransport,
-    CONFIG_SCHEMA_VERSION,
+    AdmissionBackendFactory, AdmissionCoordinatorFactory, AdmissionSelectorObservation,
+    AgentConfig, AgentCore, AgentCoreError, AgentObservation, AgentObserver, AgentReconciler,
+    AuthoritativeMultiRunnerLifecycleBackend, BoundRunnerAdmissionCoordinator, ConfigStore,
+    ConfigStoreError, FileConfigStore, GatedUserSessionProcessTransport,
+    InProcessAdmissionCoordinator, InertUserSessionProcessTransport, LiveSessionExecutionGate,
+    MemoryConfigStore, MultiRunnerAdmissionCoordinator, MultiRunnerLifecycleBackend,
+    MultiRunnerSessionCoordinator, SandboxMultiRunnerLifecycleBackend,
+    SimulatedUserSessionProcessTransport, StandardSessionCoordinator, SyntheticSessionTestGrant,
+    UserSessionProcessTransport, CONFIG_SCHEMA_VERSION,
 };
 #[cfg(windows)]
 pub use agent_runtime::{
@@ -205,12 +206,14 @@ pub use runner_session_backend::{
     PreparedSessionAction, SessionBackendRefusal, SessionObservation, SessionPrepareOutcome,
     SyntheticUserSessionBackend,
 };
-#[cfg(windows)]
-pub use runners_admission_config::WindowsAdmissionIdentityProbe;
 pub use runners_admission_config::{
     admission_binding_for_record, map_identity_probe_error, prove_credential_resolvable,
     prove_disable_withdrawal_complete, prove_local_control_evidence, validate_configure_admission,
-    AdmissionIdentityProbe,
+    AdmissionIdentityProbe, LocalRunnerMetadataProbe,
+};
+#[cfg(windows)]
+pub use runners_admission_config::{
+    WindowsAdmissionIdentityProbe, WindowsLocalRunnerMetadataProbe,
 };
 pub use runtime::{
     AdmissionDecision, AgentCommand, AgentHealth, AgentResponse, AgentSnapshot, BuildProvenance,

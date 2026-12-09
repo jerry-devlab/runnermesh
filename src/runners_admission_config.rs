@@ -5,10 +5,10 @@
 //! `AgentCommand::RunnersConfigureAdmission`.
 
 use crate::{
-    AdmissionBackendError, CredentialProvider, CredentialReference, DiscoveredLifecycle,
-    RegistrationScope, RegistryError, ReservedLabelOwnership, RunnerObservationEvidence,
-    RunnerRecord, RunnerRegistryEditor, RESERVED_ADMISSION_LABEL,
-    WINDOWS_CREDENTIAL_MANAGER_PROVIDER,
+    looks_like_secret_token, AdmissionBackendError, CredentialProvider, CredentialReference,
+    DiscoveredLifecycle, RegistrationScope, RegistryBackendBinding, RegistryError,
+    ReservedLabelOwnership, RunnerObservationEvidence, RunnerRecord, RunnerRegistryEditor,
+    RESERVED_ADMISSION_LABEL, WINDOWS_CREDENTIAL_MANAGER_PROVIDER,
 };
 
 /// Remote exact-runner identity probe used while enabling managed admission.
@@ -22,13 +22,25 @@ pub trait AdmissionIdentityProbe {
     ) -> Result<(), RegistryError>;
 }
 
+/// Local `.runner` metadata probe used while enabling managed admission.
+pub trait LocalRunnerMetadataProbe {
+    fn prove_local_metadata(
+        &mut self,
+        record: &RunnerRecord,
+        credential_ref: &CredentialReference,
+    ) -> Result<(), RegistryError>;
+}
+
 /// Resolves an opaque credential reference and drops the lease immediately.
 /// Never returns or logs secret plaintext.
 pub fn prove_credential_resolvable(
     credentials: &mut dyn CredentialProvider,
     reference: &CredentialReference,
 ) -> Result<(), RegistryError> {
-    if !reference.is_valid() || reference.provider != WINDOWS_CREDENTIAL_MANAGER_PROVIDER {
+    if !reference.is_valid()
+        || reference.provider != WINDOWS_CREDENTIAL_MANAGER_PROVIDER
+        || looks_like_secret_token(&reference.key)
+    {
         return Err(RegistryError::AdmissionCredentialInvalid);
     }
     match credentials.resolve(reference) {
@@ -49,6 +61,7 @@ pub fn prove_credential_resolvable(
 }
 
 pub fn prove_local_control_evidence(
+    record: &RunnerRecord,
     observation: Option<&RunnerObservationEvidence>,
 ) -> Result<(), RegistryError> {
     let Some(obs) = observation else {
@@ -57,9 +70,14 @@ pub fn prove_local_control_evidence(
     if !obs.ownership_verified {
         return Err(RegistryError::OwnershipUnverified);
     }
-    let incomplete = obs.scm_state == Some(DiscoveredLifecycle::Unknown)
-        || obs.listener_state == Some(DiscoveredLifecycle::Unknown)
-        || (obs.scm_state.is_none() && obs.listener_state.is_none());
+    let service_backed = matches!(
+        record.backend,
+        RegistryBackendBinding::WindowsService { .. }
+    );
+    let incomplete = obs.listener_state == Some(DiscoveredLifecycle::Unknown)
+        || obs.listener_state.is_none()
+        || (service_backed
+            && (obs.scm_state.is_none() || obs.scm_state == Some(DiscoveredLifecycle::Unknown)));
     if incomplete {
         return Err(RegistryError::ProcessEvidenceIncomplete);
     }
@@ -68,6 +86,7 @@ pub fn prove_local_control_evidence(
 
 pub fn prove_disable_withdrawal_complete(
     was_managed: bool,
+    record: &RunnerRecord,
     observation: Option<&RunnerObservationEvidence>,
 ) -> Result<(), RegistryError> {
     if !was_managed {
@@ -76,14 +95,21 @@ pub fn prove_disable_withdrawal_complete(
     let Some(obs) = observation else {
         return Err(RegistryError::AdmissionWithdrawalPending);
     };
-    if obs.worker_present || obs.selector_observation_unknown || obs.selector_present != Some(false)
-    {
+    if obs.selector_observation_unknown || obs.selector_present != Some(false) {
         return Err(RegistryError::AdmissionWithdrawalPending);
     }
+    if !obs.ownership_verified {
+        return Err(RegistryError::OwnershipUnverified);
+    }
+    if obs.worker_present {
+        return Err(RegistryError::AdmissionWithdrawalPending);
+    }
+    prove_local_control_evidence(record, Some(obs))?;
     Ok(())
 }
 
 /// Structural + live enable/disable gates before registry mutation.
+#[allow(clippy::too_many_arguments)]
 pub fn validate_configure_admission(
     editor: &RunnerRegistryEditor,
     local_runner_key: &str,
@@ -92,6 +118,7 @@ pub fn validate_configure_admission(
     observation: Option<&RunnerObservationEvidence>,
     credentials: &mut dyn CredentialProvider,
     identity: &mut dyn AdmissionIdentityProbe,
+    local_metadata: &mut dyn LocalRunnerMetadataProbe,
 ) -> Result<(), RegistryError> {
     let record = editor
         .registry()
@@ -104,32 +131,41 @@ pub fn validate_configure_admission(
         return Err(RegistryError::InvalidRecord("record failed validation"));
     }
 
-    if managed_admission {
-        let Some(reference) = credential_ref.as_ref() else {
-            return Err(RegistryError::AdmissionCredentialMissing);
-        };
-        if !reference.is_valid() || reference.provider != WINDOWS_CREDENTIAL_MANAGER_PROVIDER {
+    if !managed_admission {
+        if credential_ref.is_some() {
             return Err(RegistryError::AdmissionCredentialInvalid);
         }
-        if editor.registry().active_records().any(|existing| {
-            existing.local_runner_key != local_runner_key
-                && existing.managed_admission
-                && existing.registration_scope == record.registration_scope
-        }) {
-            return Err(RegistryError::SameScopeManagedAdmissionCollision);
-        }
-        prove_credential_resolvable(credentials, reference)?;
-        prove_local_control_evidence(observation)?;
-        identity.prove_exact_runner(
-            &record.registration_scope,
-            record.runner_id,
-            &record.expected_runner_name,
-            reference,
-        )?;
-        Ok(())
-    } else {
-        prove_disable_withdrawal_complete(record.managed_admission, observation)
+        return prove_disable_withdrawal_complete(record.managed_admission, record, observation);
     }
+
+    let Some(reference) = credential_ref.as_ref() else {
+        return Err(RegistryError::AdmissionCredentialMissing);
+    };
+    if !reference.is_valid()
+        || reference.provider != WINDOWS_CREDENTIAL_MANAGER_PROVIDER
+        || looks_like_secret_token(&reference.key)
+    {
+        return Err(RegistryError::AdmissionCredentialInvalid);
+    }
+    if editor.registry().active_records().any(|existing| {
+        existing.local_runner_key != local_runner_key
+            && existing.managed_admission
+            && existing
+                .registration_scope
+                .same_scope_as(&record.registration_scope)
+    }) {
+        return Err(RegistryError::SameScopeManagedAdmissionCollision);
+    }
+    prove_credential_resolvable(credentials, reference)?;
+    prove_local_control_evidence(record, observation)?;
+    local_metadata.prove_local_metadata(record, reference)?;
+    identity.prove_exact_runner(
+        &record.registration_scope,
+        record.runner_id,
+        &record.expected_runner_name,
+        reference,
+    )?;
+    Ok(())
 }
 
 /// Builds the ownership-bearing admission binding used by identity probes.
@@ -203,6 +239,21 @@ impl AdmissionIdentityProbe for WindowsAdmissionIdentityProbe {
     }
 }
 
+/// Production probe: verify on-disk `.runner` still matches the enrolled record.
+#[cfg(windows)]
+pub struct WindowsLocalRunnerMetadataProbe;
+
+#[cfg(windows)]
+impl LocalRunnerMetadataProbe for WindowsLocalRunnerMetadataProbe {
+    fn prove_local_metadata(
+        &mut self,
+        record: &RunnerRecord,
+        credential_ref: &CredentialReference,
+    ) -> Result<(), RegistryError> {
+        crate::runner_observer::verify_enrolled_runner_metadata(record, credential_ref)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -252,6 +303,28 @@ mod tests {
             _scope: &RegistrationScope,
             _runner_id: u64,
             _expected_runner_name: &str,
+            _credential_ref: &CredentialReference,
+        ) -> Result<(), RegistryError> {
+            Err(RegistryError::AdmissionScopeMismatch)
+        }
+    }
+
+    struct OkMetadata;
+    impl LocalRunnerMetadataProbe for OkMetadata {
+        fn prove_local_metadata(
+            &mut self,
+            _record: &RunnerRecord,
+            _credential_ref: &CredentialReference,
+        ) -> Result<(), RegistryError> {
+            Ok(())
+        }
+    }
+
+    struct StaleMetadata;
+    impl LocalRunnerMetadataProbe for StaleMetadata {
+        fn prove_local_metadata(
+            &mut self,
+            _record: &RunnerRecord,
             _credential_ref: &CredentialReference,
         ) -> Result<(), RegistryError> {
             Err(RegistryError::AdmissionScopeMismatch)
@@ -315,22 +388,41 @@ mod tests {
         }
     }
 
+    fn validate(
+        editor: &RunnerRegistryEditor,
+        managed: bool,
+        cred: Option<CredentialReference>,
+        obs: Option<&RunnerObservationEvidence>,
+        credentials: &mut dyn CredentialProvider,
+        identity: &mut dyn AdmissionIdentityProbe,
+        metadata: &mut dyn LocalRunnerMetadataProbe,
+    ) -> Result<(), RegistryError> {
+        validate_configure_admission(
+            editor,
+            "key-a",
+            managed,
+            &cred,
+            obs,
+            credentials,
+            identity,
+            metadata,
+        )
+    }
+
     #[test]
     fn enable_happy_path_passes_all_gates() {
         let editor = enrolled_editor();
         let cred =
             CredentialReference::new(WINDOWS_CREDENTIAL_MANAGER_PROVIDER, "fixture-key").unwrap();
         let obs = complete_obs();
-        let mut credentials = OkCredentials;
-        let mut identity = OkIdentity;
-        validate_configure_admission(
+        validate(
             &editor,
-            "key-a",
             true,
-            &Some(cred),
+            Some(cred),
             Some(&obs),
-            &mut credentials,
-            &mut identity,
+            &mut OkCredentials,
+            &mut OkIdentity,
+            &mut OkMetadata,
         )
         .unwrap();
     }
@@ -338,19 +430,17 @@ mod tests {
     #[test]
     fn missing_credential_is_refused() {
         let editor = enrolled_editor();
-        let mut credentials = MissingCredentials;
-        let mut identity = OkIdentity;
         let obs = complete_obs();
         let cred =
             CredentialReference::new(WINDOWS_CREDENTIAL_MANAGER_PROVIDER, "missing").unwrap();
-        let err = validate_configure_admission(
+        let err = validate(
             &editor,
-            "key-a",
             true,
-            &Some(cred),
+            Some(cred),
             Some(&obs),
-            &mut credentials,
-            &mut identity,
+            &mut MissingCredentials,
+            &mut OkIdentity,
+            &mut OkMetadata,
         )
         .unwrap_err();
         assert!(matches!(err, RegistryError::AdmissionCredentialMissing));
@@ -359,19 +449,36 @@ mod tests {
     #[test]
     fn scope_mismatch_is_refused() {
         let editor = enrolled_editor();
-        let mut credentials = OkCredentials;
-        let mut identity = DriftIdentity;
         let obs = complete_obs();
         let cred =
             CredentialReference::new(WINDOWS_CREDENTIAL_MANAGER_PROVIDER, "fixture-key").unwrap();
-        let err = validate_configure_admission(
+        let err = validate(
             &editor,
-            "key-a",
             true,
-            &Some(cred),
+            Some(cred),
             Some(&obs),
-            &mut credentials,
-            &mut identity,
+            &mut OkCredentials,
+            &mut DriftIdentity,
+            &mut OkMetadata,
+        )
+        .unwrap_err();
+        assert!(matches!(err, RegistryError::AdmissionScopeMismatch));
+    }
+
+    #[test]
+    fn stale_local_metadata_is_refused() {
+        let editor = enrolled_editor();
+        let obs = complete_obs();
+        let cred =
+            CredentialReference::new(WINDOWS_CREDENTIAL_MANAGER_PROVIDER, "fixture-key").unwrap();
+        let err = validate(
+            &editor,
+            true,
+            Some(cred),
+            Some(&obs),
+            &mut OkCredentials,
+            &mut OkIdentity,
+            &mut StaleMetadata,
         )
         .unwrap_err();
         assert!(matches!(err, RegistryError::AdmissionScopeMismatch));
@@ -380,20 +487,18 @@ mod tests {
     #[test]
     fn incomplete_evidence_is_refused() {
         let editor = enrolled_editor();
-        let mut credentials = OkCredentials;
-        let mut identity = OkIdentity;
         let mut obs = complete_obs();
         obs.listener_state = Some(DiscoveredLifecycle::Unknown);
         let cred =
             CredentialReference::new(WINDOWS_CREDENTIAL_MANAGER_PROVIDER, "fixture-key").unwrap();
-        let err = validate_configure_admission(
+        let err = validate(
             &editor,
-            "key-a",
             true,
-            &Some(cred),
+            Some(cred),
             Some(&obs),
-            &mut credentials,
-            &mut identity,
+            &mut OkCredentials,
+            &mut OkIdentity,
+            &mut OkMetadata,
         )
         .unwrap_err();
         assert!(matches!(err, RegistryError::ProcessEvidenceIncomplete));
@@ -412,18 +517,16 @@ mod tests {
                 ),
             )
             .unwrap();
-        let mut credentials = OkCredentials;
-        let mut identity = OkIdentity;
         let mut obs = complete_obs();
         obs.selector_present = Some(true);
-        let err = validate_configure_admission(
+        let err = validate(
             &editor,
-            "key-a",
             false,
-            &None,
+            None,
             Some(&obs),
-            &mut credentials,
-            &mut identity,
+            &mut OkCredentials,
+            &mut OkIdentity,
+            &mut OkMetadata,
         )
         .unwrap_err();
         assert!(matches!(err, RegistryError::AdmissionWithdrawalPending));
@@ -442,20 +545,235 @@ mod tests {
                 ),
             )
             .unwrap();
-        let mut credentials = OkCredentials;
-        let mut identity = OkIdentity;
         let mut obs = complete_obs();
         obs.worker_present = true;
-        let err = validate_configure_admission(
+        let err = validate(
             &editor,
-            "key-a",
             false,
-            &None,
+            None,
             Some(&obs),
-            &mut credentials,
-            &mut identity,
+            &mut OkCredentials,
+            &mut OkIdentity,
+            &mut OkMetadata,
         )
         .unwrap_err();
         assert!(matches!(err, RegistryError::AdmissionWithdrawalPending));
+    }
+
+    #[test]
+    fn failed_scm_query_refuses_disable_even_when_selector_absent() {
+        use crate::{
+            DiscoveredRunner, DiscoveredRunnerIdentity, DiscoveredServiceBinding,
+            DiscoveryCapabilities, DiscoveryDisposition, RunnerBackendKind,
+        };
+        let mut editor = RunnerRegistryEditor::empty();
+        let candidate = DiscoveredRunner {
+            local_discovery_key: "svc-a".to_owned(),
+            backend: RunnerBackendKind::WindowsService,
+            disposition: DiscoveryDisposition::ObservedOnly,
+            refusal: None,
+            identity: DiscoveredRunnerIdentity {
+                registration_scope: Some(RegistrationScope::Repository {
+                    owner: "fixture-owner".to_owned(),
+                    repository: "repo-svc".to_owned(),
+                }),
+                runner_id: Some(9),
+                expected_runner_name: Some("fixture-9".to_owned()),
+                runner_home: PathBuf::from(r"C:\fixture\svc"),
+                work_root: Some(PathBuf::from(r"C:\fixture\svc\_work")),
+                execution_identity_ref: Some(
+                    OpaqueIdentityReference::new(
+                        WINDOWS_SID_SHA256_IDENTITY_PROVIDER,
+                        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    )
+                    .unwrap(),
+                ),
+            },
+            service: Some(DiscoveredServiceBinding {
+                service_name: "fixture.svc.a".to_owned(),
+                display_name: None,
+                image_path: None,
+                state: DiscoveredLifecycle::Stopped,
+            }),
+            session: None,
+            observed_lifecycle: DiscoveredLifecycle::Stopped,
+            same_scope_collision: false,
+            capabilities: DiscoveryCapabilities {
+                service_control_contract: true,
+                user_session_control_contract: false,
+                enrollment_eligible: true,
+            },
+        };
+        editor
+            .enroll_with_intent(&candidate, None, false, false)
+            .unwrap();
+        editor
+            .configure_managed_admission(
+                "svc-a",
+                true,
+                Some(
+                    CredentialReference::new(WINDOWS_CREDENTIAL_MANAGER_PROVIDER, "fixture-key")
+                        .unwrap(),
+                ),
+            )
+            .unwrap();
+        let obs = RunnerObservationEvidence {
+            scm_state: Some(DiscoveredLifecycle::Unknown),
+            listener_state: Some(DiscoveredLifecycle::Stopped),
+            worker_present: false,
+            ownership_verified: false,
+            selector_present: Some(false),
+            selector_observation_unknown: false,
+            reason_code: None,
+            observed_at_unix_ms: 1,
+        };
+        let err = validate_configure_admission(
+            &editor,
+            "svc-a",
+            false,
+            &None,
+            Some(&obs),
+            &mut OkCredentials,
+            &mut OkIdentity,
+            &mut OkMetadata,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            RegistryError::OwnershipUnverified | RegistryError::ProcessEvidenceIncomplete
+        ));
+    }
+
+    #[test]
+    fn credential_ref_on_disable_is_rejected() {
+        let mut editor = enrolled_editor();
+        editor
+            .configure_managed_admission(
+                "key-a",
+                true,
+                Some(
+                    CredentialReference::new(WINDOWS_CREDENTIAL_MANAGER_PROVIDER, "fixture-key")
+                        .unwrap(),
+                ),
+            )
+            .unwrap();
+        let obs = complete_obs();
+        let err = validate(
+            &editor,
+            false,
+            Some(
+                CredentialReference::new(WINDOWS_CREDENTIAL_MANAGER_PROVIDER, "other-key").unwrap(),
+            ),
+            Some(&obs),
+            &mut OkCredentials,
+            &mut OkIdentity,
+            &mut OkMetadata,
+        )
+        .unwrap_err();
+        assert!(matches!(err, RegistryError::AdmissionCredentialInvalid));
+    }
+
+    #[test]
+    fn pat_shaped_credential_key_is_rejected() {
+        assert!(looks_like_secret_token(
+            "ghp_abcdefghijklmnopqrstuvwxyz0123456789"
+        ));
+        assert!(looks_like_secret_token(
+            "github_pat_11AAAAAAA0123456789012_abcdefghijklmnopqrstuvwxyz"
+        ));
+        assert!(CredentialReference::new(
+            WINDOWS_CREDENTIAL_MANAGER_PROVIDER,
+            "ghp_abcdefghijklmnopqrstuvwxyz0123456789"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn case_insensitive_scope_collision_refuses_second_enable() {
+        use crate::{
+            DiscoveredRunner, DiscoveredRunnerIdentity, DiscoveryCapabilities,
+            DiscoveryDisposition, RunnerBackendKind,
+        };
+        let mut editor = RunnerRegistryEditor::empty();
+        let make = |key: &str, owner: &str, repo: &str, id: u64, home: &str| DiscoveredRunner {
+            local_discovery_key: key.to_owned(),
+            backend: RunnerBackendKind::UserSession,
+            disposition: DiscoveryDisposition::ObservedOnly,
+            refusal: None,
+            identity: DiscoveredRunnerIdentity {
+                registration_scope: Some(RegistrationScope::Repository {
+                    owner: owner.to_owned(),
+                    repository: repo.to_owned(),
+                }),
+                runner_id: Some(id),
+                expected_runner_name: Some(format!("fixture-{id}")),
+                runner_home: PathBuf::from(home),
+                work_root: Some(PathBuf::from(format!("{home}\\_work"))),
+                execution_identity_ref: Some(
+                    OpaqueIdentityReference::new(
+                        WINDOWS_SID_SHA256_IDENTITY_PROVIDER,
+                        "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                    )
+                    .unwrap(),
+                ),
+            },
+            service: None,
+            session: None,
+            observed_lifecycle: DiscoveredLifecycle::Stopped,
+            same_scope_collision: false,
+            capabilities: DiscoveryCapabilities {
+                service_control_contract: false,
+                user_session_control_contract: true,
+                enrollment_eligible: true,
+            },
+        };
+        editor
+            .enroll_with_intent(
+                &make("mixed-a", "Owner", "Repo", 21, r"C:\fixture\mixed-a"),
+                None,
+                false,
+                false,
+            )
+            .unwrap();
+        editor
+            .enroll_with_intent(
+                &make("mixed-b", "owner", "repo", 22, r"C:\fixture\mixed-b"),
+                None,
+                false,
+                false,
+            )
+            .unwrap();
+        let cred =
+            CredentialReference::new(WINDOWS_CREDENTIAL_MANAGER_PROVIDER, "fixture-key").unwrap();
+        let obs = complete_obs();
+        validate_configure_admission(
+            &editor,
+            "mixed-a",
+            true,
+            &Some(cred.clone()),
+            Some(&obs),
+            &mut OkCredentials,
+            &mut OkIdentity,
+            &mut OkMetadata,
+        )
+        .unwrap();
+        editor
+            .configure_managed_admission("mixed-a", true, Some(cred.clone()))
+            .unwrap();
+        let err = validate_configure_admission(
+            &editor,
+            "mixed-b",
+            true,
+            &Some(cred),
+            Some(&obs),
+            &mut OkCredentials,
+            &mut OkIdentity,
+            &mut OkMetadata,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            RegistryError::SameScopeManagedAdmissionCollision
+        ));
     }
 }

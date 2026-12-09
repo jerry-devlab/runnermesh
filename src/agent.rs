@@ -283,11 +283,12 @@ pub trait MultiRunnerLifecycleBackend: Send + Sync {
     fn dispatch_scm(&self, request: &PrivilegedScmRequest) -> PrivilegedScmReport;
 
     /// Coordinates withdrawal of the reserved admission selector for the given scope and runner.
+    /// Returns `(verified_absent, remote_busy)`.
     fn withdraw_selector(
         &self,
         scope: &crate::RegistrationScope,
         runner_id: u64,
-    ) -> Result<bool, String>;
+    ) -> Result<(bool, Option<bool>), String>;
 
     /// Coordinates advertisement of the reserved admission selector for the given scope and runner.
     fn advertise_selector(
@@ -506,12 +507,15 @@ impl<B: ScmControlBackend + Send + Sync + 'static> MultiRunnerLifecycleBackend
         &self,
         scope: &crate::RegistrationScope,
         runner_id: u64,
-    ) -> Result<bool, String> {
+    ) -> Result<(bool, Option<bool>), String> {
         self.withdrawn_selectors
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .push((scope.clone(), runner_id));
-        Ok(self.selector_dispatch_verified.load(Ordering::Acquire))
+        Ok((
+            self.selector_dispatch_verified.load(Ordering::Acquire),
+            None,
+        ))
     }
 
     fn advertise_selector(
@@ -588,6 +592,13 @@ impl<B: ScmControlBackend + Send + Sync + 'static> MultiRunnerLifecycleBackend
     }
 }
 
+/// Selector observation including optional remote Worker busy evidence.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AdmissionSelectorObservation {
+    pub present: Option<bool>,
+    pub remote_busy: Option<bool>,
+}
+
 /// Coordinator for observing and applying GitHub admission selectors for multiple runners.
 pub trait MultiRunnerAdmissionCoordinator: Send + Sync {
     /// Observes the admission selector state for a runner. Returns Some(true) if present,
@@ -596,7 +607,16 @@ pub trait MultiRunnerAdmissionCoordinator: Send + Sync {
         &self,
         scope: &crate::RegistrationScope,
         runner_id: u64,
-    ) -> Result<Option<bool>, String>;
+    ) -> Result<Option<bool>, String> {
+        Ok(self.observe_selector_detail(scope, runner_id)?.present)
+    }
+
+    /// Observes selector presence plus GitHub exact-runner busy when available.
+    fn observe_selector_detail(
+        &self,
+        scope: &crate::RegistrationScope,
+        runner_id: u64,
+    ) -> Result<AdmissionSelectorObservation, String>;
 
     /// Advertises the admission selector for the given scope and runner.
     fn advertise_selector(
@@ -606,11 +626,12 @@ pub trait MultiRunnerAdmissionCoordinator: Send + Sync {
     ) -> Result<bool, String>;
 
     /// Withdraws the admission selector for the given scope and runner.
+    /// Returns `(verified_absent, remote_busy)`.
     fn withdraw_selector(
         &self,
         scope: &crate::RegistrationScope,
         runner_id: u64,
-    ) -> Result<bool, String>;
+    ) -> Result<(bool, Option<bool>), String>;
 }
 
 /// Coordinator for owned user-session runners.
@@ -1358,11 +1379,11 @@ impl<B: crate::AdmissionControlBackend> BoundRunnerAdmissionCoordinator<B> {
 impl<B: crate::AdmissionControlBackend + Send + Sync> MultiRunnerAdmissionCoordinator
     for BoundRunnerAdmissionCoordinator<B>
 {
-    fn observe_selector(
+    fn observe_selector_detail(
         &self,
         scope: &crate::RegistrationScope,
         runner_id: u64,
-    ) -> Result<Option<bool>, String> {
+    ) -> Result<AdmissionSelectorObservation, String> {
         if *scope != self.scope || runner_id != self.runner_id {
             return Err(format!(
                 "admission.scope-or-runner-id-mismatch: expected ({:?}, {}), got ({scope:?}, {runner_id})",
@@ -1371,10 +1392,13 @@ impl<B: crate::AdmissionControlBackend + Send + Sync> MultiRunnerAdmissionCoordi
         }
         let mut guard = self.backend.lock().map_err(|e| e.to_string())?;
         match guard.observe_admission_selector() {
-            Ok(obs) => Ok(match obs.selector {
-                crate::AdmissionSelectorState::Present => Some(true),
-                crate::AdmissionSelectorState::Absent => Some(false),
-                crate::AdmissionSelectorState::Unknown => None,
+            Ok(obs) => Ok(AdmissionSelectorObservation {
+                present: match obs.selector {
+                    crate::AdmissionSelectorState::Present => Some(true),
+                    crate::AdmissionSelectorState::Absent => Some(false),
+                    crate::AdmissionSelectorState::Unknown => None,
+                },
+                remote_busy: Some(obs.runner_busy),
             }),
             Err(e) => Err(e.to_string()),
         }
@@ -1399,13 +1423,16 @@ impl<B: crate::AdmissionControlBackend + Send + Sync> MultiRunnerAdmissionCoordi
         &self,
         scope: &crate::RegistrationScope,
         runner_id: u64,
-    ) -> Result<bool, String> {
+    ) -> Result<(bool, Option<bool>), String> {
         if *scope != self.scope || runner_id != self.runner_id {
             return Err("admission.scope-or-runner-id-mismatch".to_owned());
         }
         let mut guard = self.backend.lock().map_err(|e| e.to_string())?;
         match guard.withdraw_capacity() {
-            Ok(obs) => Ok(obs.selector == crate::AdmissionSelectorState::Absent),
+            Ok(obs) => Ok((
+                obs.selector == crate::AdmissionSelectorState::Absent,
+                Some(obs.runner_busy),
+            )),
             Err(e) => Err(e.to_string()),
         }
     }
@@ -1449,17 +1476,20 @@ impl InProcessAdmissionCoordinator {
 }
 
 impl MultiRunnerAdmissionCoordinator for InProcessAdmissionCoordinator {
-    fn observe_selector(
+    fn observe_selector_detail(
         &self,
         scope: &crate::RegistrationScope,
         runner_id: u64,
-    ) -> Result<Option<bool>, String> {
-        Ok(self
-            .selectors
-            .lock()
-            .unwrap()
-            .get(&(scope.clone(), runner_id))
-            .copied())
+    ) -> Result<AdmissionSelectorObservation, String> {
+        Ok(AdmissionSelectorObservation {
+            present: self
+                .selectors
+                .lock()
+                .unwrap()
+                .get(&(scope.clone(), runner_id))
+                .copied(),
+            remote_busy: None,
+        })
     }
 
     fn advertise_selector(
@@ -1481,12 +1511,12 @@ impl MultiRunnerAdmissionCoordinator for InProcessAdmissionCoordinator {
         &self,
         scope: &crate::RegistrationScope,
         runner_id: u64,
-    ) -> Result<bool, String> {
+    ) -> Result<(bool, Option<bool>), String> {
         self.selectors
             .lock()
             .unwrap()
             .insert((scope.clone(), runner_id), false);
-        Ok(true)
+        Ok((true, None))
     }
 }
 
@@ -1901,36 +1931,38 @@ impl<B: ScmControlBackend + Send + Sync + 'static> MultiRunnerLifecycleBackend
                 }
             };
 
-            let (selector_present, selector_unknown) = match target_reg {
+            let (selector_present, selector_unknown, remote_busy) = match target_reg {
                 Some(reg) => {
                     if let Some(coord) = self.get_admission_coordinator(&reg.scope, reg.runner_id) {
-                        match coord.observe_selector(&reg.scope, reg.runner_id) {
-                            Ok(Some(present)) => (Some(present), false),
-                            Ok(None) => {
-                                if reason_code.is_none() {
-                                    reason_code = Some("runners-selector-observation-empty");
+                        match coord.observe_selector_detail(&reg.scope, reg.runner_id) {
+                            Ok(detail) => match detail.present {
+                                Some(present) => (Some(present), false, detail.remote_busy),
+                                None => {
+                                    if reason_code.is_none() {
+                                        reason_code = Some("runners-selector-observation-empty");
+                                    }
+                                    (None, true, detail.remote_busy)
                                 }
-                                (None, true)
-                            }
+                            },
                             Err(_) => {
                                 if reason_code.is_none() {
                                     reason_code = Some("runners-selector-observation-failed");
                                 }
-                                (None, true)
+                                (None, true, None)
                             }
                         }
                     } else {
                         if reason_code.is_none() {
                             reason_code = Some("runners-admission-coordinator-missing");
                         }
-                        (None, true)
+                        (None, true, None)
                     }
                 }
                 None => {
                     if reason_code.is_none() {
                         reason_code = Some("runners-target-unregistered");
                     }
-                    (None, true)
+                    (None, true, None)
                 }
             };
 
@@ -1941,6 +1973,7 @@ impl<B: ScmControlBackend + Send + Sync + 'static> MultiRunnerLifecycleBackend
                 worker_present,
                 selector_present,
                 selector_observation_unknown: selector_unknown,
+                remote_busy,
                 legacy_generic_label_routing: false,
                 same_scope_managed_collision: false,
                 scm_state,
@@ -1959,7 +1992,7 @@ impl<B: ScmControlBackend + Send + Sync + 'static> MultiRunnerLifecycleBackend
         &self,
         scope: &crate::RegistrationScope,
         runner_id: u64,
-    ) -> Result<bool, String> {
+    ) -> Result<(bool, Option<bool>), String> {
         let coord = self
             .get_admission_coordinator(scope, runner_id)
             .ok_or_else(|| format!("admission.no-coordinator-for-runner:{scope:?}:{runner_id}"))?;
@@ -2307,7 +2340,7 @@ where
 
             let withdraw_result = if result.plan == PerRunnerPlan::WithdrawSelector {
                 match backend.withdraw_selector(&record.registration_scope, record.runner_id) {
-                    Ok(verified) => Ok(verified),
+                    Ok((verified, remote_busy)) => Ok((verified, remote_busy)),
                     Err(err) => {
                         dispatch_failed = true;
                         reports.push(PrivilegedScmReport {
@@ -2322,10 +2355,11 @@ where
                     }
                 }
             } else {
-                Ok(false)
+                Ok((false, None))
             };
 
             // Prefer post-dispatch verified selector readback when the backend proved it.
+            let mut remote_busy = obs.and_then(|o| o.remote_busy);
             let (selector_present, selector_unknown) =
                 if result.plan == PerRunnerPlan::AdvertiseSelector {
                     match advertise_result {
@@ -2337,10 +2371,15 @@ where
                     }
                 } else if result.plan == PerRunnerPlan::WithdrawSelector {
                     match withdraw_result {
-                        Ok(true) => (Some(false), false),
-                        Ok(false) => obs
-                            .map(|o| (o.selector_present, o.selector_observation_unknown))
-                            .unwrap_or((None, true)),
+                        Ok((true, withdraw_busy)) => {
+                            remote_busy = withdraw_busy.or(remote_busy);
+                            (Some(false), false)
+                        }
+                        Ok((false, withdraw_busy)) => {
+                            remote_busy = withdraw_busy.or(remote_busy);
+                            obs.map(|o| (o.selector_present, o.selector_observation_unknown))
+                                .unwrap_or((None, true))
+                        }
                         Err(()) => (None, true),
                     }
                 } else {
@@ -2352,8 +2391,24 @@ where
             let selector_confirmed_absent = selector_present == Some(false) && !selector_unknown;
             let selector_confirmed_present = selector_present == Some(true) && !selector_unknown;
 
-            let worker_busy = result.observed_lifecycle == DiscoveredLifecycle::Busy
-                || obs.map(|o| o.worker_present).unwrap_or(false);
+            // Never combine a pre-withdrawal Worker sample with a just-confirmed
+            // selector-absent result. Re-observe local + remote busy evidence first.
+            let mut worker_present = obs.map(|o| o.worker_present).unwrap_or(false);
+            let mut observed_lifecycle = result.observed_lifecycle;
+            let withdrew_this_cycle =
+                result.plan == PerRunnerPlan::WithdrawSelector && selector_confirmed_absent;
+            if withdrew_this_cycle {
+                let refreshed =
+                    backend.observe_runners(std::slice::from_ref(&result.local_runner_key));
+                if let Some(fresh) = refreshed.first() {
+                    worker_present = fresh.worker_present;
+                    observed_lifecycle = fresh.lifecycle;
+                    remote_busy = fresh.remote_busy.or(remote_busy);
+                }
+            }
+            let worker_busy = observed_lifecycle == DiscoveredLifecycle::Busy
+                || worker_present
+                || remote_busy == Some(true);
             let worker_idle = !worker_busy;
 
             let plan_allows_stop = result.plan == PerRunnerPlan::Noop
@@ -2537,11 +2592,15 @@ where
 
     /// Runner-control authority for ExitAfterDrain / stop-after-drain.
     ///
-    /// Managed multi-runner registry records count even when legacy
-    /// `runtime-binding.json` / `RuntimeReconciler::Configured` is absent.
+    /// When the multi-runner backend is attached, only active managed registry
+    /// records count — a stale legacy `RuntimeReconciler::Configured` after the
+    /// last managed runner is detached must not keep ExitAfterDrain hanging.
     pub fn has_runner_control_authority(&self, legacy_runner_control_configured: bool) -> bool {
-        legacy_runner_control_configured
-            || (self.multi_runner_backend.is_some() && self.has_active_managed_runners())
+        if self.multi_runner_backend.is_some() {
+            self.has_active_managed_runners()
+        } else {
+            legacy_runner_control_configured
+        }
     }
 
     fn derive_multi_runner_admission_control(
@@ -2894,7 +2953,8 @@ where
                 .unwrap_or(false);
 
             let worker_idle = result.observed_lifecycle != DiscoveredLifecycle::Busy
-                && !obs.map(|o| o.worker_present).unwrap_or(false);
+                && !obs.map(|o| o.worker_present).unwrap_or(false)
+                && obs.map(|o| o.remote_busy) != Some(Some(true));
 
             let plan_allows_stop = result.plan == PerRunnerPlan::Noop
                 && (result.achieved == PerRunnerAchieved::Drained
@@ -3672,6 +3732,7 @@ where
         {
             let mut credentials = crate::WindowsCredentialManagerProvider::new();
             let mut identity = crate::WindowsAdmissionIdentityProbe;
+            let mut local_metadata = crate::WindowsLocalRunnerMetadataProbe;
             self.configure_admission_with(
                 &local_runner_key,
                 managed_admission,
@@ -3679,6 +3740,7 @@ where
                 prepare_only,
                 &mut credentials,
                 &mut identity,
+                &mut local_metadata,
             )
         }
         #[cfg(not(windows))]
@@ -3695,6 +3757,8 @@ where
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    #[cfg(any(windows, test))]
     pub(crate) fn configure_admission_with(
         &mut self,
         local_runner_key: &str,
@@ -3703,6 +3767,7 @@ where
         prepare_only: bool,
         credentials: &mut dyn crate::CredentialProvider,
         identity: &mut dyn crate::AdmissionIdentityProbe,
+        local_metadata: &mut dyn crate::LocalRunnerMetadataProbe,
     ) -> Result<AgentResponse, AgentCoreError> {
         use crate::{
             validate_configure_admission, RunnerCommandReport, RUNNER_REGISTRY_SCHEMA_VERSION,
@@ -3738,6 +3803,7 @@ where
             observation.as_ref(),
             credentials,
             identity,
+            local_metadata,
         ) {
             return Ok(AgentResponse::Rejected {
                 reason_code: registry_error_reason(error),
@@ -3782,6 +3848,7 @@ where
             managed_admission,
             credential_ref,
         ) {
+            self.runner_registry = registry_before;
             return Ok(AgentResponse::Rejected {
                 reason_code: registry_error_reason(error),
             });
@@ -4750,6 +4817,7 @@ mod tests {
                 ownership_verified: true,
                 lifecycle: DiscoveredLifecycle::Listening,
                 worker_present: false,
+                remote_busy: None,
                 selector_present: Some(true),
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
@@ -4763,6 +4831,7 @@ mod tests {
                 ownership_verified: true,
                 lifecycle: DiscoveredLifecycle::Listening,
                 worker_present: false,
+                remote_busy: None,
                 selector_present: Some(true),
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
@@ -4825,6 +4894,7 @@ mod tests {
                 ownership_verified: true,
                 lifecycle: DiscoveredLifecycle::Listening,
                 worker_present: false,
+                remote_busy: None,
                 selector_present: Some(true),
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
@@ -4838,6 +4908,7 @@ mod tests {
                 ownership_verified: true,
                 lifecycle: DiscoveredLifecycle::Busy,
                 worker_present: true,
+                remote_busy: None,
                 selector_present: Some(true),
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
@@ -4873,6 +4944,7 @@ mod tests {
                 ownership_verified: true,
                 lifecycle: DiscoveredLifecycle::Stopped,
                 worker_present: false,
+                remote_busy: None,
                 selector_present: Some(false),
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
@@ -4886,6 +4958,7 @@ mod tests {
                 ownership_verified: true,
                 lifecycle: DiscoveredLifecycle::Listening,
                 worker_present: false,
+                remote_busy: None,
                 selector_present: Some(true),
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
@@ -4979,6 +5052,7 @@ mod tests {
                 ownership_verified: true,
                 lifecycle: DiscoveredLifecycle::Stopped,
                 worker_present: false,
+                remote_busy: None,
                 selector_present: Some(false),
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
@@ -4992,6 +5066,7 @@ mod tests {
                 ownership_verified: true,
                 lifecycle: DiscoveredLifecycle::Listening,
                 worker_present: false,
+                remote_busy: None,
                 selector_present: Some(true),
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
@@ -5130,6 +5205,7 @@ mod tests {
                 ownership_verified: true,
                 lifecycle: DiscoveredLifecycle::Listening,
                 worker_present: false,
+                remote_busy: None,
                 selector_present: Some(true),
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
@@ -5143,6 +5219,7 @@ mod tests {
                 ownership_verified: true,
                 lifecycle: DiscoveredLifecycle::Listening,
                 worker_present: false,
+                remote_busy: None,
                 selector_present: Some(true),
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
@@ -5253,6 +5330,7 @@ mod tests {
                 ownership_verified: true,
                 lifecycle: DiscoveredLifecycle::Busy,
                 worker_present: true,
+                remote_busy: None,
                 selector_present: Some(false),
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
@@ -5266,6 +5344,7 @@ mod tests {
                 ownership_verified: true,
                 lifecycle: DiscoveredLifecycle::Stopped,
                 worker_present: false,
+                remote_busy: None,
                 selector_present: Some(false),
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
@@ -5482,6 +5561,7 @@ mod tests {
                 ownership_verified: true,
                 lifecycle: DiscoveredLifecycle::Listening,
                 worker_present: false,
+                remote_busy: None,
                 selector_present: Some(true),
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
@@ -5495,6 +5575,7 @@ mod tests {
                 ownership_verified: true,
                 lifecycle: DiscoveredLifecycle::Listening,
                 worker_present: true,
+                remote_busy: None,
                 selector_present: Some(true),
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
@@ -5547,6 +5628,7 @@ mod tests {
                 ownership_verified: true,
                 lifecycle: DiscoveredLifecycle::Listening,
                 worker_present: false,
+                remote_busy: None,
                 selector_present: Some(true),
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
@@ -5560,6 +5642,7 @@ mod tests {
                 ownership_verified: true,
                 lifecycle: DiscoveredLifecycle::Listening,
                 worker_present: true,
+                remote_busy: None,
                 selector_present: Some(true),
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
@@ -5584,6 +5667,7 @@ mod tests {
                 ownership_verified: true,
                 lifecycle: DiscoveredLifecycle::Listening,
                 worker_present: false,
+                remote_busy: None,
                 selector_present: None,
                 selector_observation_unknown: true,
                 legacy_generic_label_routing: false,
@@ -5597,6 +5681,7 @@ mod tests {
                 ownership_verified: true,
                 lifecycle: DiscoveredLifecycle::Listening,
                 worker_present: true,
+                remote_busy: None,
                 selector_present: Some(true),
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
@@ -5621,6 +5706,7 @@ mod tests {
                 ownership_verified: true,
                 lifecycle: DiscoveredLifecycle::Busy,
                 worker_present: true,
+                remote_busy: None,
                 selector_present: Some(false),
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
@@ -5634,6 +5720,7 @@ mod tests {
                 ownership_verified: true,
                 lifecycle: DiscoveredLifecycle::Listening,
                 worker_present: true,
+                remote_busy: None,
                 selector_present: Some(true),
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
@@ -5654,6 +5741,7 @@ mod tests {
                 ownership_verified: true,
                 lifecycle: DiscoveredLifecycle::Listening,
                 worker_present: false,
+                remote_busy: None,
                 selector_present: Some(false),
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
@@ -5667,6 +5755,7 @@ mod tests {
                 ownership_verified: true,
                 lifecycle: DiscoveredLifecycle::Listening,
                 worker_present: true,
+                remote_busy: None,
                 selector_present: Some(true),
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
@@ -5844,6 +5933,7 @@ mod tests {
             ownership_verified: true,
             lifecycle: DiscoveredLifecycle::Listening,
             worker_present: false,
+            remote_busy: None,
             selector_present: Some(false), // Needs to be advertised!
             selector_observation_unknown: false,
             legacy_generic_label_routing: false,
@@ -5957,6 +6047,7 @@ mod tests {
             ownership_verified: true,
             lifecycle: DiscoveredLifecycle::Listening,
             worker_present: false,
+            remote_busy: None,
             selector_present: Some(false),
             selector_observation_unknown: false,
             legacy_generic_label_routing: false,
@@ -6103,7 +6194,7 @@ mod tests {
         assert!(!obs[0].selector_observation_unknown);
 
         // 2. Withdrawal through coordinator
-        assert!(backend.withdraw_selector(&scope, 555).unwrap());
+        assert!(backend.withdraw_selector(&scope, 555).unwrap().0);
         let obs_after_withdraw = backend.observe_runners(&["runner-c2".to_string()]);
         assert_eq!(obs_after_withdraw[0].selector_present, Some(false));
         assert!(!obs_after_withdraw[0].selector_observation_unknown);
@@ -6378,6 +6469,7 @@ mod tests {
                 ownership_verified: true,
                 lifecycle: DiscoveredLifecycle::Busy,
                 worker_present: true,
+                remote_busy: None,
                 selector_present: Some(true),
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
@@ -6391,6 +6483,7 @@ mod tests {
                 ownership_verified: true,
                 lifecycle: DiscoveredLifecycle::Stopped,
                 worker_present: false,
+                remote_busy: None,
                 selector_present: Some(false),
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
@@ -7118,6 +7211,7 @@ mod tests {
             ownership_verified: true,
             lifecycle,
             worker_present,
+            remote_busy: None,
             selector_present,
             selector_observation_unknown: selector_unknown,
             legacy_generic_label_routing: false,
@@ -7261,6 +7355,7 @@ mod tests {
             ownership_verified: false,
             lifecycle: DiscoveredLifecycle::Unknown,
             worker_present: false,
+            remote_busy: None,
             selector_present: None,
             selector_observation_unknown: true,
             legacy_generic_label_routing: false,
@@ -7420,6 +7515,191 @@ mod tests {
             AdmissionSelectorState::Present
         );
         assert_eq!(full.achieved_node_state, Some(crate::NodeState::Full));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn remote_busy_blocks_aggregate_drained_and_exit_authority_follows_managed() {
+        let root = temporary_root();
+        let mock_scm = crate::MockScmBackend::new();
+        let helper = PrivilegedScmHelper::new(mock_scm, LiveScmExecutionGate::CLOSED);
+        let sandbox_backend = Arc::new(SandboxMultiRunnerLifecycleBackend::new(helper));
+        let mut core = AgentCore::with_registry_store(
+            QueueObserver::new(vec![healthy_observation(); 24]),
+            RecordingReconciler::default(),
+            MemoryConfigStore::new(AgentConfig::default()),
+            build(),
+            Box::new(crate::FileRegistryStore::new(root.join("reg.json"))),
+        )
+        .unwrap();
+        core.set_multi_runner_backend(sandbox_backend.clone());
+        let identity = crate::OpaqueIdentityReference::new(
+            crate::WINDOWS_SID_SHA256_IDENTITY_PROVIDER,
+            "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        )
+        .unwrap();
+        let scope = RegistrationScope::Repository {
+            owner: "fixture-owner".to_owned(),
+            repository: "remote-busy".to_owned(),
+        };
+        let record = RunnerRecord {
+            local_runner_key: "runner-busy".to_owned(),
+            registration_scope: scope,
+            runner_id: 42,
+            expected_runner_name: "fixture-42".to_owned(),
+            runner_home: root.join("home"),
+            work_root: root.join("work"),
+            execution_identity_ref: identity,
+            backend: RegistryBackendBinding::UserSession,
+            enrollment_state: EnrollmentState::Enrolled,
+            desired_enabled: false,
+            managed_admission: true,
+            credential_ref: Some(
+                crate::CredentialReference::new(
+                    crate::WINDOWS_CREDENTIAL_MANAGER_PROVIDER,
+                    "fixture-ref",
+                )
+                .unwrap(),
+            ),
+        };
+        core.runner_registry = crate::RunnerRegistryEditor::new(RunnerRegistry {
+            schema_version: crate::RUNNER_REGISTRY_SCHEMA_VERSION,
+            records: vec![record],
+            legacy_v01_binding_key: None,
+        })
+        .unwrap();
+
+        let mut busy_obs = obs(
+            "runner-busy",
+            DiscoveredLifecycle::Stopped,
+            false,
+            Some(false),
+            false,
+        );
+        busy_obs.remote_busy = Some(true);
+        sandbox_backend.set_observations(vec![busy_obs]);
+        let snapshot = core.observe_decide_reconcile().unwrap();
+        assert_ne!(
+            snapshot.admission_control.lifecycle,
+            AdmissionLifecycleState::Drained
+        );
+        assert!(snapshot.admission_control.active_bound_worker);
+
+        assert!(core.has_runner_control_authority(true));
+        let mut cleared = core.runner_registry.registry().clone();
+        for record in &mut cleared.records {
+            record.managed_admission = false;
+        }
+        core.runner_registry = crate::RunnerRegistryEditor::new(cleared).unwrap();
+        assert!(
+            !core.has_runner_control_authority(true),
+            "legacy Configured must not keep authority after last managed runner is detached"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn rejected_disable_with_credential_leaves_registry_unchanged() {
+        struct OkCreds;
+        impl crate::CredentialProvider for OkCreds {
+            fn resolve(
+                &mut self,
+                _reference: &crate::CredentialReference,
+            ) -> Result<crate::CredentialLease, crate::AdmissionBackendError> {
+                crate::CredentialLease::from_secret(b"synthetic-token-shape")
+                    .map_err(|_| crate::AdmissionBackendError::CredentialMalformed)
+            }
+        }
+        struct OkId;
+        impl crate::AdmissionIdentityProbe for OkId {
+            fn prove_exact_runner(
+                &mut self,
+                _scope: &RegistrationScope,
+                _runner_id: u64,
+                _expected_runner_name: &str,
+                _credential_ref: &crate::CredentialReference,
+            ) -> Result<(), crate::RegistryError> {
+                Ok(())
+            }
+        }
+        struct OkMeta;
+        impl crate::LocalRunnerMetadataProbe for OkMeta {
+            fn prove_local_metadata(
+                &mut self,
+                _record: &RunnerRecord,
+                _credential_ref: &crate::CredentialReference,
+            ) -> Result<(), crate::RegistryError> {
+                Ok(())
+            }
+        }
+
+        let root = temporary_root();
+        let mut core = AgentCore::with_registry_store(
+            QueueObserver::new(vec![healthy_observation(); 8]),
+            RecordingReconciler::default(),
+            MemoryConfigStore::new(AgentConfig::default()),
+            build(),
+            Box::new(crate::FileRegistryStore::new(root.join("reg.json"))),
+        )
+        .unwrap();
+        let identity = crate::OpaqueIdentityReference::new(
+            crate::WINDOWS_SID_SHA256_IDENTITY_PROVIDER,
+            "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        )
+        .unwrap();
+        let record = RunnerRecord {
+            local_runner_key: "runner-cfg".to_owned(),
+            registration_scope: RegistrationScope::Repository {
+                owner: "fixture-owner".to_owned(),
+                repository: "cfg".to_owned(),
+            },
+            runner_id: 7,
+            expected_runner_name: "fixture-7".to_owned(),
+            runner_home: root.join("home"),
+            work_root: root.join("work"),
+            execution_identity_ref: identity,
+            backend: RegistryBackendBinding::UserSession,
+            enrollment_state: EnrollmentState::Enrolled,
+            desired_enabled: true,
+            managed_admission: true,
+            credential_ref: Some(
+                crate::CredentialReference::new(
+                    crate::WINDOWS_CREDENTIAL_MANAGER_PROVIDER,
+                    "original-ref",
+                )
+                .unwrap(),
+            ),
+        };
+        core.runner_registry = crate::RunnerRegistryEditor::new(RunnerRegistry {
+            schema_version: crate::RUNNER_REGISTRY_SCHEMA_VERSION,
+            records: vec![record],
+            legacy_v01_binding_key: None,
+        })
+        .unwrap();
+        let before = core.runner_registry.clone();
+        let response = core
+            .configure_admission_with(
+                "runner-cfg",
+                false,
+                Some(
+                    crate::CredentialReference::new(
+                        crate::WINDOWS_CREDENTIAL_MANAGER_PROVIDER,
+                        "other-ref",
+                    )
+                    .unwrap(),
+                ),
+                false,
+                &mut OkCreds,
+                &mut OkId,
+                &mut OkMeta,
+            )
+            .unwrap();
+        assert!(matches!(
+            response,
+            AgentResponse::Rejected { reason_code }
+            if reason_code.as_str() == "runners-admission-credential-invalid"
+        ));
+        assert!(core.runner_registry.registry() == before.registry());
         let _ = fs::remove_dir_all(root);
     }
 }

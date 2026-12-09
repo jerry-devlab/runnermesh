@@ -599,6 +599,24 @@ impl RegistrationScope {
         }
     }
 
+    /// Canonical lowercase scope key for collision checks (matches discovery).
+    pub fn canonical_key(&self) -> String {
+        match self {
+            Self::Organization { organization } => {
+                format!("org:{}", organization.to_ascii_lowercase())
+            }
+            Self::Repository { owner, repository } => format!(
+                "repo:{}/{}",
+                owner.to_ascii_lowercase(),
+                repository.to_ascii_lowercase()
+            ),
+        }
+    }
+
+    pub fn same_scope_as(&self, other: &Self) -> bool {
+        self.canonical_key() == other.canonical_key()
+    }
+
     fn runners_path(&self) -> String {
         match self {
             Self::Organization { organization } => {
@@ -1104,6 +1122,20 @@ fn valid_reference_component(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':'))
+        && !looks_like_secret_token(value)
+}
+
+/// Reject GitHub PAT-shaped / bearer-shaped strings used as opaque key names.
+pub fn looks_like_secret_token(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    lower.starts_with("ghp_")
+        || lower.starts_with("github_pat_")
+        || lower.starts_with("gho_")
+        || lower.starts_with("ghu_")
+        || lower.starts_with("ghs_")
+        || lower.starts_with("ghr_")
+        || lower.contains("bearer ")
+        || value.bytes().any(|byte| byte.is_ascii_whitespace())
 }
 
 fn reason(value: &'static str) -> ReasonCode {
@@ -1865,5 +1897,30 @@ mod tests {
         assert_eq!(json["lifecycle"], "WITHDRAWAL_BLOCKED");
         assert_eq!(json["selector"], "PRESENT");
         assert!(!snapshot.achieved_drained());
+    }
+
+    #[test]
+    fn credential_reference_rejects_pat_shaped_keys() {
+        assert!(looks_like_secret_token(
+            "ghp_abcdefghijklmnopqrstuvwxyz0123456789"
+        ));
+        assert!(looks_like_secret_token(
+            "github_pat_11AAAAAAA0123456789012_abcdefghijklmnopqrstuvwxyz"
+        ));
+        assert!(looks_like_secret_token("gho_exampletokenvalue0123456789"));
+        assert!(looks_like_secret_token("Bearer abc"));
+        assert!(CredentialReference::new(
+            "windows-credential-manager",
+            "ghp_abcdefghijklmnopqrstuvwxyz0123456789"
+        )
+        .is_err());
+        assert!(CredentialReference::new(
+            "windows-credential-manager",
+            "github_pat_11AAAAAAA0123456789012_abcdefghijklmnopqrstuvwxyz"
+        )
+        .is_err());
+        assert!(
+            CredentialReference::new("windows-credential-manager", "runnermesh-admission").is_ok()
+        );
     }
 }

@@ -591,6 +591,10 @@ fn classify_agent_safe_point(
     if snapshot.admission_control.active_bound_worker {
         return SafePointObservation::ActiveBoundWork;
     }
+    let aggregate_drained_or_idle = matches!(
+        snapshot.admission_control.lifecycle,
+        Drained | NotConfigured
+    );
     match snapshot.admission_control.lifecycle {
         Busy | DrainPending | WithdrawRequested | Withdrawing => {
             return SafePointObservation::ActiveBoundWork;
@@ -605,8 +609,15 @@ fn classify_agent_safe_point(
         RunnerPhase::Busy | RunnerPhase::DrainPending | RunnerPhase::Stopping => {
             return SafePointObservation::ActiveBoundWork;
         }
-        RunnerPhase::Unknown => return SafePointObservation::Unknown,
-        RunnerPhase::Stopped | RunnerPhase::Starting | RunnerPhase::Listening => {}
+        // Registry-backed drained/NotConfigured Agents keep legacy runner_phase
+        // Unknown; do not reject a verified aggregate drain on that alone.
+        RunnerPhase::Unknown if !aggregate_drained_or_idle => {
+            return SafePointObservation::Unknown;
+        }
+        RunnerPhase::Unknown
+        | RunnerPhase::Stopped
+        | RunnerPhase::Starting
+        | RunnerPhase::Listening => {}
     }
     if let Some(report) = runners {
         for record in &report.records {
@@ -1324,7 +1335,7 @@ mod tests {
         );
         assert_eq!(
             super::classify_agent_safe_point(&make_snapshot(RunnerPhase::Unknown), None),
-            SafePointObservation::Unknown
+            SafePointObservation::Idle
         );
 
         let busy_report = RunnerCommandReport {
@@ -1435,6 +1446,8 @@ mod tests {
         drained.admission_control.lifecycle = runnermesh::AdmissionLifecycleState::Drained;
         drained.admission_control.selector = runnermesh::AdmissionSelectorState::Absent;
         drained.achieved_node_state = Some(NodeState::Drained);
+        // Registry-only Agents keep legacy runner_phase Unknown after drain.
+        drained.runner_phase = RunnerPhase::Unknown;
         assert_eq!(
             super::classify_agent_safe_point(&drained, None),
             SafePointObservation::Idle
