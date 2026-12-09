@@ -19,25 +19,68 @@ enum DesktopAction {
     Doctor,
     Registry,
     Runners,
-    Discover { runner_home: Option<PathBuf> },
-    Inventory { directory: bool },
-    InventoryStatuses { directory: bool },
+    Discover {
+        runner_home: Option<PathBuf>,
+    },
+    Inventory {
+        directory: bool,
+    },
+    InventoryStatuses {
+        directory: bool,
+    },
     RegisteredServiceStatuses,
-    RetryInventorySource { source: InventorySource },
-    Locations { key: String },
-    Enroll { key: String, prepare: bool },
-    Enable { key: String },
-    Disable { key: String },
+    RetryInventorySource {
+        source: InventorySource,
+    },
+    Locations {
+        key: String,
+    },
+    Enroll {
+        key: String,
+        prepare: bool,
+    },
+    Enable {
+        key: String,
+    },
+    Disable {
+        key: String,
+    },
     DisableAll,
-    Reconcile { key: String },
-    Forget { key: String },
-    Mode { mode: UserMode },
-    Zen { zen: ZenOverride },
-    Probe { probe_id: ProbeId, enabled: bool },
-    Preferences { ui_preferences: UiPreferences },
-    StartOnLogin { enabled: bool },
-    IdleThreshold { seconds: u64 },
-    UpdateChecks { enabled: bool },
+    Reconcile {
+        key: String,
+    },
+    Forget {
+        key: String,
+    },
+    ConfigureAdmission {
+        key: String,
+        managed_admission: bool,
+        credential_key: Option<String>,
+        credential_provider: Option<String>,
+        prepare: bool,
+    },
+    Mode {
+        mode: UserMode,
+    },
+    Zen {
+        zen: ZenOverride,
+    },
+    Probe {
+        probe_id: ProbeId,
+        enabled: bool,
+    },
+    Preferences {
+        ui_preferences: UiPreferences,
+    },
+    StartOnLogin {
+        enabled: bool,
+    },
+    IdleThreshold {
+        seconds: u64,
+    },
+    UpdateChecks {
+        enabled: bool,
+    },
     CheckUpdates,
     OpenConfig,
     OpenData,
@@ -92,6 +135,26 @@ impl From<DesktopAction> for AgentCommand {
                 local_runner_key: key,
                 prepare_only: false,
             },
+            DesktopAction::ConfigureAdmission {
+                key,
+                managed_admission,
+                credential_key,
+                credential_provider,
+                prepare,
+            } => {
+                let credential_ref = credential_key.and_then(|key_name| {
+                    let provider = credential_provider.unwrap_or_else(|| {
+                        runnermesh::WINDOWS_CREDENTIAL_MANAGER_PROVIDER.to_owned()
+                    });
+                    runnermesh::CredentialReference::new(provider, key_name).ok()
+                });
+                Self::RunnersConfigureAdmission {
+                    local_runner_key: key,
+                    managed_admission,
+                    credential_ref,
+                    prepare_only: prepare,
+                }
+            }
             DesktopAction::Mode { mode } => Self::SetMode { mode },
             DesktopAction::Zen { zen } => Self::SetZen { zen },
             DesktopAction::Probe { probe_id, enabled } => {

@@ -3137,6 +3137,9 @@ where
             | AgentCommand::RunnersReconcile { .. }
             | AgentCommand::RunnersForget { .. }
             | AgentCommand::RunnersStatus { .. } => self.handle_runners_command(command),
+            AgentCommand::RunnersConfigureAdmission { .. } => {
+                self.handle_configure_admission(command)
+            }
             AgentCommand::AuthorizeOwnerMutation { request } => {
                 self.handle_authorize_owner_mutation(request)
             }
@@ -3643,25 +3646,195 @@ where
                 }
                 Ok(AgentResponse::Runners(report))
             }
-            Err(RegistryError::NotFound) => Ok(AgentResponse::Rejected {
-                reason_code: static_reason("runners-not-found"),
-            }),
-            Err(RegistryError::NotEnrollmentEligible) => Ok(AgentResponse::Rejected {
-                reason_code: static_reason("runners-not-enrollment-eligible"),
-            }),
-            Err(RegistryError::ProcessEvidenceIncomplete) => Ok(AgentResponse::Rejected {
-                reason_code: static_reason("runners-process-evidence-incomplete"),
-            }),
-            Err(RegistryError::SameScopeManagedAdmissionCollision) => Ok(AgentResponse::Rejected {
-                reason_code: static_reason("runners-same-scope-collision"),
-            }),
-            Err(RegistryError::Forgotten) => Ok(AgentResponse::Rejected {
-                reason_code: static_reason("runners-forgotten"),
-            }),
-            Err(_) => Ok(AgentResponse::Rejected {
-                reason_code: static_reason("runners-command-failed"),
+            Err(error) => Ok(AgentResponse::Rejected {
+                reason_code: registry_error_reason(error),
             }),
         }
+    }
+
+    fn handle_configure_admission(
+        &mut self,
+        command: AgentCommand,
+    ) -> Result<AgentResponse, AgentCoreError> {
+        let AgentCommand::RunnersConfigureAdmission {
+            local_runner_key,
+            managed_admission,
+            credential_ref,
+            prepare_only,
+        } = command
+        else {
+            return Ok(AgentResponse::Rejected {
+                reason_code: static_reason("runners-command-failed"),
+            });
+        };
+
+        #[cfg(windows)]
+        {
+            let mut credentials = crate::WindowsCredentialManagerProvider::new();
+            let mut identity = crate::WindowsAdmissionIdentityProbe;
+            self.configure_admission_with(
+                &local_runner_key,
+                managed_admission,
+                credential_ref,
+                prepare_only,
+                &mut credentials,
+                &mut identity,
+            )
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (
+                local_runner_key,
+                managed_admission,
+                credential_ref,
+                prepare_only,
+            );
+            Ok(AgentResponse::Rejected {
+                reason_code: static_reason("runners-admission-probe-unavailable"),
+            })
+        }
+    }
+
+    pub(crate) fn configure_admission_with(
+        &mut self,
+        local_runner_key: &str,
+        managed_admission: bool,
+        credential_ref: Option<crate::CredentialReference>,
+        prepare_only: bool,
+        credentials: &mut dyn crate::CredentialProvider,
+        identity: &mut dyn crate::AdmissionIdentityProbe,
+    ) -> Result<AgentResponse, AgentCoreError> {
+        use crate::{
+            validate_configure_admission, RunnerCommandReport, RUNNER_REGISTRY_SCHEMA_VERSION,
+        };
+
+        let observation = self
+            .multi_runner_backend
+            .as_ref()
+            .map(|backend| backend.observe_runners(&[local_runner_key.to_owned()]))
+            .and_then(|observations| observations.into_iter().next())
+            .map(|obs| {
+                let now_unix_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|duration| duration.as_millis() as u64)
+                    .unwrap_or(0);
+                crate::RunnerObservationEvidence {
+                    scm_state: obs.scm_state,
+                    listener_state: obs.listener_state,
+                    worker_present: obs.worker_present,
+                    ownership_verified: obs.ownership_verified,
+                    selector_present: obs.selector_present,
+                    selector_observation_unknown: obs.selector_observation_unknown,
+                    reason_code: obs.reason_code.and_then(|code| ReasonCode::new(code).ok()),
+                    observed_at_unix_ms: now_unix_ms,
+                }
+            });
+
+        if let Err(error) = validate_configure_admission(
+            &self.runner_registry,
+            local_runner_key,
+            managed_admission,
+            &credential_ref,
+            observation.as_ref(),
+            credentials,
+            identity,
+        ) {
+            return Ok(AgentResponse::Rejected {
+                reason_code: registry_error_reason(error),
+            });
+        }
+
+        if prepare_only {
+            let mut report = RunnerCommandReport {
+                schema_version: RUNNER_REGISTRY_SCHEMA_VERSION,
+                read_only: false,
+                prepare_only: true,
+                applied: false,
+                reason_code: Some(static_reason("runners-configure-admission-prepared")),
+                records: self
+                    .runner_registry
+                    .registry()
+                    .records
+                    .iter()
+                    .map(crate::RunnerRecordView::from)
+                    .collect(),
+                discovered_keys: vec![local_runner_key.to_owned()],
+                same_scope_collisions: 0,
+                resource_aggregate: None,
+                partial_failure: false,
+                discovered_candidates: Vec::new(),
+            };
+            if let Some(record) = report
+                .records
+                .iter_mut()
+                .find(|row| row.local_runner_key == local_runner_key)
+            {
+                record.item_applied = Some(true);
+                record.item_reason_code =
+                    Some(static_reason("runners-configure-admission-prepared"));
+            }
+            return Ok(AgentResponse::Runners(report));
+        }
+
+        let registry_before = self.runner_registry.clone();
+        if let Err(error) = self.runner_registry.configure_managed_admission(
+            local_runner_key,
+            managed_admission,
+            credential_ref,
+        ) {
+            return Ok(AgentResponse::Rejected {
+                reason_code: registry_error_reason(error),
+            });
+        }
+        if let Err(error) = self.persist_registry() {
+            self.runner_registry = registry_before;
+            return Err(error);
+        }
+
+        if let Some(backend) = &self.multi_runner_backend {
+            if let Some(record) = self.runner_registry.registry().get(local_runner_key) {
+                if managed_admission {
+                    backend.register_runner_record(record);
+                } else {
+                    backend.unregister_runner_target(local_runner_key);
+                    backend.register_runner_record(record);
+                }
+            }
+        }
+
+        let reason = if managed_admission {
+            "runners-configure-admission-enabled"
+        } else {
+            "runners-configure-admission-disabled"
+        };
+        let mut report = RunnerCommandReport {
+            schema_version: RUNNER_REGISTRY_SCHEMA_VERSION,
+            read_only: false,
+            prepare_only: false,
+            applied: true,
+            reason_code: Some(static_reason(reason)),
+            records: self
+                .runner_registry
+                .registry()
+                .records
+                .iter()
+                .map(crate::RunnerRecordView::from)
+                .collect(),
+            discovered_keys: vec![local_runner_key.to_owned()],
+            same_scope_collisions: 0,
+            resource_aggregate: None,
+            partial_failure: false,
+            discovered_candidates: Vec::new(),
+        };
+        if let Some(record) = report
+            .records
+            .iter_mut()
+            .find(|row| row.local_runner_key == local_runner_key)
+        {
+            record.item_applied = Some(true);
+            record.item_reason_code = Some(static_reason(reason));
+        }
+        Ok(AgentResponse::Runners(report))
     }
 
     fn runner_locations(&self, key: &str) -> AgentResponse {
@@ -3885,6 +4058,35 @@ fn is_explicit_runner_home(path: &std::path::Path) -> bool {
 #[cfg(not(windows))]
 fn is_explicit_runner_home(_path: &std::path::Path) -> bool {
     false
+}
+
+fn registry_error_reason(error: RegistryError) -> ReasonCode {
+    match error {
+        RegistryError::NotFound => static_reason("runners-not-found"),
+        RegistryError::NotEnrollmentEligible => static_reason("runners-not-enrollment-eligible"),
+        RegistryError::ProcessEvidenceIncomplete => {
+            static_reason("runners-process-evidence-incomplete")
+        }
+        RegistryError::SameScopeManagedAdmissionCollision => {
+            static_reason("runners-same-scope-collision")
+        }
+        RegistryError::Forgotten => static_reason("runners-forgotten"),
+        RegistryError::AdmissionCredentialMissing => {
+            static_reason("runners-admission-credential-missing")
+        }
+        RegistryError::AdmissionCredentialInvalid => {
+            static_reason("runners-admission-credential-invalid")
+        }
+        RegistryError::AdmissionScopeMismatch => static_reason("runners-admission-scope-mismatch"),
+        RegistryError::AdmissionWithdrawalPending => {
+            static_reason("runners-admission-withdrawal-pending")
+        }
+        RegistryError::AdmissionProbeUnavailable => {
+            static_reason("runners-admission-probe-unavailable")
+        }
+        RegistryError::OwnershipUnverified => static_reason("runners-ownership-unverified"),
+        _ => static_reason("runners-command-failed"),
+    }
 }
 
 fn static_reason(value: &'static str) -> ReasonCode {

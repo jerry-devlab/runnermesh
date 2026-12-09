@@ -108,6 +108,9 @@ fn parse_runners_cli(arguments: &[String]) -> Result<CliCommand, CliError> {
     let prepare_only = arguments.iter().any(|argument| argument == "--prepare");
     let when_idle = arguments.iter().any(|argument| argument == "--when-idle");
     let all = arguments.iter().any(|argument| argument == "--all");
+    if arguments.get(1).map(String::as_str) == Some("configure-admission") {
+        return parse_configure_admission_cli(arguments, json, prepare_only);
+    }
     let positional: Vec<&str> = arguments
         .iter()
         .map(String::as_str)
@@ -159,6 +162,71 @@ fn parse_runners_cli(arguments: &[String]) -> Result<CliCommand, CliError> {
         _ => return Err(CliError::Usage),
     };
     Ok(CliCommand::Runners { command, json })
+}
+
+fn parse_configure_admission_cli(
+    arguments: &[String],
+    json: bool,
+    prepare_only: bool,
+) -> Result<CliCommand, CliError> {
+    let mut local_runner_key = None;
+    let mut managed_admission = None;
+    let mut credential_key = None;
+    let mut credential_provider = None;
+    let mut index = 2usize;
+    while index < arguments.len() {
+        match arguments[index].as_str() {
+            "--json" | "--prepare" => index += 1,
+            "--managed-admission" => {
+                let value = arguments.get(index + 1).ok_or(CliError::Usage)?;
+                managed_admission = Some(match value.to_ascii_lowercase().as_str() {
+                    "on" | "true" | "1" => true,
+                    "off" | "false" | "0" => false,
+                    _ => return Err(CliError::Usage),
+                });
+                index += 2;
+            }
+            "--credential-key" => {
+                credential_key = Some(arguments.get(index + 1).ok_or(CliError::Usage)?.clone());
+                index += 2;
+            }
+            "--credential-provider" => {
+                credential_provider =
+                    Some(arguments.get(index + 1).ok_or(CliError::Usage)?.clone());
+                index += 2;
+            }
+            value if !value.starts_with("--") && local_runner_key.is_none() => {
+                local_runner_key = Some(value.to_owned());
+                index += 1;
+            }
+            _ => return Err(CliError::Usage),
+        }
+    }
+    let local_runner_key = local_runner_key.ok_or(CliError::Usage)?;
+    let managed_admission = managed_admission.ok_or(CliError::Usage)?;
+    if credential_provider.is_some() && credential_key.is_none() {
+        return Err(CliError::Usage);
+    }
+    if managed_admission && credential_key.is_none() {
+        return Err(CliError::Usage);
+    }
+    let credential_ref = match credential_key {
+        Some(key) => {
+            let provider = credential_provider
+                .unwrap_or_else(|| crate::WINDOWS_CREDENTIAL_MANAGER_PROVIDER.to_owned());
+            Some(crate::CredentialReference::new(provider, key).map_err(|_| CliError::Usage)?)
+        }
+        None => None,
+    };
+    Ok(CliCommand::Runners {
+        command: AgentCommand::RunnersConfigureAdmission {
+            local_runner_key,
+            managed_admission,
+            credential_ref,
+            prepare_only,
+        },
+        json,
+    })
 }
 
 /// The transport boundary used by CLI tests and the real local IPC client.
@@ -546,7 +614,7 @@ mod tests {
     use super::{
         execute_cli, parse_cli, render_doctor_diagnostic_text, render_doctor_text,
         render_runner_status, render_runners_text, render_snapshot_diagnostic_text,
-        render_snapshot_text, AgentTransport, CliCommand,
+        render_snapshot_text, AgentTransport, CliCommand, CliError,
     };
     use crate::{
         AdmissionControlSnapshot, AdmissionDecision, AdmissionLifecycleState,
@@ -688,6 +756,7 @@ mod tests {
                 item_applied: Some(true),
                 item_reason_code: None,
                 observation: None,
+                credential_ref_key: None,
             }],
             discovered_keys: vec!["disc-1".to_owned()],
             same_scope_collisions: 0,
@@ -751,6 +820,68 @@ mod tests {
                 prepare_only: true,
             }]
         );
+
+        let transport_configure =
+            FakeTransport::with_response(AgentResponse::Runners(sample_report.clone()));
+        execute_cli(
+            &arguments([
+                "runners",
+                "configure-admission",
+                "runner-test",
+                "--managed-admission",
+                "on",
+                "--credential-key",
+                "fixture-admission",
+                "--prepare",
+                "--json",
+            ]),
+            &transport_configure,
+            "0.1.0",
+        )
+        .unwrap();
+        assert_eq!(
+            transport_configure.requests(),
+            vec![AgentCommand::RunnersConfigureAdmission {
+                local_runner_key: "runner-test".to_owned(),
+                managed_admission: true,
+                credential_ref: Some(
+                    crate::CredentialReference::new(
+                        crate::WINDOWS_CREDENTIAL_MANAGER_PROVIDER,
+                        "fixture-admission",
+                    )
+                    .unwrap()
+                ),
+                prepare_only: true,
+            }]
+        );
+        assert!(matches!(
+            parse_cli(&arguments([
+                "runners",
+                "configure-admission",
+                "runner-test",
+                "--managed-admission",
+                "on",
+            ])),
+            Err(CliError::Usage)
+        ));
+        assert!(matches!(
+            parse_cli(&arguments([
+                "runners",
+                "configure-admission",
+                "runner-test",
+                "--managed-admission",
+                "off",
+            ])),
+            Ok(CliCommand::Runners {
+                command: AgentCommand::RunnersConfigureAdmission {
+                    managed_admission: false,
+                    credential_ref: None,
+                    prepare_only: false,
+                    ..
+                },
+                json: false,
+            })
+        ));
 
         // Test runners disable with --when-idle
         let transport_disable =
@@ -921,6 +1052,7 @@ mod tests {
                 item_applied: Some(false),
                 item_reason_code: Some(ReasonCode::new("runners-item-failed").unwrap()),
                 observation: None,
+                credential_ref_key: None,
             }],
             discovered_keys: vec!["opaque-discovery-key".to_owned()],
             same_scope_collisions: 0,

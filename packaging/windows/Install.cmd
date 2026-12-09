@@ -2,7 +2,7 @@
 setlocal EnableExtensions
 
 set "RM_DIST_DIR=%~dp0"
-set "RM_VERSION=0.2.0-rc.3"
+set "RM_VERSION=0.2.0-rc.4"
 set "RM_ARCHIVE_NAME=runnermesh-%RM_VERSION%-windows-x64.zip"
 set "RM_HELPER_NAME=runnermesh-package.exe"
 set "RM_INSTALL_ROOT=%LOCALAPPDATA%\RunnerMesh"

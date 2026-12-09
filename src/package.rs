@@ -844,7 +844,7 @@ mod tests {
     #[test]
     fn paired_desktop_member_creates_verifies_and_extracts() {
         let root = root("paired");
-        let input = paired_candidate(&root, "0.2.0-rc.3", "desk");
+        let input = paired_candidate(&root, "0.2.0-rc.4", "desk");
         let receipt = PackageVerifier::create(&input, &root.join("archives")).unwrap();
         assert!(receipt.manifest.files.contains_key(DESKTOP_RUNTIME_NAME));
         assert_eq!(
@@ -871,7 +871,7 @@ mod tests {
             legacy_receipt.manifest
         );
 
-        let paired = paired_candidate(&root, "0.2.0-rc.3", "paired");
+        let paired = paired_candidate(&root, "0.2.0-rc.4", "paired");
         let paired_receipt = PackageVerifier::create(&paired, &root.join("archives")).unwrap();
 
         let mut missing_desktop = archive_entries(&paired_receipt.archive);

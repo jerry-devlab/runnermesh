@@ -53,6 +53,8 @@ export type Runner = {
   item_applied: boolean | null
   item_reason_code: string | null
   observation?: RunnerObservation | null
+  /** Opaque Windows Credential Manager key name only — never a secret. */
+  credential_ref_key?: string | null
 }
 
 export type Candidate = {
@@ -123,6 +125,14 @@ export type Action =
   | { action: 'retry-inventory-source'; source: InventorySource }
   | { action: 'locations' | 'enable' | 'disable' | 'reconcile' | 'forget'; key: string }
   | { action: 'enroll'; key: string; prepare: boolean }
+  | {
+      action: 'configure-admission'
+      key: string
+      managed_admission: boolean
+      credential_key: string | null
+      credential_provider: string | null
+      prepare: boolean
+    }
   | { action: 'mode'; mode: string }
   | { action: 'zen'; zen: string }
   | { action: 'probe'; probe_id: string; enabled: boolean }

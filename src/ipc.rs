@@ -1630,6 +1630,43 @@ mod tests {
     }
 
     #[test]
+    fn legacy_v1_refuses_configure_admission_before_handler() {
+        let request = IpcRequest {
+            protocol_version: super::IPC_LEGACY_READ_ONLY_PROTOCOL_VERSION,
+            request_id: 88,
+            command: AgentCommand::RunnersConfigureAdmission {
+                local_runner_key: "key-a".to_owned(),
+                managed_admission: true,
+                credential_ref: Some(
+                    crate::CredentialReference::new(
+                        crate::WINDOWS_CREDENTIAL_MANAGER_PROVIDER,
+                        "fixture-admission",
+                    )
+                    .unwrap(),
+                ),
+                prepare_only: false,
+            },
+        };
+        let mut mutated = false;
+        let mut stream = Cursor::new(frame_bytes(&request));
+        serve_stream(&mut stream, &mut |_| {
+            mutated = true;
+            unreachable!("legacy v1 configure-admission must be refused before mutation")
+        })
+        .unwrap();
+        stream.set_position(request_frame_len(&request) as u64);
+        let response: IpcResponse = read_frame(&mut stream).unwrap();
+        assert!(!mutated);
+        assert_eq!(response.request_id, 88);
+        assert!(matches!(
+            response.body,
+            IpcResponseBody::Failure(ref failure)
+                if failure.code == IpcErrorCode::ProtocolVersionMismatch
+                    && failure.supported_protocol_version == Some(IPC_PROTOCOL_VERSION)
+        ));
+    }
+
+    #[test]
     fn legacy_v1_read_only_omits_observation_and_legacy_writes_are_refused() {
         use crate::{
             DiscoveredLifecycle, EnrollmentState, RunnerCommandReport, RunnerObservationEvidence,
@@ -1687,6 +1724,7 @@ mod tests {
                     reason_code: None,
                     observed_at_unix_ms: 1_700_000_000_000,
                 }),
+                credential_ref_key: None,
             }],
             discovered_keys: Vec::new(),
             same_scope_collisions: 0,

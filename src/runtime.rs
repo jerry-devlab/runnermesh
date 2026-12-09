@@ -570,6 +570,15 @@ pub enum AgentCommand {
         local_runner_key: String,
         prepare_only: bool,
     },
+    /// Attach or detach managed `runnermesh-admit` admission on an enrolled runner.
+    /// Ordinary enroll never sets managed admission; this command is explicit.
+    RunnersConfigureAdmission {
+        local_runner_key: String,
+        managed_admission: bool,
+        /// Opaque credential reference only — never secret plaintext.
+        credential_ref: Option<crate::CredentialReference>,
+        prepare_only: bool,
+    },
     RunnersStatus {
         local_runner_key: Option<String>,
     },

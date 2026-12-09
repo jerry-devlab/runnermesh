@@ -26,6 +26,7 @@ mod resource_policy_probe;
 mod runner_commands;
 mod runner_discovery;
 mod runner_inventory;
+mod runners_admission_config;
 #[cfg(windows)]
 mod service_inventory;
 pub use runner_inventory::{
@@ -203,6 +204,13 @@ pub use runner_service_backend::{
 pub use runner_session_backend::{
     PreparedSessionAction, SessionBackendRefusal, SessionObservation, SessionPrepareOutcome,
     SyntheticUserSessionBackend,
+};
+#[cfg(windows)]
+pub use runners_admission_config::WindowsAdmissionIdentityProbe;
+pub use runners_admission_config::{
+    admission_binding_for_record, map_identity_probe_error, prove_credential_resolvable,
+    prove_disable_withdrawal_complete, prove_local_control_evidence, validate_configure_admission,
+    AdmissionIdentityProbe,
 };
 pub use runtime::{
     AdmissionDecision, AgentCommand, AgentHealth, AgentResponse, AgentSnapshot, BuildProvenance,
