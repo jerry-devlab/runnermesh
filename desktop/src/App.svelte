@@ -1,0 +1,634 @@
+<script lang="ts">
+  import { onMount, tick } from 'svelte'
+  import { listen } from '@tauri-apps/api/event'
+  import TitleBar from './TitleBar.svelte'
+  import Overview from './Overview.svelte'
+  import { cachedInventory, call, hostMetrics, isSandbox, takeTrayNavigation, traySnapshot } from './bridge'
+  import type { Action, Candidate, Doctor, FleetBucket, HostMetrics, Inventory, InventorySource, InventoryStatus, Locations, ResourceSample, Runner, Snapshot, TraySnapshot, UiPreferences } from './bridge'
+  import { fleetBucket, fleetLabels, fleetOrder, runnerDisplayState } from './fleet'
+  import { inventoryRevision, lastRetryStatus, lastScanStatus, observationReasons as collectObservationReasons, scanSources, scanStatus } from './inventory'
+
+  const pages = [
+    { name: 'overview', label: '概览', icon: 'M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z' },
+    { name: 'runners', label: '本机 Runner', icon: 'M3 4h18v16H3z M3 9h18 M9 9v11' },
+    { name: 'discover', label: '发现与接管', icon: 'M8 4H4v4m12-4h4v4M4 16v4h4m12-4v4h-4M7 12h10' },
+    { name: 'policy', label: '资源策略', icon: 'M4 7h16M4 12h16M4 17h16M8 5v4m8 1v4m-6 1v4' },
+    { name: 'activity', label: '操作轨迹', icon: 'M2 12h5l3-7 4 14 3-7h5' },
+    { name: 'connection', label: '连接与诊断', icon: 'M9 12h6m-6-4H7a4 4 0 0 0 0 8h2m6-8h2a4 4 0 0 1 0 8h-2' },
+    { name: 'settings', label: '设置与外观', icon: 'M12 2v3m0 14v3M2 12h3m14 0h3M5 5l2 2m10 10 2 2M19 5l-2 2M7 17l-2 2M12 7a5 5 0 1 0 0 10 5 5 0 0 0 0-10z' },
+  ] as const
+  type Page = typeof pages[number]['name']
+  const t = { minimize: '最小化', maximize: '最大化', restore: '还原', closeWindow: '关闭', windowError: '窗口操作失败', expandSidebar: '展开侧栏', collapseSidebar: '折叠侧栏' }
+  const modes = [ ['auto', '自动'], ['work', '工作'], ['gaming', '游戏'], ['idle', '空闲'], ['maintenance', '维护'], ['force-ci', '强制 CI'] ]
+  const statuses: Record<string, string> = { ENABLED: '已启用', DISABLED: '已停用', BUSY: '忙碌', DRAINING: '排空中', STOPPED: '已停止', UNKNOWN: '状态未知', REFUSED: '拒绝', HEALTHY: '正常', DEGRADED: '降级', STARTING: '启动中' }
+  const backendNames: Record<string, string> = { 'windows-service': 'Windows 服务', 'user-session': '用户会话' }
+  const format = (value: string) => statuses[value] ?? value
+  const backend = (value: string) => backendNames[value] ?? value
+  const explain = (error: unknown) => error instanceof Error ? error.message : String(error)
+  const looksLikeSecretToken = (value: string) => {
+    const lower = value.toLowerCase()
+    return lower.startsWith('ghp_')
+      || lower.startsWith('github_pat_')
+      || lower.startsWith('gho_')
+      || lower.startsWith('ghu_')
+      || lower.startsWith('ghs_')
+      || lower.startsWith('ghr_')
+      || lower.includes('bearer ')
+      || /\s/.test(value)
+  }
+  const fmtBytes = (value: number) => `${(value / 1048576).toFixed(1)} MiB`
+  const scanTime = (value: number) => new Date(value).toLocaleString('zh-CN', { hour12: false })
+  const lifeNames = { listening: '监听中', stopped: '已停止', busy: '忙碌', unknown: '待核验' }
+  const serviceNames = { running: '服务运行中', stopped: '服务已停止', transitioning: '服务状态变化中' }
+  const observationReasons: Record<string, string> = {
+    'process-observation-unavailable': '无法读取进程快照',
+    'process-state-unverified': '当前权限下的进程证据不足',
+    'runner-path-unavailable': '安装目录不可用',
+    'runner-identity-unverified': '本机身份或登记有变化',
+    'service-binding-missing': '缺少 Windows 服务绑定',
+    'service-binding-changed': 'Windows 服务入口或身份需要复核',
+    'scm.access-denied': '无权读取 Windows 服务状态',
+    'scm.not-found': 'Windows 服务已找不到'
+  }
+  const now = () => new Date().toLocaleTimeString('zh-CN', { hour12: false })
+
+  let sidebarCollapsed = $state(localStorage.getItem('runnermesh.sidebar.collapsed') === 'true')
+  let page = $state<Page>('overview')
+  let snapshot = $state<Snapshot>()
+  let rows = $state<Runner[]>([])
+  let hostInventory = $state<Inventory>()
+  let directoryInventory = $state<Inventory>()
+  let directoryMode = $state(false)
+  let inventoryStatuses = $state<Record<string, InventoryStatus>>({})
+  let registeredStatuses = $state<Record<string, InventoryStatus>>({})
+  let selected = $state('')
+  let candidateKey = $state('')
+  let locations = $state<Locations>()
+  let doctor = $state<Doctor>()
+  let sandbox = $state(false)
+  let connected = $state(false)
+  let lastObserved = $state<number>()
+  let sampleClock = $state(Date.now())
+  let host = $state<HostMetrics | null>(null)
+  let highlightedSource = $state<InventorySource>()
+  let retryingSource = $state<InventorySource>()
+  let connectionProblem = $state('')
+  let busy = $state(false)
+  let addDirectory = $state(false)
+  let directory = $state('')
+  let detail = $state<'summary' | 'paths' | 'resources'>('summary')
+  let filter = $state<FleetBucket | 'all'>('all')
+  let search = $state('')
+  let credentialKeyDraft = $state('')
+  let admissionConfigProblem = $state('')
+  let runnerPage = $state(0)
+  const pageSize = 8
+  let feed = $state('')
+  let problem = $state('')
+  let dialogs: HTMLDialogElement
+  let pending = $state<{ title: string; explanation: string; action: Action }>()
+  let history = $state<{ time: string; label: string; result: string }[]>([])
+  let refreshInProgress = false
+  let disposed = false
+  let locationRequest = 0
+  let navigationRequest = 0
+
+  const managed = $derived(rows.filter((item) => item.enrollment_state === 'enrolled'))
+  const visible = $derived(managed.filter((item) => {
+    const term = search.trim().toLowerCase()
+    return (filter === 'all' || bucketFor(item) === filter)
+      && (!term || item.expected_runner_name.toLowerCase().includes(term) || String(item.runner_id).includes(term))
+  }))
+  const pageCount = $derived(Math.max(1, Math.ceil(visible.length / pageSize)))
+  const displayPage = $derived(Math.min(runnerPage, pageCount - 1))
+  const pagedRunners = $derived(visible.slice(displayPage * pageSize, (displayPage + 1) * pageSize))
+  const runner = $derived(pagedRunners.find((item) => item.local_runner_key === selected) ?? pagedRunners[0])
+  const inventory = $derived(directoryMode ? directoryInventory : hostInventory)
+  const candidates = $derived(inventory?.entries ?? [])
+  const processReasons = $derived(connected ? collectObservationReasons(candidates, inventoryStatuses, sampleClock) : new Map<string, number>())
+  const selectedEntry = $derived(candidates.find((entry) => entry.candidate.local_discovery_key === candidateKey))
+  const candidate = $derived(selectedEntry?.candidate)
+  const candidateLocations = $derived(selectedEntry?.locations)
+  const selectedName = $derived(runner?.expected_runner_name ?? '')
+
+  $effect(() => { localStorage.setItem('runnermesh.sidebar.collapsed', String(sidebarCollapsed)) })
+  $effect(() => {
+    const theme = snapshot?.effective_ui_preferences.theme
+    document.documentElement.dataset.theme = theme === 'dark' ? 'dark' : theme === 'light' ? 'light' : 'system'
+  })
+
+  onMount(() => {
+    const navigation = listen('runnermesh:navigate', () => { void receiveNavigation() })
+    void navigation.then(() => receiveNavigation()).catch(() => {})
+    void isSandbox().then((value) => { if (!disposed) sandbox = value }).catch(() => {})
+    void cachedInventory().then((cached) => {
+      if (!disposed && !hostInventory) setInventory(cached, false)
+    }).catch(() => {})
+    void refresh(true)
+    const interval = window.setInterval(() => { void refresh() }, 2500)
+    return () => { disposed = true; window.clearInterval(interval); void navigation.then((remove) => remove()).catch(() => {}) }
+  })
+
+  async function receiveNavigation() {
+    try {
+      const destination = await takeTrayNavigation()
+      if (!destination || disposed) return
+      const epoch = ++navigationRequest
+      applyView(await traySnapshot())
+      if (disposed || epoch !== navigationRequest) return
+      if (destination.page === 'runners') await openRunners(destination.bucket, destination.runner_key)
+      else if (destination.page === 'discover') await openScan()
+      else go(destination.page)
+    } catch (error) { if (!disposed) problem = explain(error) }
+  }
+
+  async function openRunners(bucket: FleetBucket | 'all' = 'all', key?: string, tab: typeof detail = 'summary') {
+    go('runners')
+    filter = bucket
+    search = ''
+    detail = tab
+    locations = undefined
+    const position = key ? visible.findIndex((item) => item.local_runner_key === key) : -1
+    runnerPage = position >= 0 ? Math.floor(position / pageSize) : 0
+    chooseRunner(position >= 0 && key ? key : pagedRunners[0]?.local_runner_key ?? '')
+    if (key && position < 0) problem = '该 Runner 已不在当前管理列表中。'
+    if (position >= 0) {
+      await tick()
+      const row = document.querySelector<HTMLElement>('.runner-item[aria-pressed="true"]')
+      row?.focus({ preventScroll: true })
+      row?.scrollIntoView({ block: 'nearest' })
+    }
+  }
+
+  async function openScan(source?: InventorySource) {
+    directoryMode = false
+    if (hostInventory) setInventory(hostInventory, false)
+    go('discover')
+    highlightedSource = source
+    await tick()
+    const target = source
+      ? document.querySelector<HTMLElement>(`[data-scan-source="${source}"]`)
+      : document.querySelector<HTMLElement>('[data-scan-results]')
+    target?.focus({ preventScroll: true })
+    target?.scrollIntoView({ block: 'nearest' })
+  }
+
+  async function loadLocations(key: string) {
+    const epoch = ++locationRequest
+    locations = undefined
+    if (!key) return
+    try {
+      const result = await call({ action: 'locations', key }, 'runner-locations')
+      if (disposed) return
+      if (epoch === locationRequest) locations = result
+    } catch (error) {
+      if (!disposed && epoch === locationRequest) problem = explain(error)
+    }
+  }
+
+  function applyView(view: TraySnapshot) {
+    if (disposed) return
+    sampleClock = Date.now()
+    connected = view.connected
+    connectionProblem = connected ? '' : view.observed_at_ms ? '本机 Agent 暂未响应。' : ''
+    if (!view.observed_at_ms || view.observed_at_ms === lastObserved) return
+    lastObserved = view.observed_at_ms
+    snapshot = view.snapshot ?? snapshot
+    rows = view.records
+    registeredStatuses = Object.fromEntries(view.services.map((status) => [status.key, status]))
+    if (view.inventory?.scanned_at_unix_ms) {
+      if (inventoryRevision(view.inventory) >= inventoryRevision(hostInventory)) setInventory(view.inventory, false)
+    }
+    if (runner && runner.local_runner_key !== selected) chooseRunner(runner.local_runner_key)
+  }
+
+  async function refresh(initial = false) {
+    if (refreshInProgress || disposed || busy || (!initial && document.hidden)) return
+    refreshInProgress = true
+    try {
+      applyView(await traySnapshot())
+      if (disposed || busy) return
+      if (page === 'overview') host = await hostMetrics().catch(() => null)
+      if (page === 'discover' && connected) await refreshInventory().catch(() => {})
+    } catch (error) {
+      if (!disposed) { connected = false; connectionProblem = explain(error) }
+    } finally { refreshInProgress = false }
+  }
+
+  function go(next: Page) {
+    if (next !== page) {
+      document.querySelector('main')?.scrollTo({ top: 0 })
+      problem = ''
+      highlightedSource = undefined
+    }
+    page = next
+  }
+
+  function inventoryState(key: string) {
+    const status = inventoryStatuses[key]
+    if (!connected || !status || Date.now() - status.checked_at_unix_ms > 15000) return '等待状态核对'
+    if (status.service_state && status.lifecycle === 'unknown') return serviceNames[status.service_state]
+    return lifeNames[status.lifecycle]
+  }
+
+  function currentService(item: Runner) {
+    const observation = registeredStatuses[item.local_runner_key]
+    const clock = connected ? sampleClock : lastObserved
+    return observation && clock !== undefined && observation.checked_at_unix_ms <= clock
+      && clock - observation.checked_at_unix_ms <= 15000 ? observation : undefined
+  }
+
+  function runnerState(item: Runner) {
+    return runnerDisplayState(item, currentService(item))
+  }
+
+  function bucketFor(item: Runner) {
+    return fleetBucket(item, currentService(item))
+  }
+
+  function runnerLabel(item: Runner) {
+    if (item.presentation_status === 'UNKNOWN') {
+      const reason = item.observation?.reason_code ?? item.item_reason_code
+      return reason ? `状态未知 · ${reason}` : format(item.presentation_status)
+    }
+    const state = runnerDisplayState(item, currentService(item))
+    if (state === item.presentation_status) {
+      return format(item.presentation_status)
+    }
+    const observation = currentService(item)
+    return observation ? lifeNames[observation.lifecycle] : format(item.presentation_status)
+  }
+
+  function setInventory(result: Inventory, directoryResult: boolean) {
+    if (directoryResult) directoryInventory = result
+    else hostInventory = result
+    if (directoryResult === directoryMode) {
+      const selection = result.entries.find((entry) => entry.candidate.local_discovery_key === candidateKey) ?? result.entries[0]
+      candidateKey = selection?.candidate.local_discovery_key ?? ''
+    }
+  }
+
+  async function refreshInventory() {
+    const scope = directoryMode
+    const result = await call({ action: 'inventory', directory: scope }, 'runner-inventory')
+    if (disposed || directoryMode !== scope || busy) return
+    if (inventoryRevision(result) >= inventoryRevision(scope ? directoryInventory : hostInventory)) setInventory(result, scope)
+    if (result.entries.length === 0) return
+    const statuses = await call({ action: 'inventory-statuses', directory: scope }, 'inventory-statuses')
+    if (!disposed && directoryMode === scope && !busy) {
+      sampleClock = Date.now()
+      inventoryStatuses = Object.fromEntries(statuses.map((status) => [status.key, status]))
+    }
+  }
+
+  async function scan(home: string | null = null) {
+    if (busy) return
+    go('discover')
+    busy = true; problem = ''; feed = '正在读取本机发现结果…'
+    try {
+      await call({ action: 'discover', runner_home: home }, 'runners')
+      const result = await call({ action: 'inventory', directory: home !== null }, 'runner-inventory')
+      directoryMode = home !== null
+      setInventory(result, directoryMode)
+      inventoryStatuses = {}
+      feed = ''
+      if (home) { addDirectory = false; directory = '' }
+    } catch (error) { feed = ''; problem = explain(error) }
+    finally { busy = false }
+    if (connected) void refreshInventory().catch(() => {})
+  }
+
+  async function retrySource(source: InventorySource) {
+    if (busy || directoryMode) return
+    busy = true; problem = ''; feed = ''
+    retryingSource = source
+    try {
+      setInventory(await call({ action: 'retry-inventory-source', source }, 'runner-inventory'), false)
+    } catch (error) { problem = explain(error) }
+    finally { retryingSource = undefined; busy = false }
+  }
+
+  function chooseRunner(key: string) {
+    selected = key
+    const selectedRunner = managed.find((item) => item.local_runner_key === key)
+    credentialKeyDraft = selectedRunner?.credential_ref_key ?? ''
+    admissionConfigProblem = ''
+    if (detail === 'paths') void loadLocations(key)
+  }
+
+  function changeRunnerPage(next: number) {
+    runnerPage = next
+    chooseRunner(pagedRunners[0]?.local_runner_key ?? '')
+  }
+
+  function chooseDetail(tab: typeof detail) {
+    detail = tab
+    if (tab === 'paths') void loadLocations(runner?.local_runner_key ?? '')
+  }
+
+  async function run(action: Action, label: string, reply: 'runners' | 'accepted') {
+    if (busy) return
+    busy = true; problem = ''; feed = ''
+    if (action.action === 'configure-admission') admissionConfigProblem = ''
+    try {
+      if (reply === 'runners') {
+        const result = await call(action, 'runners')
+        const reason = result.reason_code ?? result.records.find((item) => item.item_reason_code)?.item_reason_code
+        feed = `${result.applied ? 'Agent 已保存请求' : 'Agent 未应用请求'}${reason ? ` · ${reason}` : ''}`
+        if (result.partial_failure) feed += ' · 有项目未完成'
+        if (action.action === 'configure-admission') admissionConfigProblem = reason ?? feed
+      } else {
+        const result = await call(action, 'accepted')
+        snapshot = result.snapshot
+        feed = 'Agent 已受理'
+      }
+      history = [{ time: now(), label, result: feed }, ...history].slice(0, 30)
+    } catch (error) {
+      problem = explain(error)
+      if (action.action === 'configure-admission') admissionConfigProblem = problem
+      history = [{ time: now(), label, result: problem }, ...history].slice(0, 30)
+    } finally { busy = false; await refresh() }
+  }
+
+  async function request(title: string, explanation: string, action: Action) {
+    if (action.action === 'configure-admission' && action.managed_admission) {
+      const key = (action.credential_key ?? '').trim()
+      if (!key || looksLikeSecretToken(key)) {
+        admissionConfigProblem = '请填写 Windows 凭据管理器中的名称，不要粘贴 PAT 明文'
+        problem = admissionConfigProblem
+        return
+      }
+    }
+    if (
+      action.action === 'configure-admission'
+      && !action.managed_admission
+      && (action.credential_key != null || action.credential_provider != null)
+    ) {
+      admissionConfigProblem = '关闭受管准入时不能附带凭证引用'
+      problem = admissionConfigProblem
+      return
+    }
+    pending = { title, explanation, action }
+    await tick()
+    dialogs.showModal()
+  }
+
+  function control(item: Runner) {
+    const key = item.local_runner_key
+    if (!item.desired_enabled) void run({ action: 'enable', key }, `启用 ${item.expected_runner_name}`, 'runners')
+    else void request(`空闲后停用 ${item.expected_runner_name}`, 'Agent 负责撤出接单、等待当前作业结束并核验进程状态。', { action: 'disable', key })
+  }
+
+  async function prepareEnroll(item: Candidate) {
+    if (busy) return
+    busy = true; problem = ''
+    try {
+      const key = item.local_discovery_key
+      const report = await call({ action: 'enroll', key, prepare: true }, 'runners')
+      if (!report.prepare_only) throw new Error('Agent 未返回接管计划')
+      await request('确认接管', 'Agent 会重新核验注册身份和权限，并以停用意图写入本机管理记录。', { action: 'enroll', key, prepare: false })
+    } catch (error) { problem = explain(error) }
+    finally { busy = false }
+  }
+
+  async function runDoctor() {
+    if (busy) return
+    busy = true; problem = ''
+    try { doctor = await call({ action: 'doctor' }, 'doctor') }
+    catch (error) { problem = explain(error) }
+    finally { busy = false }
+  }
+
+  function changePreference<K extends keyof UiPreferences>(key: K, value: UiPreferences[K]) {
+    if (snapshot) void run({ action: 'preferences', ui_preferences: { ...snapshot.ui_preferences, [key]: value } }, '保存外观偏好', 'accepted')
+  }
+
+  function usable(sample: ResourceSample) {
+    return sample.working_set_bytes != null && sample.confidence !== 'UNKNOWN' && Date.now() - sample.sampled_at_unix_ms <= sample.ttl_ms
+  }
+
+  function memory(item: Runner) {
+    if (!connected) return '资源已过期'
+    const serviceSamples = currentService(item)?.resources ?? []
+    if (serviceSamples.length) return fmtBytes(serviceSamples.reduce((sum, sample) => sum + sample.working_set_bytes, 0))
+    const samples = (item.resource_samples ?? []).filter(usable)
+    return samples.length ? fmtBytes(samples.reduce((sum, sample) => sum + (sample.working_set_bytes ?? 0), 0)) : '内存未知'
+  }
+</script>
+
+{#snippet sidebarToggle()}
+  <button type="button" class="subtle sidebar-toggle" aria-expanded={!sidebarCollapsed} aria-controls="main-navigation"
+    aria-label={sidebarCollapsed ? t.expandSidebar : t.collapseSidebar}
+    title={sidebarCollapsed ? t.expandSidebar : t.collapseSidebar}
+    onclick={() => sidebarCollapsed = !sidebarCollapsed}>
+    <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M10 4 6 8l4 4" /></svg>
+  </button>
+{/snippet}
+
+{#snippet serviceResources(observation: InventoryStatus)}
+  {#each observation.resources as resource (resource.pid)}
+    <dl class="facts">
+      <div><dt>{resource.role === 'LISTENER' ? 'Listener' : 'Worker'} · PID {resource.pid}</dt><dd>{fmtBytes(resource.working_set_bytes)}</dd></div>
+      <div><dt>CPU · 整机占比</dt><dd>{resource.cpu_basis_points == null ? '等待下一次采样' : `${(resource.cpu_basis_points / 100).toFixed(2)}%`}</dd></div>
+    </dl>
+  {/each}
+{/snippet}
+
+{#snippet pathFacts(value: Locations | undefined)}
+  {#if value}
+    <dl class="paths">
+      <div><dt>安装目录</dt><dd><code>{value.runner_home}</code></dd></div>
+      <div><dt>工作目录</dt><dd><code>{value.work_root ?? '未核验'}</code></dd></div>
+      <div><dt>启动入口</dt><dd><code>{value.entrypoint ?? value.service_name ?? '未核验'}</code></dd></div>
+    </dl>
+  {:else}<p class="muted">等待 Agent 提供路径。</p>{/if}
+{/snippet}
+
+<div class="layout" class:sidebar-collapsed={sidebarCollapsed}>
+  <TitleBar {t} active={true} {sidebarToggle} />
+  <aside class="sidebar" id="main-sidebar">
+    <nav id="main-navigation" aria-label="主导航">
+      {#each pages as item (item.name)}
+        <button aria-current={page === item.name ? 'page' : undefined} aria-label={item.label} title={item.label} onclick={() => go(item.name)}>
+          <span class="nav-icon-slot" aria-hidden="true"><svg viewBox="0 0 24 24"><path d={item.icon} /></svg></span>
+          <span class="nav-label" aria-hidden="true">{item.label}</span>
+        </button>
+      {/each}
+    </nav>
+    <div class="sidebar-footer">
+      <span class="nav-icon-slot" aria-hidden="true"><span class="dot" class:offline={!connected}></span></span>
+      <div class="sidebar-footer-text"><strong>{connected ? 'Agent 在线' : 'Agent 未连接'}</strong>{#if sandbox}<small>隔离测试</small>{/if}</div>
+    </div>
+  </aside>
+  <main>
+    {#if page === 'runners'}
+      <header class="heading"><div><h1>本机 Runner</h1><p>查看本机进程、资源工作集与逐台启用状态。</p></div><button class="primary" onclick={() => go('discover')}>发现结果{hostInventory?.scanned_at_unix_ms ? ` (${hostInventory.entries.length})` : ''}</button></header>
+      <div class="summary"><span><strong>{managed.length}</strong> 台在管</span><span><strong>{managed.filter((item) => bucketFor(item) === 'busy').length}</strong> 台忙碌</span><span><strong>{managed.filter((item) => bucketFor(item) === 'attention').length}</strong> 台需处理</span>{#if !connected && managed.length}<span>上次已知状态</span>{/if}{#if sandbox}<span>隔离测试 Agent</span>{/if}</div>
+      <div class="split">
+        <section class="card" aria-label="Runner 列表">
+          <header class="card-head"><h2>运行器 <small>{visible.length} / {managed.length}</small></h2><div class="actions">
+            <input type="search" aria-label="按名称或 ID 搜索 Runner" placeholder="名称或 ID" bind:value={search} oninput={() => { runnerPage = 0; selected = ''; if (detail === 'paths') void tick().then(() => loadLocations(runner?.local_runner_key ?? '')) }} />
+            <select aria-label="筛选运行器" bind:value={filter} onchange={() => { runnerPage = 0; selected = ''; if (detail === 'paths') void tick().then(() => loadLocations(runner?.local_runner_key ?? '')) }}>
+              <option value="all">全部</option>{#each fleetOrder as bucket}<option value={bucket}>{fleetLabels[bucket]}</option>{/each}
+            </select>
+            <button disabled={!connected || busy || rows.length === 0} onclick={() => request('停用全部受管 Runner', 'Agent 逐台评估停止条件并返回各自结果。', { action: 'disable-all' })}>全部停用</button>
+          </div></header>
+          <div class="rows">
+            {#each pagedRunners as item (item.local_runner_key)}
+              <div class="row" class:chosen={item.local_runner_key === runner?.local_runner_key}>
+                <button class="runner-item" aria-label={item.expected_runner_name} aria-pressed={item.local_runner_key === runner?.local_runner_key} onclick={() => chooseRunner(item.local_runner_key)}>
+                  <span class="runner-icon" aria-hidden="true">{item.backend_kind === 'windows-service' ? 'S' : '›_'}</span><span class="row-text"><strong>{item.expected_runner_name}</strong><small>{backend(item.backend_kind)} · {memory(item)}</small><small><span class="status" data-state={runnerState(item)}>{runnerLabel(item)}</span> {item.desired_enabled ? '允许启动' : '停用意图'}</small></span>
+                </button>
+                <button class="row-control" disabled={!connected || busy} aria-label={`${item.desired_enabled ? '空闲后停用' : '启用'} ${item.expected_runner_name}`} onclick={() => control(item)}>{item.desired_enabled ? '空闲后停用' : '启用'}</button>
+              </div>
+            {:else}<p class="empty">{connected ? '此视图暂无运行器。可以运行扫描。' : '等待 Agent 连接。'}</p>{/each}
+          </div>
+          {#if pageCount > 1}
+            <div class="runner-pagination"><button disabled={displayPage === 0} onclick={() => changeRunnerPage(displayPage - 1)}>上一页</button><small>第 {displayPage + 1} / {pageCount} 页</small><button disabled={displayPage + 1 >= pageCount} onclick={() => changeRunnerPage(displayPage + 1)}>下一页</button></div>
+          {/if}
+        </section>
+
+        <section class="card" aria-label="Runner 详情">
+          <header class="card-head"><h2>Runner 详情</h2>{#if runner}<small>ID {runner.runner_id}</small>{/if}</header>
+          <div class="detail">
+            {#if runner}
+              {@const service = currentService(runner)}
+              <h3>{selectedName}</h3><div class="tags"><span class="status" data-state={runnerState(runner)}>{runnerLabel(runner)}</span><small>{service?.service_state ? serviceNames[service.service_state] : backend(runner.backend_kind)}</small></div>
+              <div class="segments" role="group" aria-label="Runner 详情视图">
+                <button aria-pressed={detail === 'summary'} onclick={() => chooseDetail('summary')}>概况</button><button aria-pressed={detail === 'paths'} onclick={() => chooseDetail('paths')}>路径</button><button aria-pressed={detail === 'resources'} onclick={() => chooseDetail('resources')}>资源</button>
+              </div>
+              {#if detail === 'paths'}{@render pathFacts(locations)}
+              {:else if detail === 'resources'}
+                {#if connected && service?.resources.length}{@render serviceResources(service)}
+                {:else if connected}
+                {#each runner.resource_samples ?? [] as sample}
+                  <dl class="facts"><div><dt>{sample.role} 工作集</dt><dd>{usable(sample) && sample.working_set_bytes != null ? fmtBytes(sample.working_set_bytes) : '未知或已过期'}</dd></div><div><dt>进程与采样</dt><dd>{sample.pid ?? '未知'} · {new Date(sample.sampled_at_unix_ms).toLocaleTimeString('zh-CN')}</dd></div><div><dt>归因与置信度</dt><dd>{sample.attribution} · {sample.confidence}</dd></div></dl>
+                {:else}<p class="muted">Agent 暂无匹配进程的资源样本。</p>{/each}
+                {:else}<p class="muted">Agent 未连接 · 资源已过期。</p>{/if}
+              {:else}
+                <dl class="facts"><div><dt>目标意图</dt><dd>{runner.desired_enabled ? '启用' : '停用'}</dd></div><div><dt>本机状态</dt><dd>{runnerLabel(runner)}</dd></div>{#if service?.service_state}<div><dt>Windows 服务</dt><dd>{serviceNames[service.service_state]}</dd></div>{/if}<div><dt>接单管理</dt><dd>{runner.managed_admission ? '受管' : '未绑定受管路由'}</dd></div><div><dt>凭证引用</dt><dd>{runner.credential_ref_key || '未配置'}</dd></div>{#if runner.item_reason_code}<div><dt>Agent 原因</dt><dd>{runner.item_reason_code}</dd></div>{/if}{#if admissionConfigProblem}<div><dt>配置结果</dt><dd>{admissionConfigProblem}</dd></div>{/if}</dl>
+                <div class="settings" style="margin-top:0.75rem">
+                  <label for="admission-credential-key">受管准入凭证名</label>
+                  <input id="admission-credential-key" bind:value={credentialKeyDraft} placeholder="runnermesh-example-admission" aria-label="Windows 凭据管理器键名" />
+                  <small class="muted">仅填写 Windows 凭据管理器中的名称，切勿粘贴 PAT 明文</small>
+                </div>
+                <div class="actions">
+                  <button disabled={!connected || busy || !credentialKeyDraft.trim() || looksLikeSecretToken(credentialKeyDraft.trim())} onclick={() => runner && request('启用受管准入', '将核验本机证据与远端精确 Runner 身份后写入受管路由。', { action: 'configure-admission', key: runner.local_runner_key, managed_admission: true, credential_key: credentialKeyDraft.trim(), credential_provider: 'windows-credential-manager', prepare: false })}>启用受管准入</button>
+                  <button disabled={!connected || busy || !runner.managed_admission} onclick={() => runner && request('关闭受管准入', '仅在确认已撤出 runnermesh-admit 且 Worker 空闲后关闭。', { action: 'configure-admission', key: runner.local_runner_key, managed_admission: false, credential_key: null, credential_provider: null, prepare: false })}>关闭受管准入</button>
+                  <button disabled={!connected || busy} onclick={() => runner && run({ action: 'reconcile', key: runner.local_runner_key }, '重新核对状态', 'runners')}>重新核对状态</button>
+                  {#if runner.presentation_status === 'STOPPED' && !runner.desired_enabled}<button disabled={!connected || busy} onclick={() => runner && request('移出本机管理', '保留 GitHub 注册和工作目录。', { action: 'forget', key: runner.local_runner_key })}>移出管理</button>{/if}
+                </div>
+              {/if}
+            {:else}<p class="muted">选择一个运行器。</p>{/if}
+          </div>
+        </section>
+      </div>
+    {:else if page === 'discover'}
+      <header class="heading"><div><h1>发现与接管</h1><p>Agent 每 15 分钟更新本机发现结果。</p></div><div class="actions"><button disabled={!connected || busy} onclick={() => addDirectory = !addDirectory}>仅检查指定目录</button><button class="primary" disabled={!connected || busy} onclick={() => scan()}>扫描本机</button></div></header>
+      {#if addDirectory}<form class="summary" onsubmit={(event) => { event.preventDefault(); void scan(directory.trim()) }}><label for="runner-home">本机安装目录</label><input id="runner-home" bind:value={directory} required placeholder="C:\runners\build" /><button disabled={!connected || busy} type="submit">检查目录</button></form>{/if}
+      <div class="summary scan-summary" aria-label="扫描范围和来源">
+        <strong>{directoryMode ? '指定目录检查' : '最近一次本机全量扫描'}</strong>
+        <span data-full-scan-time>{inventory?.scanned_at_unix_ms ? scanTime(inventory.scanned_at_unix_ms) : '暂无扫描记录'}</span>
+        {#if inventory?.scanned_at_unix_ms}
+          <div class="scan-source-list">
+            {#each scanSources as source (source.id)}
+            {@const retryTime = inventory.retried_sources?.[source.id]}
+            {@const label = directoryMode && source.id === 'sessions' ? '目录读取' : source.label}
+            {@const scan = lastScanStatus(inventory, source)}
+            {@const retry = lastRetryStatus(inventory, source)}
+            {@const evidence = inventory.retry_results?.[source.id]?.process_evidence}
+            {@const scanEvidence = source.id === 'processes' ? inventory.full_scan_process_evidence : undefined}
+            {@const lastEvidence = retryTime && retryTime >= (inventory.scanned_at_unix_ms ?? 0)
+              ? evidence : scanEvidence}
+            {@const recordedReasons = Object.entries(lastEvidence?.reason_counts ?? {})}
+            <div class="scan-source" class:highlighted={highlightedSource === source.id} data-scan-source={source.id} tabindex="-1">
+              <div class="scan-source-heading">
+                <strong>{label}</strong>
+                <span data-source-scan-status>
+                  {directoryMode ? '检查状态' : '最新全量扫描状态'} · {scan ? scanStatus[scan] : '旧记录未保留'}{scanEvidence?.candidates ? ` · 已核验 ${scanEvidence.verified} / ${scanEvidence.candidates} 项` : ''}
+                </span>
+                {#if !directoryMode && (scan !== 'ok' || inventory[source.field] !== 'ok')}
+                  <button disabled={!connected || busy} onclick={() => retrySource(source.id)}>{retryingSource === source.id ? '正在重试…' : '重试' + label}</button>
+                {/if}
+              </div>
+              {#if source.id === 'processes' && (scan !== 'ok' || inventory[source.field] !== 'ok')}
+                <p data-source-reasons>
+                  <strong>待核对原因</strong>
+                  {#if processReasons.size}
+                    {[...processReasons].map(([reason, count]) => `${observationReasons[reason] ?? reason}（${count} 项）`).join('；')}
+                  {:else if recordedReasons.length}
+                    {recordedReasons.map(([reason, count]) => `${observationReasons[reason] ?? reason}（${count} 项）`).join('；')}
+                  {:else if !candidates.length}
+                    暂无候选可核验进程归属。
+                  {:else}
+                    本次扫描未取得完整的进程归属证据。
+                  {/if}
+                </p>
+              {/if}
+              {#if !directoryMode && (retryTime || source.id === 'processes')}
+                <p data-source-retry role="status">
+                  <strong>上次单项重试</strong>
+                  {#if retryTime}
+                    <time datetime={new Date(retryTime).toISOString()}>{scanTime(retryTime)}</time> · {retry ? scanStatus[retry] : '结果未保留'}
+                    {#if evidence} · 已核验 {evidence.verified} / {evidence.candidates} 项{/if}
+                  {:else}
+                    暂无记录
+                  {/if}
+                </p>
+              {/if}
+            </div>
+            {/each}
+          </div>
+        {/if}
+        {#if directoryMode}<button onclick={() => { directoryMode = false; if (hostInventory) setInventory(hostInventory, false) }}>查看本机结果</button>{/if}
+      </div>
+      {#if inventory?.cache_write_failed}<p class="notice">本次结果可查看，Agent 无法保存到本机缓存。</p>{/if}
+      <div class="split">
+        <section class="card"><header class="card-head" data-scan-results tabindex="-1"><h2>发现结果</h2><small>{candidates.length} 个候选</small></header><div class="rows">
+          {#each candidates as entry (entry.candidate.local_discovery_key)}
+            {@const key = entry.candidate.local_discovery_key}
+            <div class="row" class:chosen={key === candidateKey}><button class="runner-item" aria-pressed={candidateKey === key} onclick={() => { candidateKey = key }}><span class="runner-icon" aria-hidden="true">⌕</span><span class="row-text"><strong>{entry.locations.runner_name ?? '未核实名称'}</strong><small title={entry.locations.runner_home}>{entry.locations.runner_home}</small><small>{backend(entry.candidate.backend_kind)} · {inventoryState(key)}{entry.stale ? ' · 上次发现' : ''}</small></span></button></div>
+          {:else}<p class="empty">{inventory?.scanned_at_unix_ms ? '本次扫描未找到候选。' : '暂无历史结果。可立即扫描或等待后台更新。'}</p>{/each}
+        </div></section>
+        <section class="card"><header class="card-head"><h2>身份与权限</h2></header><div class="detail">{#if candidate && selectedEntry}
+          {@const observation = inventoryStatuses[candidate.local_discovery_key]}
+          <h3>{candidateLocations?.runner_name ?? '未核实名称'}</h3>
+          <dl class="facts">
+            <div><dt>上次发现</dt><dd>{scanTime(selectedEntry.last_seen_unix_ms)}</dd></div>
+            <div><dt>当前状态</dt><dd>{inventoryState(candidate.local_discovery_key)}{observation?.reason ? ` · ${observationReasons[observation.reason] ?? observation.reason}` : ''}</dd></div>
+            {#if observation?.service_state}<div><dt>Runner 进程状态</dt><dd>{lifeNames[observation.lifecycle]}</dd></div>{/if}
+            <div><dt>接管条件</dt><dd>{directoryMode ? '请先扫描本机，核对注册冲突' : selectedEntry.stale ? '需重新核对发现证据' : candidate.same_scope_collision ? '有同范围 Runner，需核对冲突' : candidate.enrollment_eligible ? '可检查接管' : candidate.refusal_reason ?? '仅观察'}</dd></div>
+          </dl>
+          {@render pathFacts(candidateLocations)}
+          {#if connected && observation?.resources.length}{@render serviceResources(observation)}{/if}
+          <button class="primary" disabled={busy || !connected || directoryMode || selectedEntry.stale || !candidate.enrollment_eligible || candidate.same_scope_collision} onclick={() => candidate && prepareEnroll(candidate)}>检查并接管…</button>
+        {:else}<p class="muted">选择发现结果以检查。</p>{/if}</div></section>
+      </div>
+    {:else if page === 'overview'}
+      <Overview {snapshot} {connected} {lastObserved} {sampleClock} {host} inventory={hostInventory}
+        records={rows} services={Object.values(registeredStatuses)}
+        mode={modes.find(([key]) => key === snapshot?.user_mode)?.[1] ?? snapshot?.user_mode}
+        health={snapshot ? format(snapshot.health) : undefined}
+        onRunners={openRunners} onScan={openScan} onPolicy={() => go('policy')} onConnection={() => go('connection')}
+        reasonText={(code) => observationReasons[code] ?? code}/>
+    {:else if page === 'policy'}
+      <header class="heading"><div><h1>资源策略</h1><p>由 Agent 应用模式、Zen 和探针设置。</p></div></header>
+      {#if snapshot}<div class="split"><section class="card"><header class="card-head"><h2>工作站策略</h2></header><div class="detail settings"><label>工作模式<select value={snapshot.user_mode} disabled={busy || !connected} onchange={(event) => run({ action: 'mode', mode: event.currentTarget.value }, '设置工作模式', 'accepted')}>{#each modes as [key,label]}<option value={key}>{label}</option>{/each}</select></label><label>自动空闲阈值<select value={String(snapshot.auto_idle_threshold_seconds)} disabled={busy || !connected} onchange={(event) => run({ action: 'idle-threshold', seconds: +event.currentTarget.value }, '设置空闲阈值', 'accepted')}><option value="300">5 分钟</option><option value="600">10 分钟</option><option value="900">15 分钟</option></select></label><button disabled={busy || !connected} onclick={() => snapshot && run({ action: 'zen', zen: snapshot.zen === 'enabled' ? 'disabled' : 'enabled' }, '切换 Zen', 'accepted')}>{snapshot.zen === 'enabled' ? '退出 Zen' : '开启 Zen'}</button></div></section>
+      <section class="card"><header class="card-head"><h2>自动模式探针</h2></header><div class="detail settings">{#each snapshot.probes as probe (probe.id)}<label class="check"><input type="checkbox" checked={probe.enabled} disabled={busy || !connected} onchange={(event) => run({ action: 'probe', probe_id: probe.id, enabled: event.currentTarget.checked }, `设置探针 ${probe.id}`, 'accepted')} />{probe.id}<small>{probe.runtime_state}</small></label>{:else}<p class="muted">暂无探针快照。</p>{/each}</div></section></div>{/if}
+    {:else if page === 'activity'}
+      <header class="heading"><div><h1>操作轨迹</h1><p>本窗口发送的 Agent 请求及返回结果。</p></div></header>
+      <section class="card">{#each history as entry}<div class="history"><time>{entry.time}</time><span><strong>{entry.label}</strong><small>{entry.result}</small></span></div>{:else}<p class="empty">本窗口暂无操作。</p>{/each}</section>
+    {:else if page === 'connection'}
+      <header class="heading"><div><h1>连接与诊断</h1><p>本机命名管道和 Agent 诊断结果。</p></div><button class="primary" disabled={!connected || busy} onclick={runDoctor}>运行诊断</button></header>
+      <div class="split"><section class="card"><header class="card-head"><h2>Agent 连接</h2></header><div class="detail"><p>{connected ? '本机命名管道已连接' : '等待 Agent 连接'}</p>{#if snapshot}<dl class="facts">{#each snapshot.links as link}<div><dt>{link.kind}</dt><dd>{link.state}{link.reason_code ? ` · ${link.reason_code}` : ''}</dd></div>{/each}</dl>{/if}</div></section><section class="card"><header class="card-head"><h2>诊断结果</h2></header><div class="detail">{#if doctor}<dl class="facts">{#each doctor.checks as check}<div><dt>{check.id}</dt><dd>{check.status}{check.reason_code ? ` · ${check.reason_code}` : ''}</dd></div>{/each}</dl>{:else}<p class="muted">运行诊断以读取结果。</p>{/if}</div></section></div>
+    {:else}
+      <header class="heading"><div><h1>设置与外观</h1><p>通过 Agent 更新本机偏好。</p></div></header>
+      {#if snapshot}<div class="split"><section class="card"><header class="card-head"><h2>外观</h2></header><div class="detail settings"><label>主题<select value={snapshot.ui_preferences.theme} disabled={!connected || busy} onchange={(event) => changePreference('theme', event.currentTarget.value as UiPreferences['theme'])}><option value="system">跟随系统</option><option value="light">明亮</option><option value="dark">石墨</option></select></label><label class="check"><input type="checkbox" checked={snapshot.ui_preferences.menu_hints_enabled} disabled={!connected || busy} onchange={(event) => changePreference('menu_hints_enabled', event.currentTarget.checked)} />托盘菜单提示</label></div></section><section class="card"><header class="card-head"><h2>维护</h2></header><div class="detail settings"><label class="check"><input type="checkbox" checked={snapshot.start_on_login_preference} disabled={!connected || busy} onchange={(event) => run({ action: 'start-on-login', enabled: event.currentTarget.checked }, '登录启动偏好', 'accepted')} />记住登录启动偏好<small>仅保存偏好，不等于已核验的启动项注册</small></label><label class="check"><input type="checkbox" checked={snapshot.update_checks_enabled} disabled={!connected || busy} onchange={(event) => run({ action: 'update-checks', enabled: event.currentTarget.checked }, '更新检查偏好', 'accepted')} />记住自动更新检查偏好<small>检查动作尚未接入本版 Agent</small></label><p class="muted">配置、数据目录、日志与立即检查更新入口已收起，待 Agent 提供可核验本地目标后再开放。</p></div></section></div>{/if}
+    {/if}
+    {#if !connected && connectionProblem}<p class="notice" role="alert">{connectionProblem}</p>{:else if problem}<p class="notice" role="alert">{problem}</p>{:else if feed}<p class="notice" role="status">{feed}</p>{/if}
+  </main>
+</div>
+
+<dialog bind:this={dialogs} aria-labelledby="confirm-heading">
+  {#if pending}<h2 id="confirm-heading">{pending.title}</h2><p>{pending.explanation}</p><div class="actions"><button onclick={() => dialogs.close()}>取消</button><button class="primary" onclick={() => { if (pending) { const command = pending; dialogs.close(); void run(command.action, command.title, 'runners') } }}>确认</button></div>{/if}
+</dialog>

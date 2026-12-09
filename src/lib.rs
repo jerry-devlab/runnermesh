@@ -11,6 +11,7 @@ mod github_transport;
 mod h1_artifact;
 mod h1_live;
 mod host;
+mod hux2_synthetic;
 mod hux_sandbox;
 mod installation;
 mod ipc;
@@ -24,6 +25,14 @@ mod qualification;
 mod resource_policy_probe;
 mod runner_commands;
 mod runner_discovery;
+mod runner_inventory;
+mod runners_admission_config;
+#[cfg(windows)]
+mod service_inventory;
+pub use runner_inventory::{
+    InventoryEntry, InventoryResource, InventoryRetryResult, InventoryServiceState,
+    InventorySource, InventoryStatus, ProcessRetryEvidence, RunnerInventory,
+};
 mod runner_observer;
 mod runner_reconcile;
 mod runner_registry;
@@ -42,23 +51,37 @@ mod windows_github;
 #[cfg(windows)]
 pub mod windows_preferences;
 mod windows_runner_discovery;
+mod windows_scm_executor;
 #[cfg(windows)]
 pub mod windows_supervisor;
 #[cfg(windows)]
 pub mod windows_tray_theme;
 
 pub use admission::{
-    AdmissionAgentReconciler, AdmissionBackendError, AdmissionBinding, AdmissionControlBackend,
-    AdmissionControlSnapshot, AdmissionController, AdmissionLifecycleState, AdmissionSelectorState,
-    CredentialLease, CredentialProvider, CredentialReference, DesiredAdmissionState,
-    ExactRunnerIdentityState, GithubHttpRequest, GithubHttpResponse, GithubHttpTransport,
-    GithubRestAdmissionBackend, GithubTransportError, HttpMethod, LocalAdmissionEvidence,
-    RegistrationScope, RemoteAdmissionObservation, ReservedLabelOwnership,
-    ReservedLabelOwnershipState, RetryDirective, RetryPolicy, RESERVED_ADMISSION_LABEL,
+    looks_like_secret_token, AdmissionAgentReconciler, AdmissionBackendError, AdmissionBinding,
+    AdmissionControlBackend, AdmissionControlSnapshot, AdmissionController,
+    AdmissionLifecycleState, AdmissionSelectorState, CredentialLease, CredentialProvider,
+    CredentialReference, DesiredAdmissionState, ExactRunnerIdentityState, GithubHttpRequest,
+    GithubHttpResponse, GithubHttpTransport, GithubRestAdmissionBackend, GithubTransportError,
+    HttpMethod, LocalAdmissionEvidence, RegistrationScope, RemoteAdmissionObservation,
+    ReservedLabelOwnership, ReservedLabelOwnershipState, RetryDirective, RetryPolicy,
+    RESERVED_ADMISSION_LABEL,
 };
 pub use agent::{
+    AdmissionBackendFactory, AdmissionCoordinatorFactory, AdmissionSelectorObservation,
     AgentConfig, AgentCore, AgentCoreError, AgentObservation, AgentObserver, AgentReconciler,
-    ConfigStore, ConfigStoreError, FileConfigStore, MemoryConfigStore, CONFIG_SCHEMA_VERSION,
+    AuthoritativeMultiRunnerLifecycleBackend, BoundRunnerAdmissionCoordinator, ConfigStore,
+    ConfigStoreError, FileConfigStore, GatedUserSessionProcessTransport,
+    InProcessAdmissionCoordinator, InertUserSessionProcessTransport, LiveSessionExecutionGate,
+    MemoryConfigStore, MultiRunnerAdmissionCoordinator, MultiRunnerLifecycleBackend,
+    MultiRunnerSessionCoordinator, SandboxMultiRunnerLifecycleBackend,
+    SimulatedUserSessionProcessTransport, StandardSessionCoordinator, SyntheticSessionTestGrant,
+    UserSessionProcessTransport, CONFIG_SCHEMA_VERSION,
+};
+#[cfg(windows)]
+pub use agent_runtime::{
+    finish_agent_session, handle_agent_entrypoint_result, AgentRunError, EntrypointExit,
+    InstalledAgentRuntimeSession,
 };
 pub use cli::{execute_cli, parse_cli, AgentTransport, CliCommand, CliError, LocalAgentTransport};
 #[cfg(windows)]
@@ -89,19 +112,27 @@ pub use host::{
     RecoveryDirective, RecoveryObservation, RecoveryReconstructor, RecoverySnapshot,
     RecoverySource, RecoveryTrigger, SessionState, WindowsHostSource,
 };
+pub use hux2_synthetic::{
+    run_hux2_synthetic_failure_matrix, run_hux2_synthetic_happy_path, Hux2SyntheticReceipt,
+    SyntheticDisposition,
+};
 pub use hux_sandbox::{
     assert_registry_intent_round_trip, prepare_two_runner_sandbox, HuxSandboxLayout,
 };
 #[cfg(windows)]
 pub use installation::WindowsUserStartupBackend;
 pub use installation::{
-    AutostartBackend, AutostartChange, AutostartEntry, InstallError, InstallReceipt, Installation,
-    InstallationState, SandboxAutostartBackend, UninstallReceipt, VersionManifest,
+    manifest_for_payload, AutostartBackend, AutostartChange, AutostartEntry, InstallError,
+    InstallReceipt, Installation, InstallationState, SandboxAutostartBackend, UninstallReceipt,
+    VersionManifest, DESKTOP_TRAY_MARKER_BYTES, DESKTOP_TRAY_MARKER_FILE,
 };
 pub use ipc::{
-    IpcClient, IpcEndpoint, IpcError, IpcErrorCode, IpcRequest, IpcResponse, IpcResponseBody,
-    IpcServer, IpcTransportError, IPC_PROTOCOL_VERSION,
+    is_desktop_tray_owner_held, wait_for_agent_native_tray_release, wake_listener, IpcClient,
+    IpcEndpoint, IpcError, IpcErrorCode, IpcRequest, IpcResponse, IpcResponseBody, IpcServer,
+    IpcTransportError, IPC_LEGACY_READ_ONLY_PROTOCOL_VERSION, IPC_PROTOCOL_VERSION,
 };
+#[cfg(windows)]
+pub use ipc::{AgentNativeTrayGuard, DesktopTrayOwnerGuard, VerifiedAgentConnection};
 pub use lrm_integration::{
     run_lrm_synthetic_matrix, LrmOwnerPrepReceipt, LrmPrepDisposition, LrmSyntheticMatrixReport,
     LrmSyntheticMatrixRow, LRM_OWNER_PREP_SCHEMA_VERSION, LRM_SYNTHETIC_MATRIX_ID,
@@ -118,6 +149,9 @@ pub use probe::{
     SteamGameProbe, UserActivityProbe, UserActivitySource, WindowsProcessSource,
     WindowsSteamAppIdSource, WindowsUserActivitySource,
 };
+#[cfg(windows)]
+pub use process_snapshot::is_exact_process_image_running;
+pub use process_snapshot::{classify_process_image_presence, ProcessImage, ProcessImagePresence};
 pub use qualification::{
     assess_h1_workflow_source, assess_h1_workflow_template, h1_workflow_template,
     verify_h1_readiness, BaselineAdmissionState, EvidenceProvenance, EvidenceState,
@@ -130,7 +164,8 @@ pub use qualification::{
 };
 pub use resource_policy_probe::{probe_resource_policy_capabilities, ResourcePolicyCapability};
 pub use runner_commands::{
-    handle_runners_command, RunnerCommandReport, RunnerPresentationStatus, RunnerRecordView,
+    handle_runners_command, DiscoveredCandidateView, RunnerCommandReport,
+    RunnerObservationEvidence, RunnerPresentationStatus, RunnerRecordView,
 };
 pub use runner_discovery::{
     DiscoveredLifecycle, DiscoveredRunner, DiscoveredRunnerIdentity, DiscoveredServiceBinding,
@@ -143,6 +178,7 @@ pub use runner_discovery::{
     UnsupportedDiscoverySource, RUNNER_DISCOVERY_SCHEMA_VERSION,
 };
 pub use runner_observer::{
+    current_user_owns_path, paths_have_matching_owner, verify_path_and_ancestor_ownership,
     ConnectionEvidence, ExecutionIdentityEvidence, OfficialRunnerObserver, OwnershipEvidence,
     RunnerLocalEvidence, RunnerObservation, RunnerSource, WindowsRunnerSource,
 };
@@ -157,8 +193,10 @@ pub use runner_registry::{
     RUNNER_REGISTRY_SCHEMA_VERSION,
 };
 pub use runner_resource::{
-    aggregate_runner_memory, format_resource_estimate, ResourceSampleConfidence,
-    RunnerMemorySample, RunnerResourceAggregate, RunnerResourceRole,
+    aggregate_runner_memory, aggregate_runner_resources, format_resource_estimate,
+    query_process_working_set, ProcessAttributionDisposition, ResourceSampleConfidence,
+    RunnerAggregateSnapshot, RunnerCpuSample, RunnerMemorySample, RunnerResourceAggregate,
+    RunnerResourceRole, RunnerResourceSample,
 };
 pub use runner_service_backend::{
     PreparedServiceAction, ServiceBackendRefusal, ServiceObservation, ServicePrepareOutcome,
@@ -168,12 +206,21 @@ pub use runner_session_backend::{
     PreparedSessionAction, SessionBackendRefusal, SessionObservation, SessionPrepareOutcome,
     SyntheticUserSessionBackend,
 };
+pub use runners_admission_config::{
+    admission_binding_for_record, map_identity_probe_error, prove_credential_resolvable,
+    prove_disable_withdrawal_complete, prove_local_control_evidence, validate_configure_admission,
+    AdmissionIdentityProbe, ConfigureAdmissionLocalEvidence, LocalRunnerMetadataProbe,
+};
+#[cfg(windows)]
+pub use runners_admission_config::{
+    WindowsAdmissionIdentityProbe, WindowsLocalRunnerMetadataProbe,
+};
 pub use runtime::{
     AdmissionDecision, AgentCommand, AgentHealth, AgentResponse, AgentSnapshot, BuildProvenance,
     DoctorCheck, DoctorReport, DoctorStatus, EffectiveLocale, EffectiveTheme,
     EffectiveUiPreferences, HardSafetyState, LanguagePreference, LinkKind, LinkSnapshot, LinkState,
-    ProbeHealth, ProbeId, ProbeRuntimeState, ProbeSnapshot, ReasonCode, RunnerPhase,
-    SystemPreferences, ThemePreference, UiPreferences, ZenOverride,
+    OwnerAuthorizationReport, ProbeHealth, ProbeId, ProbeRuntimeState, ProbeSnapshot, ReasonCode,
+    RunnerPhase, SystemPreferences, ThemePreference, UiPreferences, ZenOverride,
 };
 #[cfg(windows)]
 pub use runtime_binding::current_windows_identity_reference;
@@ -182,14 +229,18 @@ pub use runtime_binding::{
     WINDOWS_SID_SHA256_IDENTITY_PROVIDER,
 };
 pub use scoped_admission_sim::{
-    evaluate_v01_selector_compatibility, propose_scoped_selector_migration,
-    ScopedSelectorMigrationPlan, SelectorCompatibility, SimulatedAdmissionBinding,
-    PROPOSED_SCOPED_SELECTOR_PREFIX,
+    audit_workflow_job_routing, evaluate_v01_selector_compatibility,
+    execute_synthetic_scoped_admission, plan_scoped_label_add, plan_scoped_label_remove,
+    propose_scoped_selector_migration, ScopedAdmissionAction, ScopedAdmissionReceipt,
+    ScopedAdmissionTransaction, ScopedAdmissionTransport, ScopedSelectorMigrationPlan,
+    SelectorCompatibility, SimulatedAdmissionBinding, WorkflowRoutingAudit,
+    WorkflowRoutingClassification, PROPOSED_SCOPED_SELECTOR_PREFIX,
 };
 pub use service_control_contract::{
     achieved_from_observation, capture_restore_plan, mutation_rights, next_control_phase,
-    read_only_rights, AchievedServiceControl, DesiredServiceLifecycle, ServiceControlPhase,
-    ServiceControlRight, ServicePrestateCapture, ServiceRestorePlan,
+    next_control_phase_with_admission, read_only_rights, AchievedServiceControl,
+    DesiredServiceLifecycle, ServiceControlPhase, ServiceControlRight, ServicePrestateCapture,
+    ServiceRestorePlan,
 };
 pub use supervisor::{
     ProcessOwnership, SupervisorAction, SupervisorCore, SupervisorError, SupervisorObservation,
@@ -210,11 +261,35 @@ pub use windows_github::{
     WindowsGithubRepositoryAccessClient, WindowsGithubWorkflowClient,
 };
 pub use windows_runner_discovery::{
-    discover_local_runners_read_only, host_service_discovery_source,
-    ConfiguredSessionDiscoverySource, PrivacySafeDiscoverySummary, WindowsServiceDiscoverySource,
+    discover_local_runners_read_only, host_service_discovery_source, hux1_zenbookduo_operator_card,
+    observe_runner_processes_for_home, observe_runner_processes_for_service,
+    observe_runner_processes_from_images, observe_runner_processes_with_pids,
+    observe_runner_processes_with_pids_for_service, observe_runner_processes_with_pids_from_images,
+    observe_runner_processes_with_pids_from_images_with_identity, runner_home_from_image,
+    service_image_path_token, ConfiguredSessionDiscoverySource, DiscoveredRunnerProcesses,
+    PrivacySafeDiscoverySummary, WindowsServiceDiscoverySource,
+};
+pub use windows_scm_executor::{
+    map_service_lifecycle_from_process_observation, opaque_image_token,
+    reconcile_interrupted_scm_journal, runner_service_binary_path, runner_service_image_token,
+    AdmissionSelectorObserver, DurableLedgerEntry, FakeGithubAdmissionBackend,
+    GatedWindowsScmBackend, HostExecutionContext, LiveScmExecutionGate, MockClock, MockScmBackend,
+    MockServiceRecord, OwnerAuthoritySecretProvider, OwnerAuthorizationScope,
+    OwnerAuthorizationTargetKind, PrivilegedScmAction, PrivilegedScmHelper, PrivilegedScmReport,
+    PrivilegedScmRequest, ScmActionKind, ScmApiError, ScmControlBackend, ScmControlExecutor,
+    ScmExactSnapshot, ScmMutationArm, ScmTransactionJournal, ScmTransactionReceipt,
+    ScmTransactionStage, SharedAuthorizationLedger, SyntheticScmTestGrant, SystemClock,
+    TokenValidatingOwnerVerifier, TrustedClock, TrustedOwnerAuthorizationRequest,
+    TrustedOwnerAuthorizationVerifier, UnissuedOwnerAuthorizationVerifier,
+    WindowsCredentialManagerAuthorityProvider, WindowsScmBackend,
+    DEFAULT_AUTHORIZATION_VALIDITY_SECONDS, DEFAULT_OWNER_AUTHORITY_CREDENTIAL_TARGET,
+    SCM_TRANSACTION_JOURNAL_SCHEMA_VERSION,
 };
 #[cfg(windows)]
 pub use windows_supervisor::{
     PreparedWindowsSupervisorAction, UserSessionLaunch, WindowsSupervisorReadiness,
     WindowsUserSessionSupervisorAdapter,
 };
+
+#[cfg(test)]
+mod trusted_owner_auth_internal_tests;

@@ -78,20 +78,30 @@ pub fn run_lrm_synthetic_matrix(sampled_at_unix_ms: u64) -> LrmSyntheticMatrixRe
             ownership_verified: true,
             lifecycle: DiscoveredLifecycle::Stopped,
             worker_present: false,
+            remote_busy: None,
+            process_evidence_complete: true,
             selector_present: Some(false),
             selector_observation_unknown: false,
             legacy_generic_label_routing: false,
             same_scope_managed_collision: false,
+            scm_state: None,
+            listener_state: None,
+            reason_code: None,
         },
         PerRunnerObservation {
             local_runner_key: "runner-b".to_owned(),
             ownership_verified: true,
             lifecycle: DiscoveredLifecycle::Listening,
             worker_present: false,
+            remote_busy: None,
+            process_evidence_complete: true,
             selector_present: Some(true),
             selector_observation_unknown: false,
             legacy_generic_label_routing: false,
             same_scope_managed_collision: false,
+            scm_state: None,
+            listener_state: None,
+            reason_code: None,
         },
     ];
     mark_same_scope_collisions(&registry, &mut observations);
@@ -152,6 +162,7 @@ pub fn run_lrm_synthetic_matrix(sampled_at_unix_ms: u64) -> LrmSyntheticMatrixRe
         same_scope_collisions: 0,
         resource_aggregate: Some(resource_aggregate.clone()),
         partial_failure: false,
+        discovered_candidates: Vec::new(),
     };
     command_report = command_report.with_resource_samples(&samples, sampled_at_unix_ms);
     // Simulate a batch disable where one item applies and one fails closed.

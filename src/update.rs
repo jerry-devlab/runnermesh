@@ -240,12 +240,144 @@ impl UpdateCoordinator {
         Ok(transaction)
     }
 
+    /// Prepares a durable activation transaction for an already-installed,
+    /// ledger-verified immutable slot (either a staged upgrade slot or a
+    /// retained rollback slot). Refuses active in-flight transactions, missing
+    /// slots, same-version no-ops, or drifted slot payloads.
+    pub fn begin_installed_activation(
+        &self,
+        target_version: &str,
+    ) -> Result<UpdateTransaction, UpdateError> {
+        validate_update_version(target_version)?;
+        self.ensure_no_inflight_transaction()?;
+        let state = self.installation.state()?;
+        let previous = state.active_version.ok_or(UpdateError::NoPreviousVersion)?;
+        if previous == target_version {
+            return Err(UpdateError::SameVersion(target_version.to_owned()));
+        }
+        let manifest = state
+            .versions
+            .get(target_version)
+            .ok_or_else(|| InstallError::UnknownVersion(target_version.to_owned()))?;
+        let payload_sha256 = crate::installation::manifest_payload_sha256(manifest);
+        let mut transaction = UpdateTransaction {
+            schema_version: UPDATE_SCHEMA_VERSION,
+            transaction_id: unique_transaction_id(),
+            previous_version: previous,
+            requested_version: target_version.to_owned(),
+            payload_sha256: payload_sha256.clone(),
+            phase: UpdatePhase::Intent,
+        };
+        self.write_transaction(&transaction)?;
+        let verified_digest = self
+            .installation
+            .installed_payload_sha256(target_version)?
+            .ok_or_else(|| InstallError::UnknownVersion(target_version.to_owned()))?;
+        if verified_digest != payload_sha256 {
+            transaction.phase = UpdatePhase::RecoveredRollback;
+            self.write_transaction(&transaction)?;
+            self.write_receipt(
+                &transaction,
+                UpdateOutcome::RecoveredRollback,
+                &transaction.previous_version,
+            )?;
+            return Err(UpdateError::ChecksumMismatch {
+                expected: payload_sha256,
+                actual: verified_digest,
+            });
+        }
+        transaction.phase = UpdatePhase::ReadyToActivate;
+        self.write_transaction(&transaction)?;
+        Ok(transaction)
+    }
+
+    /// Executes a durable activation (or rollback) to an already-installed,
+    /// ledger-verified immutable slot. Resumes a matching deferred/ready
+    /// transaction, reconciles an interrupted non-terminal transaction back to
+    /// its safe state before beginning a new transaction, and enforces
+    /// active-job deferral and health checks.
+    pub fn activate_installed_slot(
+        &self,
+        target_version: &str,
+        safe_point: SafePointObservation,
+        health: HealthObservation,
+    ) -> Result<UpdateReceipt, UpdateError> {
+        self.activate_installed_slot_with_health_check(target_version, safe_point, |_, _| {
+            health.clone()
+        })
+    }
+
+    /// Executes a durable activation (or rollback) to an already-installed,
+    /// ledger-verified immutable slot and evaluates `verify_health` AFTER the
+    /// slot switch commits to `Switched` so the `Committed` receipt is bound to
+    /// an actual postcondition check (rolling back cleanly on failure).
+    pub fn activate_installed_slot_with_health_check(
+        &self,
+        target_version: &str,
+        safe_point: SafePointObservation,
+        verify_health: impl FnOnce(&Installation, &str) -> HealthObservation,
+    ) -> Result<UpdateReceipt, UpdateError> {
+        validate_update_version(target_version)?;
+        if let Some(existing) = self.transaction()? {
+            if !existing.phase.terminal() {
+                if matches!(
+                    existing.phase,
+                    UpdatePhase::ReadyToActivate | UpdatePhase::DeferredForActiveJob
+                ) && existing.requested_version == target_version
+                {
+                    let active = self.active_version()?;
+                    if active != existing.previous_version {
+                        return Err(UpdateError::ActiveVersionDrift {
+                            expected: existing.previous_version,
+                            actual: active,
+                        });
+                    }
+                    let actual_digest = self
+                        .installation
+                        .installed_payload_sha256(target_version)?
+                        .ok_or_else(|| InstallError::UnknownVersion(target_version.to_owned()))?;
+                    if actual_digest != existing.payload_sha256 {
+                        return Err(UpdateError::ChecksumMismatch {
+                            expected: existing.payload_sha256,
+                            actual: actual_digest,
+                        });
+                    }
+                    return self.activate_with_health_check(safe_point, verify_health);
+                }
+                if safe_point != SafePointObservation::Idle {
+                    return Err(UpdateError::UnreconciledTransaction(existing.phase));
+                }
+                let recovered = self.reconcile()?;
+                if recovered.outcome == UpdateOutcome::RecoveredStaged {
+                    let current_tx = self.transaction()?.ok_or(UpdateError::NoTransaction)?;
+                    if current_tx.requested_version == target_version {
+                        return self.activate_with_health_check(safe_point, verify_health);
+                    }
+                    return Err(UpdateError::UnreconciledTransaction(current_tx.phase));
+                }
+            }
+        }
+        let _ = self.begin_installed_activation(target_version)?;
+        self.activate_with_health_check(safe_point, verify_health)
+    }
+
     /// Activates only at a supplied idle safe point. An active job produces a
     /// durable deferral and no process-control action of any kind.
     pub fn activate(
         &self,
         safe_point: SafePointObservation,
         health: HealthObservation,
+    ) -> Result<UpdateReceipt, UpdateError> {
+        self.activate_with_health_check(safe_point, |_, _| health.clone())
+    }
+
+    /// Activates at a verified idle safe point and runs `verify_health` AFTER
+    /// switching the active slot so commit receipts reflect real postcondition
+    /// verification.
+    pub fn activate_with_health_check(
+        &self,
+        safe_point: SafePointObservation,
+        verify_health: impl FnOnce(&Installation, &str) -> HealthObservation,
     ) -> Result<UpdateReceipt, UpdateError> {
         let mut transaction = self.transaction()?.ok_or(UpdateError::NoTransaction)?;
         if !matches!(
@@ -275,6 +407,7 @@ impl UpdateCoordinator {
             .select_active(&transaction.requested_version)?;
         transaction.phase = UpdatePhase::Switched;
         self.write_transaction(&transaction)?;
+        let health = verify_health(&self.installation, &transaction.requested_version);
         if health != HealthObservation::Healthy {
             self.installation
                 .select_active(&transaction.previous_version)?;
@@ -299,6 +432,7 @@ impl UpdateCoordinator {
     /// known previous slot, but refuses third-party active-version drift or a
     /// damaged/missing owned slot.
     pub fn reconcile(&self) -> Result<ReconcileReceipt, UpdateError> {
+        let _ = self.installation.reconcile_pending_transaction()?;
         let mut transaction = self.transaction()?.ok_or(UpdateError::NoTransaction)?;
         let current = self.active_version()?;
         if transaction.phase.terminal() {
@@ -1057,5 +1191,102 @@ mod tests {
             update.reconcile(),
             Err(UpdateError::Installation(_))
         ));
+    }
+
+    #[test]
+    fn activate_installed_slot_supports_upgrade_deferral_reconcile_and_legacy_rollback() {
+        let base = root("installed-slot-activate");
+        let install = Installation::new(base.join("installed"));
+        let legacy = payload(&base, "rc2");
+        let paired = payload(&base, "rc3");
+        fs::write(paired.join("runnermesh-desktop.exe"), b"desktop-rc3").unwrap();
+
+        install.install("0.2.0-rc.2", &legacy).unwrap();
+        install.install("0.2.0-rc.4", &paired).unwrap();
+        let coordinator = UpdateCoordinator::new(install.clone());
+
+        // Unknown safe point fails closed without modifying active slot.
+        assert_eq!(
+            coordinator.activate_installed_slot(
+                "0.2.0-rc.4",
+                SafePointObservation::Unknown,
+                HealthObservation::Healthy,
+            ),
+            Err(UpdateError::SafePointUnknown)
+        );
+        assert_eq!(
+            install.state().unwrap().active_version.as_deref(),
+            Some("0.2.0-rc.2")
+        );
+
+        // Active bound work defers durably without switching.
+        let deferred = coordinator
+            .activate_installed_slot(
+                "0.2.0-rc.4",
+                SafePointObservation::ActiveBoundWork,
+                HealthObservation::Healthy,
+            )
+            .unwrap();
+        assert_eq!(deferred.outcome, UpdateOutcome::DeferredForActiveJob);
+        assert_eq!(deferred.active_version, "0.2.0-rc.2");
+        assert_eq!(
+            coordinator.transaction().unwrap().unwrap().phase,
+            UpdatePhase::DeferredForActiveJob
+        );
+
+        // Once idle, resumes the deferred transaction and installs bin/runnermesh-desktop.exe.
+        let committed = coordinator
+            .activate_installed_slot(
+                "0.2.0-rc.4",
+                SafePointObservation::Idle,
+                HealthObservation::Healthy,
+            )
+            .unwrap();
+        assert_eq!(committed.outcome, UpdateOutcome::Committed);
+        assert_eq!(committed.active_version, "0.2.0-rc.4");
+        assert_eq!(committed.transaction_id, deferred.transaction_id);
+        assert_eq!(
+            fs::read(install.stable_desktop_entry()).unwrap(),
+            b"desktop-rc3"
+        );
+        install.enable_desktop_tray().unwrap();
+
+        // Simulate an interrupted Switched transaction before rolling back to legacy rc.2.
+        let mut interrupted = coordinator.transaction().unwrap().unwrap();
+        interrupted.phase = UpdatePhase::Switched;
+        fs::write(
+            install.state_dir().join("update-transaction.json"),
+            serde_json::to_vec_pretty(&interrupted).unwrap(),
+        )
+        .unwrap();
+        // Reconcile recovers back to 0.2.0-rc.2 cleanly and removes Desktop + tray marker.
+        let reconciled = coordinator.reconcile().unwrap();
+        assert_eq!(reconciled.outcome, UpdateOutcome::RecoveredRollback);
+        assert_eq!(reconciled.active_version, "0.2.0-rc.2");
+        assert!(!install.stable_desktop_entry().exists());
+        assert!(!install.desktop_tray_marker_path().exists());
+
+        // Forward activate again, then explicit rollback to already-installed legacy slot.
+        let forward = coordinator
+            .activate_installed_slot(
+                "0.2.0-rc.4",
+                SafePointObservation::Idle,
+                HealthObservation::Healthy,
+            )
+            .unwrap();
+        assert_eq!(forward.outcome, UpdateOutcome::Committed);
+        install.enable_desktop_tray().unwrap();
+
+        let rollback = coordinator
+            .activate_installed_slot(
+                "0.2.0-rc.2",
+                SafePointObservation::Idle,
+                HealthObservation::Healthy,
+            )
+            .unwrap();
+        assert_eq!(rollback.outcome, UpdateOutcome::Committed);
+        assert_eq!(rollback.active_version, "0.2.0-rc.2");
+        assert!(!install.stable_desktop_entry().exists());
+        assert!(!install.desktop_tray_marker_path().exists());
     }
 }
