@@ -661,6 +661,7 @@ mod placement_tests {
             item_applied: None,
             item_reason_code: None,
             observation: None,
+            credential_ref_key: None,
         };
 
         assert_eq!(

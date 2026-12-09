@@ -168,9 +168,9 @@ jobs:
 
           $pkgOut = Join-Path $PWD 'target\artifacts\lrm-rc'
           New-Item -ItemType Directory -Force -Path $pkgOut | Out-Null
-          Remove-Item -Force (Join-Path $pkgOut 'runnermesh-0.2.0-rc.3-windows-x64.zip') -ErrorAction SilentlyContinue
-          Remove-Item -Force (Join-Path $pkgOut 'runnermesh-desktop-0.2.0-rc.3-windows-x64-dist.zip') -ErrorAction SilentlyContinue
-          Remove-Item -Force (Join-Path $pkgOut 'runnermesh-desktop-0.2.0-rc.3-windows-x64-dist.zip.sha256') -ErrorAction SilentlyContinue
+          Remove-Item -Force (Join-Path $pkgOut 'runnermesh-0.2.0-rc.4-windows-x64.zip') -ErrorAction SilentlyContinue
+          Remove-Item -Force (Join-Path $pkgOut 'runnermesh-desktop-0.2.0-rc.4-windows-x64-dist.zip') -ErrorAction SilentlyContinue
+          Remove-Item -Force (Join-Path $pkgOut 'runnermesh-desktop-0.2.0-rc.4-windows-x64-dist.zip.sha256') -ErrorAction SilentlyContinue
           $pkgExe = Join-Path $binaryRoot 'runnermesh-package.exe'
           $cliExe = Join-Path $binaryRoot 'runnermesh.exe'
           $agentExe = Join-Path $binaryRoot 'runnermesh-agent.exe'
@@ -178,25 +178,25 @@ jobs:
           $channel = $env:RUNNERMESH_BUILD_CHANNEL
           $operatorIdentity = (& $pkgExe identity | ConvertFrom-Json)
           if ($LASTEXITCODE -ne 0 `
-              -or $operatorIdentity.provenance.version -cne '0.2.0-rc.3' `
+              -or $operatorIdentity.provenance.version -cne '0.2.0-rc.4' `
               -or $operatorIdentity.provenance.commit -cne '${{ needs.classify.outputs.head_sha }}' `
               -or $operatorIdentity.provenance.channel -cne $channel `
               -or $operatorIdentity.provenance.target -cne 'x86_64-pc-windows-msvc') {
-            throw 'operator helper provenance does not match unified 0.2.0-rc.3 build identity'
+            throw 'operator helper provenance does not match unified 0.2.0-rc.4 build identity'
           }
-          & $pkgExe create $pkgOut '0.2.0-rc.3' '${{ needs.classify.outputs.head_sha }}' $channel `
+          & $pkgExe create $pkgOut '0.2.0-rc.4' '${{ needs.classify.outputs.head_sha }}' $channel `
             $cliExe $agentExe $manifest $desktopExe
           if ($LASTEXITCODE -ne 0) { throw 'LRM paired package creation failed' }
-          $zipPathRc3 = Join-Path $pkgOut 'runnermesh-0.2.0-rc.3-windows-x64.zip'
-          $verified = & $pkgExe verify $zipPathRc3 | ConvertFrom-Json
+          $zipPathRc4 = Join-Path $pkgOut 'runnermesh-0.2.0-rc.4-windows-x64.zip'
+          $verified = & $pkgExe verify $zipPathRc4 | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0) { throw 'LRM paired package verification failed' }
-          if ($verified.provenance.version -cne '0.2.0-rc.3' `
+          if ($verified.provenance.version -cne '0.2.0-rc.4' `
               -or $verified.provenance.commit -cne '${{ needs.classify.outputs.head_sha }}' `
               -or $verified.provenance.channel -cne $channel `
               -or $verified.provenance.target -cne 'x86_64-pc-windows-msvc') {
             throw 'paired package provenance tuple mismatch'
           }
-          $archiveSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $zipPathRc3).Hash.ToLowerInvariant()
+          $archiveSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $zipPathRc4).Hash.ToLowerInvariant()
           if ($archiveSha -cne $verified.archive_sha256) {
             throw 'independent paired archive SHA-256 differs from package verification'
           }
@@ -205,7 +205,7 @@ jobs:
           if ($env:TRUSTED_RC -eq 'true') {
             $distStage = Join-Path $env:RUNNER_TEMP ("runnermesh-dist-stage-" + [guid]::NewGuid().ToString('N'))
             New-Item -ItemType Directory -Force -Path $distStage | Out-Null
-            Copy-Item -LiteralPath $zipPathRc3 -Destination (Join-Path $distStage 'runnermesh-0.2.0-rc.3-windows-x64.zip')
+            Copy-Item -LiteralPath $zipPathRc4 -Destination (Join-Path $distStage 'runnermesh-0.2.0-rc.4-windows-x64.zip')
             Copy-Item -LiteralPath $pkgExe -Destination (Join-Path $distStage 'runnermesh-package.exe')
             foreach ($scriptFile in @('Install.cmd', 'Uninstall.cmd', 'Launch-Desktop.cmd', 'README-FIRST-USE.md')) {
               $srcFile = Join-Path $PWD (Join-Path 'packaging\windows' $scriptFile)
@@ -216,32 +216,32 @@ jobs:
             }
 
             $utf8NoBom = [Text.UTF8Encoding]::new($false)
-            $sumsContent = "$archiveSha  runnermesh-0.2.0-rc.3-windows-x64.zip`n$helperSha  runnermesh-package.exe`n"
+            $sumsContent = "$archiveSha  runnermesh-0.2.0-rc.4-windows-x64.zip`n$helperSha  runnermesh-package.exe`n"
             [IO.File]::WriteAllText((Join-Path $distStage 'SHA256SUMS'), $sumsContent, $utf8NoBom)
             [IO.File]::WriteAllText((Join-Path $pkgOut 'SHA256SUMS'), $sumsContent, $utf8NoBom)
             Copy-Item -LiteralPath $pkgExe -Destination (Join-Path $pkgOut 'runnermesh-package.exe') -Force
 
             $provenanceObj = [ordered]@{
               schema_version = 1
-              archive = 'runnermesh-0.2.0-rc.3-windows-x64.zip'
+              archive = 'runnermesh-0.2.0-rc.4-windows-x64.zip'
               archive_sha256 = $archiveSha
               operator_helper = 'runnermesh-package.exe'
               operator_helper_sha256 = $helperSha
               provenance = $verified.provenance
             } | ConvertTo-Json -Depth 5
             $provenanceText = ($provenanceObj -replace "`r`n", "`n") + "`n"
-            [IO.File]::WriteAllText((Join-Path $distStage 'runnermesh-0.2.0-rc.3-windows-x64.provenance.json'), $provenanceText, $utf8NoBom)
-            [IO.File]::WriteAllText((Join-Path $pkgOut 'runnermesh-0.2.0-rc.3-windows-x64.provenance.json'), $provenanceText, $utf8NoBom)
+            [IO.File]::WriteAllText((Join-Path $distStage 'runnermesh-0.2.0-rc.4-windows-x64.provenance.json'), $provenanceText, $utf8NoBom)
+            [IO.File]::WriteAllText((Join-Path $pkgOut 'runnermesh-0.2.0-rc.4-windows-x64.provenance.json'), $provenanceText, $utf8NoBom)
 
-            $distZip = Join-Path $pkgOut 'runnermesh-desktop-0.2.0-rc.3-windows-x64-dist.zip'
+            $distZip = Join-Path $pkgOut 'runnermesh-desktop-0.2.0-rc.4-windows-x64-dist.zip'
             Compress-Archive -Path (Join-Path $distStage '*') -DestinationPath $distZip -CompressionLevel Optimal
             $distSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $distZip).Hash.ToLowerInvariant()
-            [IO.File]::WriteAllText("$distZip.sha256", "$distSha  runnermesh-desktop-0.2.0-rc.3-windows-x64-dist.zip`n", $utf8NoBom)
+            [IO.File]::WriteAllText("$distZip.sha256", "$distSha  runnermesh-desktop-0.2.0-rc.4-windows-x64-dist.zip`n", $utf8NoBom)
             Remove-Item -LiteralPath $distStage -Recurse -Force -ErrorAction SilentlyContinue
           }
 
-          echo "RUNNERMESH_NEW_RC_PACKAGE_PATH=$zipPathRc3" >> $env:GITHUB_ENV
-          echo "RUNNERMESH_RC_PACKAGE_PATH=$zipPathRc3" >> $env:GITHUB_ENV
+          echo "RUNNERMESH_NEW_RC_PACKAGE_PATH=$zipPathRc4" >> $env:GITHUB_ENV
+          echo "RUNNERMESH_RC_PACKAGE_PATH=$zipPathRc4" >> $env:GITHUB_ENV
           echo "RUNNERMESH_DESKTOP_PACKAGE_MEMBER=runnermesh-desktop.exe" >> $env:GITHUB_ENV
       - run: cargo test --all-targets
       - run: cargo clippy --all-targets --all-features -- -D warnings
@@ -272,12 +272,12 @@ jobs:
           )
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: runnermesh-desktop-0.2.0-rc.3-windows-x64-${{ needs.classify.outputs.head_sha }}
+          name: runnermesh-desktop-0.2.0-rc.4-windows-x64-${{ needs.classify.outputs.head_sha }}
           path: |
-            target/artifacts/lrm-rc/runnermesh-desktop-0.2.0-rc.3-windows-x64-dist.zip
-            target/artifacts/lrm-rc/runnermesh-desktop-0.2.0-rc.3-windows-x64-dist.zip.sha256
-            target/artifacts/lrm-rc/runnermesh-0.2.0-rc.3-windows-x64.zip
-            target/artifacts/lrm-rc/runnermesh-0.2.0-rc.3-windows-x64.provenance.json
+            target/artifacts/lrm-rc/runnermesh-desktop-0.2.0-rc.4-windows-x64-dist.zip
+            target/artifacts/lrm-rc/runnermesh-desktop-0.2.0-rc.4-windows-x64-dist.zip.sha256
+            target/artifacts/lrm-rc/runnermesh-0.2.0-rc.4-windows-x64.zip
+            target/artifacts/lrm-rc/runnermesh-0.2.0-rc.4-windows-x64.provenance.json
             target/artifacts/lrm-rc/runnermesh-package.exe
             target/artifacts/lrm-rc/SHA256SUMS
           if-no-files-found: error

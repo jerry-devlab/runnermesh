@@ -25,6 +25,17 @@
   const format = (value: string) => statuses[value] ?? value
   const backend = (value: string) => backendNames[value] ?? value
   const explain = (error: unknown) => error instanceof Error ? error.message : String(error)
+  const looksLikeSecretToken = (value: string) => {
+    const lower = value.toLowerCase()
+    return lower.startsWith('ghp_')
+      || lower.startsWith('github_pat_')
+      || lower.startsWith('gho_')
+      || lower.startsWith('ghu_')
+      || lower.startsWith('ghs_')
+      || lower.startsWith('ghr_')
+      || lower.includes('bearer ')
+      || /\s/.test(value)
+  }
   const fmtBytes = (value: number) => `${(value / 1048576).toFixed(1)} MiB`
   const scanTime = (value: number) => new Date(value).toLocaleString('zh-CN', { hour12: false })
   const lifeNames = { listening: '监听中', stopped: '已停止', busy: '忙碌', unknown: '待核验' }
@@ -68,6 +79,8 @@
   let detail = $state<'summary' | 'paths' | 'resources'>('summary')
   let filter = $state<FleetBucket | 'all'>('all')
   let search = $state('')
+  let credentialKeyDraft = $state('')
+  let admissionConfigProblem = $state('')
   let runnerPage = $state(0)
   const pageSize = 8
   let feed = $state('')
@@ -297,6 +310,9 @@
 
   function chooseRunner(key: string) {
     selected = key
+    const selectedRunner = managed.find((item) => item.local_runner_key === key)
+    credentialKeyDraft = selectedRunner?.credential_ref_key ?? ''
+    admissionConfigProblem = ''
     if (detail === 'paths') void loadLocations(key)
   }
 
@@ -313,12 +329,14 @@
   async function run(action: Action, label: string, reply: 'runners' | 'accepted') {
     if (busy) return
     busy = true; problem = ''; feed = ''
+    if (action.action === 'configure-admission') admissionConfigProblem = ''
     try {
       if (reply === 'runners') {
         const result = await call(action, 'runners')
         const reason = result.reason_code ?? result.records.find((item) => item.item_reason_code)?.item_reason_code
         feed = `${result.applied ? 'Agent 已保存请求' : 'Agent 未应用请求'}${reason ? ` · ${reason}` : ''}`
         if (result.partial_failure) feed += ' · 有项目未完成'
+        if (action.action === 'configure-admission') admissionConfigProblem = reason ?? feed
       } else {
         const result = await call(action, 'accepted')
         snapshot = result.snapshot
@@ -327,11 +345,29 @@
       history = [{ time: now(), label, result: feed }, ...history].slice(0, 30)
     } catch (error) {
       problem = explain(error)
+      if (action.action === 'configure-admission') admissionConfigProblem = problem
       history = [{ time: now(), label, result: problem }, ...history].slice(0, 30)
     } finally { busy = false; await refresh() }
   }
 
   async function request(title: string, explanation: string, action: Action) {
+    if (action.action === 'configure-admission' && action.managed_admission) {
+      const key = (action.credential_key ?? '').trim()
+      if (!key || looksLikeSecretToken(key)) {
+        admissionConfigProblem = '请填写 Windows 凭据管理器中的名称，不要粘贴 PAT 明文'
+        problem = admissionConfigProblem
+        return
+      }
+    }
+    if (
+      action.action === 'configure-admission'
+      && !action.managed_admission
+      && (action.credential_key != null || action.credential_provider != null)
+    ) {
+      admissionConfigProblem = '关闭受管准入时不能附带凭证引用'
+      problem = admissionConfigProblem
+      return
+    }
     pending = { title, explanation, action }
     await tick()
     dialogs.showModal()
@@ -470,8 +506,18 @@
                 {:else}<p class="muted">Agent 暂无匹配进程的资源样本。</p>{/each}
                 {:else}<p class="muted">Agent 未连接 · 资源已过期。</p>{/if}
               {:else}
-                <dl class="facts"><div><dt>目标意图</dt><dd>{runner.desired_enabled ? '启用' : '停用'}</dd></div><div><dt>本机状态</dt><dd>{runnerLabel(runner)}</dd></div>{#if service?.service_state}<div><dt>Windows 服务</dt><dd>{serviceNames[service.service_state]}</dd></div>{/if}<div><dt>接单管理</dt><dd>{runner.managed_admission ? '受管' : '未绑定受管路由'}</dd></div>{#if runner.item_reason_code}<div><dt>Agent 原因</dt><dd>{runner.item_reason_code}</dd></div>{/if}</dl>
-                <div class="actions"><button disabled={!connected || busy} onclick={() => runner && run({ action: 'reconcile', key: runner.local_runner_key }, '重新核对状态', 'runners')}>重新核对状态</button>{#if runner.presentation_status === 'STOPPED' && !runner.desired_enabled}<button disabled={!connected || busy} onclick={() => runner && request('移出本机管理', '保留 GitHub 注册和工作目录。', { action: 'forget', key: runner.local_runner_key })}>移出管理</button>{/if}</div>
+                <dl class="facts"><div><dt>目标意图</dt><dd>{runner.desired_enabled ? '启用' : '停用'}</dd></div><div><dt>本机状态</dt><dd>{runnerLabel(runner)}</dd></div>{#if service?.service_state}<div><dt>Windows 服务</dt><dd>{serviceNames[service.service_state]}</dd></div>{/if}<div><dt>接单管理</dt><dd>{runner.managed_admission ? '受管' : '未绑定受管路由'}</dd></div><div><dt>凭证引用</dt><dd>{runner.credential_ref_key || '未配置'}</dd></div>{#if runner.item_reason_code}<div><dt>Agent 原因</dt><dd>{runner.item_reason_code}</dd></div>{/if}{#if admissionConfigProblem}<div><dt>配置结果</dt><dd>{admissionConfigProblem}</dd></div>{/if}</dl>
+                <div class="settings" style="margin-top:0.75rem">
+                  <label for="admission-credential-key">受管准入凭证名</label>
+                  <input id="admission-credential-key" bind:value={credentialKeyDraft} placeholder="runnermesh-example-admission" aria-label="Windows 凭据管理器键名" />
+                  <small class="muted">仅填写 Windows 凭据管理器中的名称，切勿粘贴 PAT 明文</small>
+                </div>
+                <div class="actions">
+                  <button disabled={!connected || busy || !credentialKeyDraft.trim() || looksLikeSecretToken(credentialKeyDraft.trim())} onclick={() => runner && request('启用受管准入', '将核验本机证据与远端精确 Runner 身份后写入受管路由。', { action: 'configure-admission', key: runner.local_runner_key, managed_admission: true, credential_key: credentialKeyDraft.trim(), credential_provider: 'windows-credential-manager', prepare: false })}>启用受管准入</button>
+                  <button disabled={!connected || busy || !runner.managed_admission} onclick={() => runner && request('关闭受管准入', '仅在确认已撤出 runnermesh-admit 且 Worker 空闲后关闭。', { action: 'configure-admission', key: runner.local_runner_key, managed_admission: false, credential_key: null, credential_provider: null, prepare: false })}>关闭受管准入</button>
+                  <button disabled={!connected || busy} onclick={() => runner && run({ action: 'reconcile', key: runner.local_runner_key }, '重新核对状态', 'runners')}>重新核对状态</button>
+                  {#if runner.presentation_status === 'STOPPED' && !runner.desired_enabled}<button disabled={!connected || busy} onclick={() => runner && request('移出本机管理', '保留 GitHub 注册和工作目录。', { action: 'forget', key: runner.local_runner_key })}>移出管理</button>{/if}
+                </div>
               {/if}
             {:else}<p class="muted">选择一个运行器。</p>{/if}
           </div>

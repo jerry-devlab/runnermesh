@@ -235,6 +235,8 @@ fn regular_agent_loop_drives_multi_runner_stop_guard_and_leaves_b_isolated() {
             ownership_verified: true,
             lifecycle: DiscoveredLifecycle::Listening,
             worker_present: false,
+            remote_busy: None,
+            process_evidence_complete: true,
             selector_present: Some(true), // Selector still present
             selector_observation_unknown: false,
             legacy_generic_label_routing: false,
@@ -248,6 +250,8 @@ fn regular_agent_loop_drives_multi_runner_stop_guard_and_leaves_b_isolated() {
             ownership_verified: true,
             lifecycle: DiscoveredLifecycle::Listening,
             worker_present: true,
+            remote_busy: None,
+            process_evidence_complete: true,
             selector_present: Some(true),
             selector_observation_unknown: false,
             legacy_generic_label_routing: false,
@@ -275,6 +279,8 @@ fn regular_agent_loop_drives_multi_runner_stop_guard_and_leaves_b_isolated() {
             ownership_verified: true,
             lifecycle: DiscoveredLifecycle::Listening,
             worker_present: false,
+            remote_busy: None,
+            process_evidence_complete: true,
             selector_present: None,
             selector_observation_unknown: true, // Readback unknown/failed
             legacy_generic_label_routing: false,
@@ -288,6 +294,8 @@ fn regular_agent_loop_drives_multi_runner_stop_guard_and_leaves_b_isolated() {
             ownership_verified: true,
             lifecycle: DiscoveredLifecycle::Listening,
             worker_present: true,
+            remote_busy: None,
+            process_evidence_complete: true,
             selector_present: Some(true),
             selector_observation_unknown: false,
             legacy_generic_label_routing: false,
@@ -315,6 +323,8 @@ fn regular_agent_loop_drives_multi_runner_stop_guard_and_leaves_b_isolated() {
             ownership_verified: true,
             lifecycle: DiscoveredLifecycle::Busy, // Worker is actively executing
             worker_present: true,
+            remote_busy: None,
+            process_evidence_complete: true,
             selector_present: Some(false), // Selector was withdrawn, but job still running
             selector_observation_unknown: false,
             legacy_generic_label_routing: false,
@@ -328,6 +338,8 @@ fn regular_agent_loop_drives_multi_runner_stop_guard_and_leaves_b_isolated() {
             ownership_verified: true,
             lifecycle: DiscoveredLifecycle::Listening,
             worker_present: true,
+            remote_busy: None,
+            process_evidence_complete: true,
             selector_present: Some(true),
             selector_observation_unknown: false,
             legacy_generic_label_routing: false,
@@ -355,6 +367,8 @@ fn regular_agent_loop_drives_multi_runner_stop_guard_and_leaves_b_isolated() {
             ownership_verified: true,
             lifecycle: DiscoveredLifecycle::Listening,
             worker_present: false, // Worker finished job and became idle
+            remote_busy: None,
+            process_evidence_complete: true,
             selector_present: Some(false), // Selector confirmed absent
             selector_observation_unknown: false,
             legacy_generic_label_routing: false,
@@ -368,6 +382,8 @@ fn regular_agent_loop_drives_multi_runner_stop_guard_and_leaves_b_isolated() {
             ownership_verified: true,
             lifecycle: DiscoveredLifecycle::Listening,
             worker_present: true,
+            remote_busy: None,
+            process_evidence_complete: true,
             selector_present: Some(true),
             selector_observation_unknown: false,
             legacy_generic_label_routing: false,

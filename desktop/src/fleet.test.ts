@@ -14,6 +14,7 @@ function runner(status: string, desired = true, key = 'key-a'): Runner {
     resource_samples: [],
     item_applied: null,
     item_reason_code: null,
+    credential_ref_key: null,
     observation: status === 'UNKNOWN'
       ? {
           worker_present: false,

@@ -23,6 +23,10 @@ pub struct PerRunnerObservation {
     pub worker_present: bool,
     pub selector_present: Option<bool>,
     pub selector_observation_unknown: bool,
+    /// GitHub exact-runner busy readback when admission observation succeeded.
+    pub remote_busy: Option<bool>,
+    /// False when Worker/Listener evidence is incomplete even if a busy signal was observed.
+    pub process_evidence_complete: bool,
     /// True when workflows targeting this runner use only generic labels.
     pub legacy_generic_label_routing: bool,
     /// Another enrolled managed-admission runner shares this registration scope.
@@ -194,7 +198,9 @@ fn reconcile_disabled(
     record: &RunnerRecord,
     observed: &PerRunnerObservation,
 ) -> PerRunnerReconcileResult {
-    let busy = observed.worker_present || observed.lifecycle == DiscoveredLifecycle::Busy;
+    let busy = observed.worker_present
+        || observed.lifecycle == DiscoveredLifecycle::Busy
+        || observed.remote_busy == Some(true);
     let selector_absent = observed.selector_present == Some(false);
     let selector_present = observed.selector_present == Some(true);
 
@@ -256,7 +262,9 @@ fn reconcile_policy_drain(
         NodeState::Offline => PerRunnerDesired::Offline,
         _ => PerRunnerDesired::Drained,
     };
-    let busy = observed.worker_present || observed.lifecycle == DiscoveredLifecycle::Busy;
+    let busy = observed.worker_present
+        || observed.lifecycle == DiscoveredLifecycle::Busy
+        || observed.remote_busy == Some(true);
     let selector_absent = observed.selector_present == Some(false);
     let selector_present = observed.selector_present == Some(true);
 
@@ -332,7 +340,9 @@ fn reconcile_enabled_full(
     record: &RunnerRecord,
     observed: &PerRunnerObservation,
 ) -> PerRunnerReconcileResult {
-    let busy = observed.lifecycle == DiscoveredLifecycle::Busy || observed.worker_present;
+    let busy = observed.lifecycle == DiscoveredLifecycle::Busy
+        || observed.worker_present
+        || observed.remote_busy == Some(true);
     if busy {
         // Full requires independent admission evidence (selector present).
         if observed.selector_present != Some(true) {
@@ -485,6 +495,8 @@ mod tests {
             ownership_verified: true,
             lifecycle,
             worker_present: worker,
+            remote_busy: None,
+            process_evidence_complete: true,
             selector_present: selector,
             selector_observation_unknown: false,
             legacy_generic_label_routing: false,

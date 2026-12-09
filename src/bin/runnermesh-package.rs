@@ -581,12 +581,44 @@ fn classify_agent_safe_point(
     snapshot: &AgentSnapshot,
     runners: Option<&RunnerCommandReport>,
 ) -> SafePointObservation {
+    // Prefer honest aggregate admission_control when managed multi-runner (or
+    // legacy) control is configured. Defer on busy/draining; fail closed on
+    // unknown/refused; proceed only when genuinely idle / drained / not configured.
+    use runnermesh::AdmissionLifecycleState::{
+        Busy, DrainPending, Drained, Listening, NotConfigured, Refused, Unknown, WithdrawRequested,
+        WithdrawalBlocked, Withdrawing,
+    };
+    use runnermesh::AgentHealth;
+    if snapshot.health != AgentHealth::Healthy {
+        return SafePointObservation::Unknown;
+    }
+    if snapshot.admission_control.active_bound_worker {
+        return SafePointObservation::ActiveBoundWork;
+    }
+    let aggregate_verified_drained = snapshot.admission_control.achieved_drained();
+    match snapshot.admission_control.lifecycle {
+        Busy | DrainPending | WithdrawRequested | Withdrawing => {
+            return SafePointObservation::ActiveBoundWork;
+        }
+        Unknown | Refused | WithdrawalBlocked => {
+            return SafePointObservation::Unknown;
+        }
+        Drained | Listening | NotConfigured => {}
+        _ => {}
+    }
     match snapshot.runner_phase {
         RunnerPhase::Busy | RunnerPhase::DrainPending | RunnerPhase::Stopping => {
             return SafePointObservation::ActiveBoundWork;
         }
-        RunnerPhase::Unknown => return SafePointObservation::Unknown,
-        RunnerPhase::Stopped | RunnerPhase::Starting | RunnerPhase::Listening => {}
+        // Registry-backed drained Agents keep legacy runner_phase Unknown; only
+        // achieved_drained() (selector/identity/ownership verified) may bypass.
+        RunnerPhase::Unknown if !aggregate_verified_drained => {
+            return SafePointObservation::Unknown;
+        }
+        RunnerPhase::Unknown
+        | RunnerPhase::Stopped
+        | RunnerPhase::Starting
+        | RunnerPhase::Listening => {}
     }
     if let Some(report) = runners {
         for record in &report.records {
@@ -1257,7 +1289,7 @@ mod tests {
         let make_snapshot = |phase: RunnerPhase| AgentSnapshot {
             schema_version: 1,
             build: BuildProvenance {
-                version: "0.2.0-rc.3".to_owned(),
+                version: "0.2.0-rc.4".to_owned(),
                 commit: "a".repeat(40),
                 channel: "rc".to_owned(),
                 target: "x86_64-pc-windows-msvc".to_owned(),
@@ -1307,6 +1339,13 @@ mod tests {
             SafePointObservation::Unknown
         );
 
+        let mut degraded = make_snapshot(RunnerPhase::Stopped);
+        degraded.health = AgentHealth::Degraded;
+        assert_eq!(
+            super::classify_agent_safe_point(&degraded, None),
+            SafePointObservation::Unknown
+        );
+
         let busy_report = RunnerCommandReport {
             schema_version: RUNNER_REGISTRY_SCHEMA_VERSION,
             read_only: true,
@@ -1336,6 +1375,7 @@ mod tests {
                     reason_code: None,
                     observed_at_unix_ms: 1,
                 }),
+                credential_ref_key: None,
             }],
             discovered_keys: Vec::new(),
             same_scope_collisions: 0,
@@ -1385,6 +1425,57 @@ mod tests {
             ),
             SafePointObservation::Unknown
         );
+
+        // Aggregate admission_control busy/draining/unknown must dominate.
+        let mut draining = make_snapshot(RunnerPhase::Listening);
+        draining.admission_control = AdmissionControlSnapshot {
+            desired: DesiredAdmissionState::Drained,
+            lifecycle: runnermesh::AdmissionLifecycleState::Withdrawing,
+            selector: runnermesh::AdmissionSelectorState::Present,
+            exact_runner_identity: runnermesh::ExactRunnerIdentityState::Verified,
+            reserved_label_ownership: runnermesh::ReservedLabelOwnershipState::Verified,
+            active_bound_worker: false,
+            reason_code: None,
+            retry: None,
+        };
+        draining.achieved_node_state = None;
+        assert_eq!(
+            super::classify_agent_safe_point(&draining, None),
+            SafePointObservation::ActiveBoundWork
+        );
+        let mut unknown_admission = draining.clone();
+        unknown_admission.admission_control.lifecycle =
+            runnermesh::AdmissionLifecycleState::Unknown;
+        assert_eq!(
+            super::classify_agent_safe_point(&unknown_admission, None),
+            SafePointObservation::Unknown
+        );
+        let mut drained = draining;
+        drained.admission_control.lifecycle = runnermesh::AdmissionLifecycleState::Drained;
+        drained.admission_control.selector = runnermesh::AdmissionSelectorState::Absent;
+        drained.achieved_node_state = Some(NodeState::Drained);
+        // Registry-only Agents keep legacy runner_phase Unknown after drain.
+        drained.runner_phase = RunnerPhase::Unknown;
+        assert_eq!(
+            super::classify_agent_safe_point(&drained, None),
+            SafePointObservation::Idle
+        );
+
+        // Lifecycle Drained alone is insufficient when identity/ownership is unverified.
+        let mut unverified = drained;
+        unverified.admission_control.exact_runner_identity =
+            runnermesh::ExactRunnerIdentityState::Unknown;
+        unverified.admission_control.reserved_label_ownership =
+            runnermesh::ReservedLabelOwnershipState::Unknown;
+        unverified.achieved_node_state = None;
+        assert!(
+            !unverified.admission_control.achieved_drained(),
+            "unverified selector/identity/ownership must not claim achieved_drained"
+        );
+        assert_eq!(
+            super::classify_agent_safe_point(&unverified, None),
+            SafePointObservation::Unknown
+        );
     }
 
     #[test]
@@ -1414,14 +1505,14 @@ mod tests {
 
         let install = Installation::new(base.join("installed"));
         install.install("0.2.0-rc.2", &legacy).unwrap();
-        install.install("0.2.0-rc.3", &paired).unwrap();
+        install.install("0.2.0-rc.4", &paired).unwrap();
         let backend = SandboxAutostartBackend::new(base.join("autostart.json"));
         install.enable_autostart(&backend).unwrap();
 
         // Busy deferral preserves active 0.2.0-rc.2.
         let deferred = super::activate_with_observer_and_backend(
             &install,
-            "0.2.0-rc.3",
+            "0.2.0-rc.4",
             &backend,
             |_| Ok(SafePointObservation::ActiveBoundWork),
             |inst, ver| super::verify_activation_postcondition(inst, ver, false),
@@ -1430,10 +1521,10 @@ mod tests {
         assert_eq!(deferred["result"], "deferred-for-active-job");
         assert_eq!(deferred["active_version"], "0.2.0-rc.2");
 
-        // Postcondition failure rolls back cleanly without committing 0.2.0-rc.3.
+        // Postcondition failure rolls back cleanly without committing 0.2.0-rc.4.
         let failed_postcond = super::activate_with_observer_and_backend(
             &install,
-            "0.2.0-rc.3",
+            "0.2.0-rc.4",
             &backend,
             |_| Ok(SafePointObservation::Idle),
             |_, _| HealthObservation::Unhealthy("injected postcondition failure".to_owned()),
@@ -1443,17 +1534,17 @@ mod tests {
         assert_eq!(failed_postcond["active_version"], "0.2.0-rc.2");
         assert!(!install.stable_desktop_entry().exists());
 
-        // Idle activates 0.2.0-rc.3 with verified postcondition.
+        // Idle activates 0.2.0-rc.4 with verified postcondition.
         let activated = super::activate_with_observer_and_backend(
             &install,
-            "0.2.0-rc.3",
+            "0.2.0-rc.4",
             &backend,
             |_| Ok(SafePointObservation::Idle),
             |inst, ver| super::verify_activation_postcondition(inst, ver, false),
         )
         .unwrap();
         assert_eq!(activated["result"], "activated");
-        assert_eq!(activated["active_version"], "0.2.0-rc.3");
+        assert_eq!(activated["active_version"], "0.2.0-rc.4");
         assert_eq!(activated["desktop_installed"], true);
 
         // verify-desktop succeeds on verified paired slot and refuses tampering.
@@ -1494,7 +1585,7 @@ mod tests {
         );
         assert_eq!(
             install.state().unwrap().active_version.as_deref(),
-            Some("0.2.0-rc.3")
+            Some("0.2.0-rc.4")
         );
 
         let reconciled = super::reconcile_with_observer_and_backend(&install, &backend, |_| {
@@ -1517,7 +1608,7 @@ mod tests {
         .unwrap();
         let _ = super::activate_with_observer_and_backend(
             &install,
-            "0.2.0-rc.3",
+            "0.2.0-rc.4",
             &foreign_backend,
             |_| Ok(SafePointObservation::Idle),
             |inst, ver| super::verify_activation_postcondition(inst, ver, false),

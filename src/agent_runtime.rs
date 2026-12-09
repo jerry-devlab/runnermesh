@@ -776,6 +776,7 @@ pub(crate) fn spawn_periodic_loop(
     interval: Duration,
     discovery_interval: Duration,
     snapshot_sender: Option<Sender<AgentSnapshot>>,
+    legacy_runner_control_configured: bool,
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let mut next_scan = Instant::now() + discovery_interval;
@@ -821,7 +822,10 @@ pub(crate) fn spawn_periodic_loop(
                 }
                 if let Ok(snapshot) = core.observe_decide_reconcile() {
                     if exit.after_drain.load(Ordering::Acquire)
-                        && snapshot.achieved_node_state == Some(crate::NodeState::Drained)
+                        && should_complete_pending_exit_after_drain(
+                            &snapshot,
+                            core.has_runner_control_authority(legacy_runner_control_configured),
+                        )
                     {
                         exit.requested.store(true, Ordering::Release);
                     }
@@ -953,6 +957,7 @@ fn start_agent_sandbox(
             config.poll_interval,
             discovery_interval,
             None,
+            false,
         ))
     } else {
         None
@@ -1098,6 +1103,7 @@ fn run_agent_internal(
         Duration::from_secs(1),
         crate::runner_inventory::DISCOVERY_INTERVAL,
         Some(snapshot_sender),
+        runner_control_configured,
     );
 
     let session = InstalledAgentRuntimeSession::new(
@@ -1377,7 +1383,9 @@ fn spawn_pipe_loop(
                     .lock()
                     .map_err(|_| static_reason("agent-runtime-poisoned"))?;
                 let response = if matches!(command, AgentCommand::ExitAfterDrain) {
-                    if development_controls || !readiness.runner_control_configured {
+                    let has_runner_control =
+                        core.has_runner_control_authority(readiness.runner_control_configured);
+                    if development_controls || !has_runner_control {
                         // Development and unconfigured installed runtimes have
                         // no selector authority, so only the Agent exits.
                         exit.requested.store(true, Ordering::Release);
@@ -1385,10 +1393,10 @@ fn spawn_pipe_loop(
                             snapshot: core.snapshot(),
                         }
                     } else {
-                        // A configured runtime persists the conservative Work
-                        // intent, withdraws through the normal reconciler, and
-                        // remains alive until independent readback proves the
-                        // selector absent and any active Worker has completed.
+                        // A configured runtime (legacy binding and/or active
+                        // managed multi-runner records) persists Work, withdraws
+                        // through the normal cycle, and remains alive until
+                        // aggregate readback proves Drained with no bound Worker.
                         let response = core
                             .handle_command(AgentCommand::SetMode {
                                 mode: crate::UserMode::Work,
@@ -1396,7 +1404,7 @@ fn spawn_pipe_loop(
                             .map_err(|_| static_reason("agent-runtime-command-failed"))?;
                         if let AgentResponse::Accepted { snapshot } = &response {
                             exit.after_drain.store(true, Ordering::Release);
-                            if snapshot.achieved_node_state == Some(crate::NodeState::Drained) {
+                            if is_exit_after_drain_ready(snapshot) {
                                 exit.requested.store(true, Ordering::Release);
                             }
                         }
@@ -2290,12 +2298,14 @@ fn append_runtime_doctor_checks(
     let native_tray_ready = readiness.native_tray_ready.load(Ordering::Acquire);
     let desktop_tray_external = readiness.desktop_tray_external.load(Ordering::Acquire);
     let runtime_ready = (native_tray_ready || desktop_tray_external) && probes_ready;
-    let control_status = if readiness.runner_control_configured {
+    let runner_control_active = readiness.runner_control_configured
+        || snapshot.admission_control.lifecycle != crate::AdmissionLifecycleState::NotConfigured;
+    let control_status = if runner_control_active {
         admission_control_doctor_status(snapshot.admission_control.lifecycle)
     } else {
         DoctorStatus::Warn
     };
-    let local_binding_status = if !readiness.runner_control_configured {
+    let local_binding_status = if !runner_control_active {
         DoctorStatus::Warn
     } else if snapshot
         .admission_control
@@ -2366,15 +2376,31 @@ fn append_runtime_doctor_checks(
         check(
             "runner-admission-control",
             control_status,
-            (control_status != DoctorStatus::Pass).then_some(
-                if readiness.runner_control_configured {
-                    "runner-control-unhealthy"
-                } else {
-                    "runner-control-not-configured"
-                },
-            ),
+            (control_status != DoctorStatus::Pass).then_some(if runner_control_active {
+                "runner-control-unhealthy"
+            } else {
+                "runner-control-not-configured"
+            }),
         ),
     ]);
+}
+
+fn is_exit_after_drain_ready(snapshot: &crate::AgentSnapshot) -> bool {
+    use crate::AdmissionLifecycleState;
+    !snapshot.admission_control.active_bound_worker
+        && snapshot.admission_control.lifecycle == AdmissionLifecycleState::Drained
+        && matches!(
+            snapshot.achieved_node_state,
+            Some(crate::NodeState::Drained) | Some(crate::NodeState::Offline)
+        )
+}
+
+fn should_complete_pending_exit_after_drain(
+    snapshot: &crate::AgentSnapshot,
+    has_runner_control: bool,
+) -> bool {
+    is_exit_after_drain_ready(snapshot)
+        || (!has_runner_control && !snapshot.admission_control.active_bound_worker)
 }
 
 fn admission_control_doctor_status(lifecycle: crate::AdmissionLifecycleState) -> DoctorStatus {
@@ -2398,11 +2424,102 @@ fn static_reason(value: &'static str) -> ReasonCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{admission_control_doctor_status, hard_safety_from_host, icon_for};
+    use super::{
+        admission_control_doctor_status, hard_safety_from_host, icon_for,
+        is_exit_after_drain_ready, should_complete_pending_exit_after_drain,
+    };
     use crate::{
         AdmissionLifecycleState, DoctorStatus, HardSafetyState, HostEvidence, HostSnapshot,
         SessionState, TrayIconGlyph,
     };
+
+    #[test]
+    fn exit_after_drain_ready_accepts_drained_or_offline_node_state() {
+        use crate::{
+            AdmissionControlSnapshot, AdmissionDecision, AgentHealth, AgentSnapshot,
+            BuildProvenance, DesiredAdmissionState, EffectiveLocale, EffectiveTheme,
+            EffectiveUiPreferences, NodeState, RunnerPhase, UiPreferences, UserMode, ZenOverride,
+        };
+        let make = |lifecycle, node, worker| AgentSnapshot {
+            schema_version: 1,
+            build: BuildProvenance {
+                version: "0.2.0-rc.4".to_owned(),
+                commit: "a".repeat(40),
+                channel: "rc".to_owned(),
+                target: "x86_64-pc-windows-msvc".to_owned(),
+            },
+            health: AgentHealth::Healthy,
+            health_reason_code: None,
+            zen: ZenOverride::Enabled,
+            user_mode: UserMode::Auto,
+            desired_node_state: NodeState::Offline,
+            achieved_node_state: node,
+            admission: AdmissionDecision {
+                allow_new_work: false,
+                desired_node_state: NodeState::Offline,
+                reason_code: crate::ReasonCode::new("zen-override").unwrap(),
+                drain_requested: true,
+            },
+            admission_control: AdmissionControlSnapshot {
+                desired: DesiredAdmissionState::Drained,
+                lifecycle,
+                selector: crate::AdmissionSelectorState::Absent,
+                exact_runner_identity: crate::ExactRunnerIdentityState::Verified,
+                reserved_label_ownership: crate::ReservedLabelOwnershipState::Verified,
+                active_bound_worker: worker,
+                reason_code: None,
+                retry: None,
+            },
+            runner_phase: RunnerPhase::Unknown,
+            links: Vec::new(),
+            probes: Vec::new(),
+            ui_preferences: UiPreferences::default(),
+            effective_ui_preferences: EffectiveUiPreferences {
+                theme: EffectiveTheme::Light,
+                locale: EffectiveLocale::EnUs,
+            },
+            start_on_login_preference: false,
+            auto_idle_threshold_seconds: 300,
+            update_checks_enabled: false,
+        };
+        assert!(is_exit_after_drain_ready(&make(
+            AdmissionLifecycleState::Drained,
+            Some(NodeState::Drained),
+            false
+        )));
+        assert!(is_exit_after_drain_ready(&make(
+            AdmissionLifecycleState::Drained,
+            Some(NodeState::Offline),
+            false
+        )));
+        assert!(!is_exit_after_drain_ready(&make(
+            AdmissionLifecycleState::Drained,
+            Some(NodeState::Offline),
+            true
+        )));
+        assert!(!is_exit_after_drain_ready(&make(
+            AdmissionLifecycleState::NotConfigured,
+            Some(NodeState::Offline),
+            false
+        )));
+        // Pending ExitAfterDrain after last managed detach becomes NotConfigured.
+        assert!(should_complete_pending_exit_after_drain(
+            &make(
+                AdmissionLifecycleState::NotConfigured,
+                Some(NodeState::Offline),
+                false
+            ),
+            false
+        ));
+        assert!(!should_complete_pending_exit_after_drain(
+            &make(
+                AdmissionLifecycleState::NotConfigured,
+                Some(NodeState::Offline),
+                false
+            ),
+            true
+        ));
+    }
 
     #[test]
     fn superseded_inventory_scan_is_rescheduled_on_the_next_tick() {
@@ -2475,6 +2592,7 @@ mod tests {
             Duration::from_millis(20),
             Duration::from_millis(500),
             None,
+            false,
         );
         thread::sleep(Duration::from_millis(80));
         let early = cache.exists();

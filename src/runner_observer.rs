@@ -108,7 +108,7 @@ pub struct WindowsRunnerSource {
 
 #[cfg(windows)]
 #[derive(Clone)]
-struct ExactRuntimeBinding {
+pub(crate) struct ExactRuntimeBinding {
     work_root: PathBuf,
     execution_identity_ref: crate::OpaqueIdentityReference,
     admission: AdmissionBinding,
@@ -228,11 +228,51 @@ struct ExactProcessObservation {
 
 #[cfg(windows)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum BoundMetadataObservation {
+pub(crate) enum BoundMetadataObservation {
     Verified,
     MismatchIdentity,
     MismatchWorkRoot,
     Unknown,
+}
+
+/// Verify on-disk `.runner` metadata matches an enrolled record's exact identity.
+#[cfg(windows)]
+pub fn verify_enrolled_runner_metadata(
+    record: &crate::RunnerRecord,
+    credential_ref: &crate::CredentialReference,
+) -> Result<(), crate::RegistryError> {
+    use crate::{ExactLocalRunnerBinding, ReservedLabelOwnership, RESERVED_ADMISSION_LABEL};
+    let ownership = Some(ReservedLabelOwnership {
+        scope: record.registration_scope.clone(),
+        runner_id: record.runner_id,
+        label: RESERVED_ADMISSION_LABEL.to_owned(),
+    });
+    let admission = AdmissionBinding::new(
+        record.registration_scope.clone(),
+        record.runner_id,
+        record.expected_runner_name.clone(),
+        credential_ref.clone(),
+        ownership,
+    )
+    .map_err(|_| crate::RegistryError::AdmissionCredentialInvalid)?;
+    let local = ExactLocalRunnerBinding::new(
+        record.runner_home.clone(),
+        record.work_root.clone(),
+        record.execution_identity_ref.clone(),
+    )
+    .map_err(|_| crate::RegistryError::OwnershipUnverified)?;
+    let binding = ExactRuntimeBinding {
+        work_root: local.work_root.clone(),
+        execution_identity_ref: local.execution_identity_ref.clone(),
+        admission,
+    };
+    match observe_bound_metadata(&local.runner_home, &binding) {
+        BoundMetadataObservation::Verified => Ok(()),
+        BoundMetadataObservation::MismatchIdentity | BoundMetadataObservation::MismatchWorkRoot => {
+            Err(crate::RegistryError::AdmissionScopeMismatch)
+        }
+        BoundMetadataObservation::Unknown => Err(crate::RegistryError::OwnershipUnverified),
+    }
 }
 
 #[cfg(windows)]
@@ -249,7 +289,7 @@ struct OfficialRunnerMetadata {
 }
 
 #[cfg(windows)]
-fn observe_bound_metadata(
+pub(crate) fn observe_bound_metadata(
     runner_home: &Path,
     binding: &ExactRuntimeBinding,
 ) -> BoundMetadataObservation {

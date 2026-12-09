@@ -19,25 +19,68 @@ enum DesktopAction {
     Doctor,
     Registry,
     Runners,
-    Discover { runner_home: Option<PathBuf> },
-    Inventory { directory: bool },
-    InventoryStatuses { directory: bool },
+    Discover {
+        runner_home: Option<PathBuf>,
+    },
+    Inventory {
+        directory: bool,
+    },
+    InventoryStatuses {
+        directory: bool,
+    },
     RegisteredServiceStatuses,
-    RetryInventorySource { source: InventorySource },
-    Locations { key: String },
-    Enroll { key: String, prepare: bool },
-    Enable { key: String },
-    Disable { key: String },
+    RetryInventorySource {
+        source: InventorySource,
+    },
+    Locations {
+        key: String,
+    },
+    Enroll {
+        key: String,
+        prepare: bool,
+    },
+    Enable {
+        key: String,
+    },
+    Disable {
+        key: String,
+    },
     DisableAll,
-    Reconcile { key: String },
-    Forget { key: String },
-    Mode { mode: UserMode },
-    Zen { zen: ZenOverride },
-    Probe { probe_id: ProbeId, enabled: bool },
-    Preferences { ui_preferences: UiPreferences },
-    StartOnLogin { enabled: bool },
-    IdleThreshold { seconds: u64 },
-    UpdateChecks { enabled: bool },
+    Reconcile {
+        key: String,
+    },
+    Forget {
+        key: String,
+    },
+    ConfigureAdmission {
+        key: String,
+        managed_admission: bool,
+        credential_key: Option<String>,
+        credential_provider: Option<String>,
+        prepare: bool,
+    },
+    Mode {
+        mode: UserMode,
+    },
+    Zen {
+        zen: ZenOverride,
+    },
+    Probe {
+        probe_id: ProbeId,
+        enabled: bool,
+    },
+    Preferences {
+        ui_preferences: UiPreferences,
+    },
+    StartOnLogin {
+        enabled: bool,
+    },
+    IdleThreshold {
+        seconds: u64,
+    },
+    UpdateChecks {
+        enabled: bool,
+    },
     CheckUpdates,
     OpenConfig,
     OpenData,
@@ -45,70 +88,123 @@ enum DesktopAction {
     ExitAfterDrain,
 }
 
-impl From<DesktopAction> for AgentCommand {
-    fn from(action: DesktopAction) -> Self {
-        match action {
-            DesktopAction::Snapshot => Self::GetSnapshot,
-            DesktopAction::Doctor => Self::RunDoctor,
-            DesktopAction::Registry => Self::RunnersList,
-            DesktopAction::Runners => Self::RunnersStatus {
+impl DesktopAction {
+    fn into_agent_command(self) -> Result<AgentCommand, String> {
+        Ok(match self {
+            DesktopAction::Snapshot => AgentCommand::GetSnapshot,
+            DesktopAction::Doctor => AgentCommand::RunDoctor,
+            DesktopAction::Registry => AgentCommand::RunnersList,
+            DesktopAction::Runners => AgentCommand::RunnersStatus {
                 local_runner_key: None,
             },
-            DesktopAction::Discover { runner_home: None } => Self::RunnersDiscover,
+            DesktopAction::Discover { runner_home: None } => AgentCommand::RunnersDiscover,
             DesktopAction::Discover {
                 runner_home: Some(runner_home),
-            } => Self::RunnersDiscoverAt { runner_home },
-            DesktopAction::Inventory { directory } => Self::GetRunnerInventory { directory },
-            DesktopAction::InventoryStatuses { directory } => {
-                Self::GetInventoryStatuses { directory }
+            } => AgentCommand::RunnersDiscoverAt { runner_home },
+            DesktopAction::Inventory { directory } => {
+                AgentCommand::GetRunnerInventory { directory }
             }
-            DesktopAction::RegisteredServiceStatuses => Self::GetRegisteredServiceStatuses,
-            DesktopAction::RetryInventorySource { source } => Self::RetryInventorySource { source },
-            DesktopAction::Locations { key } => Self::RunnersLocations {
+            DesktopAction::InventoryStatuses { directory } => {
+                AgentCommand::GetInventoryStatuses { directory }
+            }
+            DesktopAction::RegisteredServiceStatuses => AgentCommand::GetRegisteredServiceStatuses,
+            DesktopAction::RetryInventorySource { source } => {
+                AgentCommand::RetryInventorySource { source }
+            }
+            DesktopAction::Locations { key } => AgentCommand::RunnersLocations {
                 local_runner_key: key,
             },
-            DesktopAction::Enroll { key, prepare } => Self::RunnersEnrollDisabled {
+            DesktopAction::Enroll { key, prepare } => AgentCommand::RunnersEnrollDisabled {
                 local_runner_key: key,
                 prepare_only: prepare,
             },
-            DesktopAction::Enable { key } => Self::RunnersEnable {
+            DesktopAction::Enable { key } => AgentCommand::RunnersEnable {
                 local_runner_key: key,
                 prepare_only: false,
             },
-            DesktopAction::Disable { key } => Self::RunnersDisable {
+            DesktopAction::Disable { key } => AgentCommand::RunnersDisable {
                 local_runner_key: key,
                 when_idle: true,
                 prepare_only: false,
             },
-            DesktopAction::DisableAll => Self::RunnersDisableAll {
+            DesktopAction::DisableAll => AgentCommand::RunnersDisableAll {
                 when_idle: true,
                 prepare_only: false,
             },
-            DesktopAction::Reconcile { key } => Self::RunnersReconcile {
+            DesktopAction::Reconcile { key } => AgentCommand::RunnersReconcile {
                 local_runner_key: key,
                 prepare_only: false,
             },
-            DesktopAction::Forget { key } => Self::RunnersForget {
+            DesktopAction::Forget { key } => AgentCommand::RunnersForget {
                 local_runner_key: key,
                 prepare_only: false,
             },
-            DesktopAction::Mode { mode } => Self::SetMode { mode },
-            DesktopAction::Zen { zen } => Self::SetZen { zen },
+            DesktopAction::ConfigureAdmission {
+                key,
+                managed_admission,
+                credential_key,
+                credential_provider,
+                prepare,
+            } => {
+                // Reject any Some(_) on disable before trimming — empty/whitespace
+                // must not slip past as "absent".
+                if !managed_admission && (credential_key.is_some() || credential_provider.is_some())
+                {
+                    return Err(
+                        "closing managed admission must not include credential fields".to_owned(),
+                    );
+                }
+                let credential_ref = if managed_admission {
+                    let key_name = credential_key
+                        .as_ref()
+                        .map(|value| value.trim())
+                        .filter(|value| !value.is_empty())
+                        .ok_or_else(|| "managed admission requires a credential key".to_owned())?;
+                    if runnermesh::looks_like_secret_token(key_name) {
+                        return Err(
+                            "credential key looks like a secret token; use a credential manager name".to_owned(),
+                        );
+                    }
+                    let provider = credential_provider.unwrap_or_else(|| {
+                        runnermesh::WINDOWS_CREDENTIAL_MANAGER_PROVIDER.to_owned()
+                    });
+                    Some(
+                        runnermesh::CredentialReference::new(provider, key_name.to_owned())
+                            .map_err(|_| "credential reference is invalid".to_owned())?,
+                    )
+                } else {
+                    None
+                };
+                AgentCommand::RunnersConfigureAdmission {
+                    local_runner_key: key,
+                    managed_admission,
+                    credential_ref,
+                    prepare_only: prepare,
+                }
+            }
+            DesktopAction::Mode { mode } => AgentCommand::SetMode { mode },
+            DesktopAction::Zen { zen } => AgentCommand::SetZen { zen },
             DesktopAction::Probe { probe_id, enabled } => {
-                Self::SetProbeEnabled { probe_id, enabled }
+                AgentCommand::SetProbeEnabled { probe_id, enabled }
             }
             DesktopAction::Preferences { ui_preferences } => {
-                Self::SetUiPreferences { ui_preferences }
+                AgentCommand::SetUiPreferences { ui_preferences }
             }
-            DesktopAction::StartOnLogin { enabled } => Self::SetStartOnLoginPreference { enabled },
-            DesktopAction::IdleThreshold { seconds } => Self::SetAutoIdleThreshold { seconds },
-            DesktopAction::UpdateChecks { enabled } => Self::SetUpdateChecksEnabled { enabled },
-            DesktopAction::CheckUpdates => Self::CheckForUpdates,
-            DesktopAction::OpenConfig => Self::OpenConfig,
-            DesktopAction::OpenData => Self::OpenDataDirectory,
-            DesktopAction::OpenLogs => Self::OpenLogs,
-            DesktopAction::ExitAfterDrain => Self::ExitAfterDrain,
-        }
+            DesktopAction::StartOnLogin { enabled } => {
+                AgentCommand::SetStartOnLoginPreference { enabled }
+            }
+            DesktopAction::IdleThreshold { seconds } => {
+                AgentCommand::SetAutoIdleThreshold { seconds }
+            }
+            DesktopAction::UpdateChecks { enabled } => {
+                AgentCommand::SetUpdateChecksEnabled { enabled }
+            }
+            DesktopAction::CheckUpdates => AgentCommand::CheckForUpdates,
+            DesktopAction::OpenConfig => AgentCommand::OpenConfig,
+            DesktopAction::OpenData => AgentCommand::OpenDataDirectory,
+            DesktopAction::OpenLogs => AgentCommand::OpenLogs,
+            DesktopAction::ExitAfterDrain => AgentCommand::ExitAfterDrain,
+        })
     }
 }
 
@@ -257,7 +353,11 @@ async fn agent(
         } else {
             3
         };
-        request_agent(&endpoint, action.into(), Duration::from_secs(timeout))
+        request_agent(
+            &endpoint,
+            action.into_agent_command()?,
+            Duration::from_secs(timeout),
+        )
     })
     .await
     .map_err(|error| error.to_string())?
@@ -379,7 +479,7 @@ fn main() {
 
 #[cfg(test)]
 mod tray_ownership_tests {
-    use super::should_create_desktop_tray;
+    use super::{should_create_desktop_tray, DesktopAction};
 
     #[test]
     fn desktop_only_creates_tray_when_marker_active_or_sandbox() {
@@ -387,6 +487,70 @@ mod tray_ownership_tests {
         assert!(should_create_desktop_tray(false, true));
         assert!(should_create_desktop_tray(true, false));
         assert!(should_create_desktop_tray(true, true));
+    }
+
+    #[test]
+    fn configure_admission_rejects_provider_only_disable_before_ipc() {
+        let err = DesktopAction::ConfigureAdmission {
+            key: "runner-a".to_owned(),
+            managed_admission: false,
+            credential_key: None,
+            credential_provider: Some("windows-credential-manager".to_owned()),
+            prepare: false,
+        }
+        .into_agent_command()
+        .expect_err("provider-only disable must fail closed");
+        assert!(err.contains("credential"));
+    }
+
+    #[test]
+    fn configure_admission_rejects_empty_and_whitespace_credential_on_disable() {
+        let empty = DesktopAction::ConfigureAdmission {
+            key: "runner-a".to_owned(),
+            managed_admission: false,
+            credential_key: Some(String::new()),
+            credential_provider: None,
+            prepare: false,
+        }
+        .into_agent_command()
+        .expect_err("empty credential_key on disable must fail before trim");
+        assert!(empty.contains("credential"));
+
+        let whitespace = DesktopAction::ConfigureAdmission {
+            key: "runner-a".to_owned(),
+            managed_admission: false,
+            credential_key: Some("   ".to_owned()),
+            credential_provider: None,
+            prepare: false,
+        }
+        .into_agent_command()
+        .expect_err("whitespace credential_key on disable must fail before trim");
+        assert!(whitespace.contains("credential"));
+
+        let empty_provider = DesktopAction::ConfigureAdmission {
+            key: "runner-a".to_owned(),
+            managed_admission: false,
+            credential_key: None,
+            credential_provider: Some(String::new()),
+            prepare: false,
+        }
+        .into_agent_command()
+        .expect_err("empty credential_provider on disable must fail before trim");
+        assert!(empty_provider.contains("credential"));
+    }
+
+    #[test]
+    fn configure_admission_rejects_pat_shaped_enable_key_before_ipc() {
+        let err = DesktopAction::ConfigureAdmission {
+            key: "runner-a".to_owned(),
+            managed_admission: true,
+            credential_key: Some(["ghp", "example_key"].join("_")),
+            credential_provider: Some("windows-credential-manager".to_owned()),
+            prepare: false,
+        }
+        .into_agent_command()
+        .expect_err("PAT-shaped enable key must fail before Agent IPC");
+        assert!(err.contains("secret token") || err.contains("credential"));
     }
 
     #[cfg(windows)]

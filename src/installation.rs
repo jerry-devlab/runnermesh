@@ -3803,10 +3803,10 @@ mod tests {
             Err(InstallError::DesktopNotInstalled)
         );
 
-        assert!(!install.install("0.2.0-rc.3", &paired).unwrap().activated);
+        assert!(!install.install("0.2.0-rc.4", &paired).unwrap().activated);
         assert!(!install.stable_desktop_entry().exists());
 
-        install.select_active("0.2.0-rc.3").unwrap();
+        install.select_active("0.2.0-rc.4").unwrap();
         assert_eq!(
             fs::read(install.stable_desktop_entry()).unwrap(),
             b"desktop-rc3"
@@ -3816,7 +3816,7 @@ mod tests {
             Some(
                 install
                     .versions_dir()
-                    .join("0.2.0-rc.3")
+                    .join("0.2.0-rc.4")
                     .join("runnermesh-desktop.exe")
             )
         );
@@ -3846,7 +3846,7 @@ mod tests {
 
         // Switch back to paired, enable tray, then uninstall cleanly removing
         // owned Desktop binary + marker while preserving unrelated file.
-        install.select_active("0.2.0-rc.3").unwrap();
+        install.select_active("0.2.0-rc.4").unwrap();
         assert!(install.enable_desktop_tray().unwrap());
         let startup = SandboxAutostartBackend::new(base.join("autostart.json"));
         let receipt = install.uninstall(&startup).unwrap();
@@ -3864,8 +3864,8 @@ mod tests {
         let legacy = payload(&base, "rc2");
         let paired = paired_payload(&base, "rc3");
         install.install("0.2.0-rc.2", &legacy).unwrap();
-        install.install("0.2.0-rc.3", &paired).unwrap();
-        install.select_active("0.2.0-rc.3").unwrap();
+        install.install("0.2.0-rc.4", &paired).unwrap();
+        install.select_active("0.2.0-rc.4").unwrap();
 
         // Tampered bin/runnermesh-desktop.exe fails verification & rollback.
         fs::write(install.stable_desktop_entry(), b"foreign-desktop").unwrap();
@@ -3916,12 +3916,12 @@ mod tests {
             .install("0.2.0-rc.2", &payload(&base, "rc2"))
             .unwrap();
         install
-            .install("0.2.0-rc.3", &paired_payload(&base, "rc3"))
+            .install("0.2.0-rc.4", &paired_payload(&base, "rc3"))
             .unwrap();
 
         let previous = install.state().unwrap();
         let mut desired = previous.clone();
-        desired.active_version = Some("0.2.0-rc.3".to_owned());
+        desired.active_version = Some("0.2.0-rc.4".to_owned());
         let tx = InstallationTransaction {
             schema_version: INSTALL_TRANSACTION_SCHEMA_VERSION,
             previous: previous.clone(),
@@ -3938,7 +3938,7 @@ mod tests {
         assert!(install.reconcile_pending_transaction().unwrap());
         assert_eq!(
             install.state().unwrap().active_version.as_deref(),
-            Some("0.2.0-rc.3")
+            Some("0.2.0-rc.4")
         );
         assert_eq!(
             fs::read(install.stable_desktop_entry()).unwrap(),
@@ -3990,7 +3990,7 @@ mod tests {
                 .open(install.stable_agent_entry())
                 .unwrap()
         };
-        let receipt = install.install("0.2.0-rc.3", &rc3).unwrap();
+        let receipt = install.install("0.2.0-rc.4", &rc3).unwrap();
         assert!(!receipt.activated);
         assert!(!install.stable_desktop_entry().exists());
         assert_eq!(
@@ -4001,7 +4001,7 @@ mod tests {
         drop(_locked_live_agent);
 
         // Handle-bound Desktop deletion refuses foreign digest without deleting.
-        install.select_active("0.2.0-rc.3").unwrap();
+        install.select_active("0.2.0-rc.4").unwrap();
         let desktop_path = install.stable_desktop_entry();
         fs::write(&desktop_path, b"foreign-replacement").unwrap();
         let expected_owned_digest = sha256_bytes(b"desktop-rc3");
@@ -4022,7 +4022,7 @@ mod tests {
         let base = root("paired-autostart");
         let install = Installation::new(base.join("installed"));
         install
-            .install("0.2.0-rc.3", &paired_payload(&base, "rc3"))
+            .install("0.2.0-rc.4", &paired_payload(&base, "rc3"))
             .unwrap();
         let backend = SandboxAutostartBackend::new(base.join("startup.json"));
 
@@ -4069,7 +4069,7 @@ mod tests {
         let base = root("windows-paired-startup");
         let install = Installation::new(base.join("installed"));
         install
-            .install("0.2.0-rc.3", &paired_payload(&base, "rc3"))
+            .install("0.2.0-rc.4", &paired_payload(&base, "rc3"))
             .unwrap();
         install.enable_desktop_tray().unwrap();
         let startup = base.join("Startup");
@@ -4111,14 +4111,14 @@ mod tests {
             .install("0.2.0-rc.2", &payload(&base, "rc2"))
             .unwrap();
         install
-            .install("0.2.0-rc.3", &paired_payload(&base, "rc3"))
+            .install("0.2.0-rc.4", &paired_payload(&base, "rc3"))
             .unwrap();
         let live_agent_before = fs::read(install.stable_agent_entry()).unwrap();
 
         // Simulate an interrupted activation transaction from rc.2 -> rc.3.
         let previous = install.state().unwrap();
         let mut desired = previous.clone();
-        desired.active_version = Some("0.2.0-rc.3".to_owned());
+        desired.active_version = Some("0.2.0-rc.4".to_owned());
         let pending = InstallationTransaction {
             schema_version: INSTALL_TRANSACTION_SCHEMA_VERSION,
             previous,
@@ -4188,7 +4188,7 @@ mod tests {
         let base = root("converge-read-err");
         let install = Installation::new(base.join("installed"));
         install
-            .install("0.2.0-rc.3", &paired_payload(&base, "rc3"))
+            .install("0.2.0-rc.4", &paired_payload(&base, "rc3"))
             .unwrap();
 
         let fail_agent = FailingReadBackend {

@@ -71,6 +71,9 @@ pub struct RunnerRecordView {
     /// Separated observation facets for Desktop/CLI/tray consumers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observation: Option<RunnerObservationEvidence>,
+    /// Opaque credential key name only — never secret material.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_ref_key: Option<String>,
 }
 
 fn default_presentation_status() -> RunnerPresentationStatus {
@@ -98,6 +101,10 @@ impl From<&RunnerRecord> for RunnerRecordView {
             item_applied: None,
             item_reason_code: None,
             observation: None,
+            credential_ref_key: record
+                .credential_ref
+                .as_ref()
+                .map(|reference| reference.key.clone()),
         }
     }
 }

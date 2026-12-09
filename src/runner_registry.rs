@@ -178,6 +178,12 @@ pub enum RegistryError {
     SameScopeManagedAdmissionCollision,
     NotEnrollmentEligible,
     ProcessEvidenceIncomplete,
+    AdmissionCredentialMissing,
+    AdmissionCredentialInvalid,
+    AdmissionScopeMismatch,
+    AdmissionWithdrawalPending,
+    AdmissionProbeUnavailable,
+    OwnershipUnverified,
     NotFound,
     Forgotten,
 }
@@ -207,6 +213,24 @@ impl fmt::Display for RegistryError {
             }
             Self::ProcessEvidenceIncomplete => {
                 formatter.write_str("process observation evidence is incomplete or unavailable")
+            }
+            Self::AdmissionCredentialMissing => {
+                formatter.write_str("managed admission credential reference is missing")
+            }
+            Self::AdmissionCredentialInvalid => {
+                formatter.write_str("managed admission credential reference is invalid")
+            }
+            Self::AdmissionScopeMismatch => {
+                formatter.write_str("managed admission remote runner identity or scope mismatched")
+            }
+            Self::AdmissionWithdrawalPending => {
+                formatter.write_str("managed admission withdrawal is still pending")
+            }
+            Self::AdmissionProbeUnavailable => {
+                formatter.write_str("managed admission remote probe is unavailable")
+            }
+            Self::OwnershipUnverified => {
+                formatter.write_str("local runner ownership evidence is unverified")
             }
             Self::NotFound => formatter.write_str("runner record not found"),
             Self::Forgotten => formatter.write_str("runner record is forgotten"),
@@ -543,6 +567,74 @@ impl RunnerRegistryEditor {
             .ok_or(RegistryError::NotFound)
     }
 
+    /// Structurally updates managed-admission intent on an enrolled record.
+    ///
+    /// Live credential / GitHub / local-evidence probes belong to the Agent
+    /// configure path; this method never reads secrets or contacts GitHub.
+    pub fn configure_managed_admission(
+        &mut self,
+        local_runner_key: &str,
+        managed_admission: bool,
+        credential_ref: Option<CredentialReference>,
+    ) -> Result<&RunnerRecord, RegistryError> {
+        {
+            let record = self
+                .registry
+                .get(local_runner_key)
+                .ok_or(RegistryError::NotFound)?;
+            if record.enrollment_state != EnrollmentState::Enrolled {
+                return Err(RegistryError::Forgotten);
+            }
+            if !record.is_valid() {
+                return Err(RegistryError::InvalidRecord("record failed validation"));
+            }
+        }
+
+        if !managed_admission && credential_ref.is_some() {
+            return Err(RegistryError::AdmissionCredentialInvalid);
+        }
+
+        if managed_admission {
+            let Some(reference) = credential_ref.as_ref() else {
+                return Err(RegistryError::AdmissionCredentialMissing);
+            };
+            if !reference.is_valid()
+                || reference.provider != crate::WINDOWS_CREDENTIAL_MANAGER_PROVIDER
+                || crate::looks_like_secret_token(&reference.key)
+            {
+                return Err(RegistryError::AdmissionCredentialInvalid);
+            }
+            let scope = self
+                .registry
+                .get(local_runner_key)
+                .ok_or(RegistryError::NotFound)?
+                .registration_scope
+                .clone();
+            if self.registry.active_records().any(|existing| {
+                existing.local_runner_key != local_runner_key
+                    && existing.managed_admission
+                    && existing.registration_scope.same_scope_as(&scope)
+            }) {
+                return Err(RegistryError::SameScopeManagedAdmissionCollision);
+            }
+        }
+
+        let record = self
+            .registry
+            .get_mut(local_runner_key)
+            .ok_or(RegistryError::NotFound)?;
+        if managed_admission {
+            record.credential_ref = credential_ref;
+            record.managed_admission = true;
+        } else {
+            record.managed_admission = false;
+        }
+        validate_registry(&self.registry)?;
+        self.registry
+            .get(local_runner_key)
+            .ok_or(RegistryError::NotFound)
+    }
+
     fn insert_record(&mut self, record: RunnerRecord) -> Result<(), RegistryError> {
         if !record.is_valid() {
             return Err(RegistryError::InvalidRecord("record failed validation"));
@@ -567,7 +659,9 @@ impl RunnerRegistryEditor {
             return Err(RegistryError::DuplicateWorkRoot);
         }
         if self.registry.active_records().any(|existing| {
-            existing.registration_scope == record.registration_scope
+            existing
+                .registration_scope
+                .same_scope_as(&record.registration_scope)
                 && existing.runner_id == record.runner_id
         }) {
             return Err(RegistryError::DuplicateServerIdentity);
@@ -575,7 +669,9 @@ impl RunnerRegistryEditor {
         if record.managed_admission
             && self.registry.active_records().any(|existing| {
                 existing.managed_admission
-                    && existing.registration_scope == record.registration_scope
+                    && existing
+                        .registration_scope
+                        .same_scope_as(&record.registration_scope)
             })
         {
             return Err(RegistryError::SameScopeManagedAdmissionCollision);
@@ -607,12 +703,14 @@ fn validate_registry(registry: &RunnerRegistry) -> Result<(), RegistryError> {
             if normalize_path_key(&r2.work_root) == work1 {
                 return Err(RegistryError::DuplicateWorkRoot);
             }
-            if r1.registration_scope == r2.registration_scope && r1.runner_id == r2.runner_id {
+            if r1.registration_scope.same_scope_as(&r2.registration_scope)
+                && r1.runner_id == r2.runner_id
+            {
                 return Err(RegistryError::DuplicateServerIdentity);
             }
             if r1.managed_admission
                 && r2.managed_admission
-                && r1.registration_scope == r2.registration_scope
+                && r1.registration_scope.same_scope_as(&r2.registration_scope)
             {
                 return Err(RegistryError::SameScopeManagedAdmissionCollision);
             }
@@ -1137,5 +1235,143 @@ mod tests {
         let failed = missing.save(editor.registry());
         assert!(matches!(failed, Err(RegistryError::Io(_))));
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn configure_managed_admission_enable_disable_and_collision() {
+        let mut editor = RunnerRegistryEditor::empty();
+        editor
+            .enroll_from_discovery(
+                &discovered(
+                    "key-a",
+                    scope_a(),
+                    1,
+                    r"C:\fixture\runners\a",
+                    RunnerBackendKind::UserSession,
+                    None,
+                ),
+                None,
+                false,
+            )
+            .unwrap();
+        editor
+            .enroll_from_discovery(
+                &discovered(
+                    "key-b",
+                    scope_b(),
+                    2,
+                    r"C:\fixture\runners\b",
+                    RunnerBackendKind::UserSession,
+                    None,
+                ),
+                None,
+                false,
+            )
+            .unwrap();
+
+        let cred =
+            CredentialReference::new("windows-credential-manager", "fixture-reference").unwrap();
+        editor
+            .configure_managed_admission("key-a", true, Some(cred.clone()))
+            .unwrap();
+        let a = editor.registry().get("key-a").unwrap();
+        assert!(a.managed_admission);
+        assert_eq!(a.credential_ref.as_ref().unwrap().key, "fixture-reference");
+        assert!(!editor.registry().get("key-b").unwrap().managed_admission);
+
+        editor
+            .configure_managed_admission("key-b", true, Some(cred.clone()))
+            .unwrap();
+        assert!(editor.registry().get("key-b").unwrap().managed_admission);
+
+        editor
+            .enroll_from_discovery(
+                &discovered(
+                    "key-c",
+                    scope_a(),
+                    3,
+                    r"C:\fixture\runners\c",
+                    RunnerBackendKind::UserSession,
+                    None,
+                ),
+                None,
+                false,
+            )
+            .unwrap();
+        let same_scope = editor.configure_managed_admission("key-c", true, Some(cred));
+        assert!(matches!(
+            same_scope,
+            Err(RegistryError::SameScopeManagedAdmissionCollision)
+        ));
+
+        editor
+            .configure_managed_admission("key-a", false, None)
+            .unwrap();
+        assert!(!editor.registry().get("key-a").unwrap().managed_admission);
+        assert!(editor
+            .registry()
+            .get("key-a")
+            .unwrap()
+            .credential_ref
+            .is_some());
+
+        let reject_cred = editor.configure_managed_admission(
+            "key-a",
+            false,
+            Some(CredentialReference::new("windows-credential-manager", "other-ref").unwrap()),
+        );
+        assert!(matches!(
+            reject_cred,
+            Err(RegistryError::AdmissionCredentialInvalid)
+        ));
+    }
+
+    #[test]
+    fn configure_managed_admission_case_insensitive_scope_collision() {
+        let mut editor = RunnerRegistryEditor::empty();
+        editor
+            .enroll_from_discovery(
+                &discovered(
+                    "key-mixed-a",
+                    RegistrationScope::Repository {
+                        owner: "Owner".to_owned(),
+                        repository: "Repo".to_owned(),
+                    },
+                    11,
+                    r"C:\fixture\runners\mixed-a",
+                    RunnerBackendKind::UserSession,
+                    None,
+                ),
+                None,
+                false,
+            )
+            .unwrap();
+        editor
+            .enroll_from_discovery(
+                &discovered(
+                    "key-mixed-b",
+                    RegistrationScope::Repository {
+                        owner: "owner".to_owned(),
+                        repository: "repo".to_owned(),
+                    },
+                    12,
+                    r"C:\fixture\runners\mixed-b",
+                    RunnerBackendKind::UserSession,
+                    None,
+                ),
+                None,
+                false,
+            )
+            .unwrap();
+        let cred =
+            CredentialReference::new("windows-credential-manager", "fixture-reference").unwrap();
+        editor
+            .configure_managed_admission("key-mixed-a", true, Some(cred.clone()))
+            .unwrap();
+        let collision = editor.configure_managed_admission("key-mixed-b", true, Some(cred));
+        assert!(matches!(
+            collision,
+            Err(RegistryError::SameScopeManagedAdmissionCollision)
+        ));
     }
 }

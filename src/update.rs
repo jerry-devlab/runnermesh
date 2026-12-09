@@ -1202,13 +1202,13 @@ mod tests {
         fs::write(paired.join("runnermesh-desktop.exe"), b"desktop-rc3").unwrap();
 
         install.install("0.2.0-rc.2", &legacy).unwrap();
-        install.install("0.2.0-rc.3", &paired).unwrap();
+        install.install("0.2.0-rc.4", &paired).unwrap();
         let coordinator = UpdateCoordinator::new(install.clone());
 
         // Unknown safe point fails closed without modifying active slot.
         assert_eq!(
             coordinator.activate_installed_slot(
-                "0.2.0-rc.3",
+                "0.2.0-rc.4",
                 SafePointObservation::Unknown,
                 HealthObservation::Healthy,
             ),
@@ -1222,7 +1222,7 @@ mod tests {
         // Active bound work defers durably without switching.
         let deferred = coordinator
             .activate_installed_slot(
-                "0.2.0-rc.3",
+                "0.2.0-rc.4",
                 SafePointObservation::ActiveBoundWork,
                 HealthObservation::Healthy,
             )
@@ -1237,13 +1237,13 @@ mod tests {
         // Once idle, resumes the deferred transaction and installs bin/runnermesh-desktop.exe.
         let committed = coordinator
             .activate_installed_slot(
-                "0.2.0-rc.3",
+                "0.2.0-rc.4",
                 SafePointObservation::Idle,
                 HealthObservation::Healthy,
             )
             .unwrap();
         assert_eq!(committed.outcome, UpdateOutcome::Committed);
-        assert_eq!(committed.active_version, "0.2.0-rc.3");
+        assert_eq!(committed.active_version, "0.2.0-rc.4");
         assert_eq!(committed.transaction_id, deferred.transaction_id);
         assert_eq!(
             fs::read(install.stable_desktop_entry()).unwrap(),
@@ -1269,7 +1269,7 @@ mod tests {
         // Forward activate again, then explicit rollback to already-installed legacy slot.
         let forward = coordinator
             .activate_installed_slot(
-                "0.2.0-rc.3",
+                "0.2.0-rc.4",
                 SafePointObservation::Idle,
                 HealthObservation::Healthy,
             )

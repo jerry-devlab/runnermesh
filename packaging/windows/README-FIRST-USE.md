@@ -1,13 +1,13 @@
-# RunnerMesh Desktop `0.2.0-rc.3` (Windows x64 Preview) — First Use Guide / 首次使用指南
+# RunnerMesh Desktop `0.2.0-rc.4` (Windows x64 Preview) — First Use Guide / 首次使用指南
 
 ## English
 
 ### Included files
 
-- `runnermesh-0.2.0-rc.3-windows-x64.zip` — Verified paired runtime archive (`runnermesh.exe`, `runnermesh-agent.exe`, `runnermesh-agent.manifest`, `runnermesh-desktop.exe`, `PACKAGE-MANIFEST.json`, `SHA256SUMS`).
+- `runnermesh-0.2.0-rc.4-windows-x64.zip` — Verified paired runtime archive (`runnermesh.exe`, `runnermesh-agent.exe`, `runnermesh-agent.manifest`, `runnermesh-desktop.exe`, `PACKAGE-MANIFEST.json`, `SHA256SUMS`).
 - `runnermesh-package.exe` — Same-build immutable operator helper (performs verified install, safe activation/rollback, desktop-tray ownership, current-user startup, and owned uninstall).
-- `SHA256SUMS` — Exact SHA-256 digests for `runnermesh-package.exe` and `runnermesh-0.2.0-rc.3-windows-x64.zip`.
-- `runnermesh-0.2.0-rc.3-windows-x64.provenance.json` — Release identity (`version`, exact 40-character `commit`, `channel`, `target`) and archive/helper hashes.
+- `SHA256SUMS` — Exact SHA-256 digests for `runnermesh-package.exe` and `runnermesh-0.2.0-rc.4-windows-x64.zip`.
+- `runnermesh-0.2.0-rc.4-windows-x64.provenance.json` — Release identity (`version`, exact 40-character `commit`, `channel`, `target`) and archive/helper hashes.
 - `Install.cmd` — Thin standard-user install/upgrade wrapper.
 - `Uninstall.cmd` — Thin standard-user graceful drain and uninstall wrapper.
 - `Launch-Desktop.cmd` — Thin launcher for the installed stable `%LOCALAPPDATA%\RunnerMesh\bin\runnermesh-desktop.exe`.
@@ -20,7 +20,7 @@
 
 ### Unsigned preview & SmartScreen notice
 
-The preview binaries in `0.2.0-rc.3` are **not code-signed**. Windows Defender SmartScreen may display an unrecognized-publisher warning before execution. Always verify `SHA256SUMS` and `runnermesh-0.2.0-rc.3-windows-x64.provenance.json` against the official GitHub Release before running any binary.
+The preview binaries in `0.2.0-rc.4` are **not code-signed**. Windows Defender SmartScreen may display an unrecognized-publisher warning before execution. Always verify `SHA256SUMS` and `runnermesh-0.2.0-rc.4-windows-x64.provenance.json` against the official GitHub Release before running any binary.
 
 ### Install or upgrade from `v0.2.0-rc.2`
 
@@ -28,7 +28,7 @@ The preview binaries in `0.2.0-rc.3` are **not code-signed**. Windows Defender S
 2. Run `Install.cmd` as a standard user (no elevation).
    - Default install root: `%LOCALAPPDATA%\RunnerMesh` (or pass an explicit absolute path: `Install.cmd "<install-root>"`).
    - Pass `--no-autostart` to skip current-user Startup registration.
-   - `Install.cmd` verifies `SHA256SUMS`, checks WebView2 Runtime availability, installs `0.2.0-rc.3` into `versions\0.2.0-rc.3`, safely activates it (deferring automatically if an active Runner job is running — never force-killing Workers), enables owned `state\agent\desktop-tray.enabled`, and configures current-user Startup for stable `bin\runnermesh-agent.exe` and `bin\runnermesh-desktop.exe --start-in-tray`.
+   - `Install.cmd` verifies `SHA256SUMS`, checks WebView2 Runtime availability, installs `0.2.0-rc.4` into `versions\0.2.0-rc.4`, safely activates it (deferring automatically if an active Runner job is running — never force-killing Workers), enables owned `state\agent\desktop-tray.enabled`, and configures current-user Startup for stable `bin\runnermesh-agent.exe` and `bin\runnermesh-desktop.exe --start-in-tray`.
    - When upgrading from `v0.2.0-rc.2`, your previous `versions\0.2.0-rc.2` slot, config, registry, and cache are preserved.
 3. Start the installed Agent (`"%LOCALAPPDATA%\RunnerMesh\bin\runnermesh-agent.exe"`) and run `Launch-Desktop.cmd`.
 
@@ -65,14 +65,21 @@ Close RunnerMesh Desktop from its tray menu, then run `Uninstall.cmd` (or `Unins
 
 ---
 
+
+### Managed admission (preview)
+
+- CLI: `runnermesh runners configure-admission <key> --managed-admission on|off [--credential-key <opaque-key>]`
+- Desktop: Runner detail card can attach/detach managed admission using an opaque Windows Credential Manager key name only (never paste a PAT).
+- Ordinary `runners enroll` / Desktop Enroll never auto-authorizes live admission.
+
 ## 中文
 
 ### 包含文件
 
-- `runnermesh-0.2.0-rc.3-windows-x64.zip` — 已校验的配对运行时压缩包（包含 `runnermesh.exe`、`runnermesh-agent.exe`、`runnermesh-agent.manifest`、`runnermesh-desktop.exe`、`PACKAGE-MANIFEST.json`、`SHA256SUMS`）。
+- `runnermesh-0.2.0-rc.4-windows-x64.zip` — 已校验的配对运行时压缩包（包含 `runnermesh.exe`、`runnermesh-agent.exe`、`runnermesh-agent.manifest`、`runnermesh-desktop.exe`、`PACKAGE-MANIFEST.json`、`SHA256SUMS`）。
 - `runnermesh-package.exe` — 同一次构建生成的不可变操作辅助工具（负责校验安装、安全激活/回滚、托盘标记管理、当前用户开机启动与受控卸载）。
-- `SHA256SUMS` — `runnermesh-package.exe` 与 `runnermesh-0.2.0-rc.3-windows-x64.zip` 的精确 SHA-256 校验值。
-- `runnermesh-0.2.0-rc.3-windows-x64.provenance.json` — 构建来源元数据（版本、40 位完整提交哈希、通道、目标平台与校验值）。
+- `SHA256SUMS` — `runnermesh-package.exe` 与 `runnermesh-0.2.0-rc.4-windows-x64.zip` 的精确 SHA-256 校验值。
+- `runnermesh-0.2.0-rc.4-windows-x64.provenance.json` — 构建来源元数据（版本、40 位完整提交哈希、通道、目标平台与校验值）。
 - `Install.cmd` — 标准用户安装/升级薄脚本。
 - `Uninstall.cmd` — 标准用户平滑排空并卸载的薄脚本。
 - `Launch-Desktop.cmd` — 启动已安装的稳定入口 `%LOCALAPPDATA%\RunnerMesh\bin\runnermesh-desktop.exe`。
@@ -85,7 +92,7 @@ Close RunnerMesh Desktop from its tray menu, then run `Uninstall.cmd` (or `Unins
 
 ### 未签名预览版与 SmartScreen 说明
 
-`0.2.0-rc.3` 预览版二进制文件**尚未进行代码签名**，Windows Defender SmartScreen 可能会弹出未知发布者提示。请务必在运行前对照官方 GitHub Release 核对 `SHA256SUMS` 与 `runnermesh-0.2.0-rc.3-windows-x64.provenance.json`。
+`0.2.0-rc.4` 预览版二进制文件**尚未进行代码签名**，Windows Defender SmartScreen 可能会弹出未知发布者提示。请务必在运行前对照官方 GitHub Release 核对 `SHA256SUMS` 与 `runnermesh-0.2.0-rc.4-windows-x64.provenance.json`。
 
 ### 安装或从 `v0.2.0-rc.2` 升级
 
@@ -93,7 +100,7 @@ Close RunnerMesh Desktop from its tray menu, then run `Uninstall.cmd` (or `Unins
 2. 以普通用户身份运行 `Install.cmd`（无需管理员权限）：
    - 默认安装目录为 `%LOCALAPPDATA%\RunnerMesh`（也可传入绝对路径：`Install.cmd "<install-root>"`）。
    - 如需跳过开机自启，可附带 `--no-autostart`。
-   - 脚本会先校验 `SHA256SUMS` 并检测 WebView2 Runtime，随后委托 `runnermesh-package.exe` 安装 `versions\0.2.0-rc.3`、安全激活（若存在运行中的 Runner 任务会自动延期，绝不强杀 Worker）、写入 `state\agent\desktop-tray.enabled`，并配置当前用户开机启动稳定入口 `bin\runnermesh-agent.exe` 与 `bin\runnermesh-desktop.exe --start-in-tray`。
+   - 脚本会先校验 `SHA256SUMS` 并检测 WebView2 Runtime，随后委托 `runnermesh-package.exe` 安装 `versions\0.2.0-rc.4`、安全激活（若存在运行中的 Runner 任务会自动延期，绝不强杀 Worker）、写入 `state\agent\desktop-tray.enabled`，并配置当前用户开机启动稳定入口 `bin\runnermesh-agent.exe` 与 `bin\runnermesh-desktop.exe --start-in-tray`。
    - 从 `v0.2.0-rc.2` 升级时，原有的 `versions\0.2.0-rc.2` 槽位、配置、注册表和缓存都会完整保留。
 3. 启动已安装的 Agent（`"%LOCALAPPDATA%\RunnerMesh\bin\runnermesh-agent.exe"`），并运行 `Launch-Desktop.cmd`。
 
@@ -127,3 +134,9 @@ Close RunnerMesh Desktop from its tray menu, then run `Uninstall.cmd` (or `Unins
 ### 预览版范围边界
 
 - 本版本为面向技术用户的预览版；不包含自动更新器、MSI/NSIS 安装包、离线 WebView2 捆绑、跨控制器交接（D1 延后）以及 CPU/RAM 硬性限额。
+
+### 受管准入（预览）
+
+- CLI：`runnermesh runners configure-admission <key> --managed-admission on|off [--credential-key <opaque-key>]`
+- Desktop：在 Runner 详情中仅填写 Windows 凭据管理器键名以启用/关闭受管准入（切勿粘贴 PAT）。
+- 普通 `runners enroll` / Desktop 接管不会自动授权线上准入。

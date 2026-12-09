@@ -136,6 +136,8 @@ mod fixture {
                         lifecycle,
                         ownership_verified: true,
                         worker_present: lifecycle == DiscoveredLifecycle::Busy,
+                        remote_busy: None,
+                        process_evidence_complete: true,
                         selector_present: Some(entry.selector),
                         selector_observation_unknown: false,
                         legacy_generic_label_routing: false,
@@ -159,8 +161,13 @@ mod fixture {
             }
         }
 
-        fn withdraw_selector(&self, scope: &RegistrationScope, id: u64) -> Result<bool, String> {
+        fn withdraw_selector(
+            &self,
+            scope: &RegistrationScope,
+            id: u64,
+        ) -> Result<(bool, Option<bool>), String> {
             self.set_selector(scope, id, false)
+                .map(|verified| (verified, None))
         }
 
         fn advertise_selector(&self, scope: &RegistrationScope, id: u64) -> Result<bool, String> {

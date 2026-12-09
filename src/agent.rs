@@ -16,16 +16,37 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     decide_admission, handle_runners_command, AdmissionControlSnapshot, AdmissionDecision,
-    AgentCommand, AgentHealth, AgentResponse, AgentSnapshot, BuildProvenance,
-    DesiredAdmissionState, DiscoveredLifecycle, DiscoveryReport, DoctorCheck, DoctorReport,
-    DoctorStatus, ExecutionIdentityEvidence, GlobalPolicyInputs, HardSafetyState, LinkKind,
-    LinkSnapshot, LinkState, MemoryRegistryStore, MultiRunnerReconcileReport, OwnershipEvidence,
-    PerRunnerAchieved, PerRunnerDesired, PerRunnerObservation, PerRunnerPlan, PrivilegedScmAction,
-    PrivilegedScmHelper, PrivilegedScmReport, PrivilegedScmRequest, ProbeId, ProbeRuntimeState,
-    ProbeSnapshot, ReasonCode, RegistryBackendBinding, RegistryError, RegistryStore, RunnerPhase,
-    RunnerPresentationStatus, RunnerRecord, RunnerRegistry, RunnerRegistryEditor,
+    AdmissionLifecycleState, AdmissionSelectorState, AgentCommand, AgentHealth, AgentResponse,
+    AgentSnapshot, BuildProvenance, DesiredAdmissionState, DiscoveredLifecycle, DiscoveryReport,
+    DoctorCheck, DoctorReport, DoctorStatus, ExactRunnerIdentityState, ExecutionIdentityEvidence,
+    GlobalPolicyInputs, HardSafetyState, LinkKind, LinkSnapshot, LinkState, MemoryRegistryStore,
+    MultiRunnerReconcileReport, OwnershipEvidence, PerRunnerAchieved, PerRunnerDesired,
+    PerRunnerObservation, PerRunnerPlan, PrivilegedScmAction, PrivilegedScmHelper,
+    PrivilegedScmReport, PrivilegedScmRequest, ProbeId, ProbeRuntimeState, ProbeSnapshot,
+    ReasonCode, RegistryBackendBinding, RegistryError, RegistryStore, ReservedLabelOwnershipState,
+    RunnerPhase, RunnerPresentationStatus, RunnerRecord, RunnerRegistry, RunnerRegistryEditor,
     ScmControlBackend, SystemPreferences, UiPreferences, UserMode, ZenOverride,
 };
+
+/// Post-dispatch effective state for one active managed-admission runner.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ManagedRunnerEffectiveState {
+    desired_enabled: bool,
+    desired: PerRunnerDesired,
+    worker_busy: bool,
+    selector_present: Option<bool>,
+    selector_unknown: bool,
+    observation_complete: bool,
+    refused_or_failed: bool,
+    ownership_verified: bool,
+}
+
+/// Summary of one multi-runner observe/dispatch cycle used for aggregate snapshot truth.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct MultiRunnerDispatchSummary {
+    pub reports: Vec<PrivilegedScmReport>,
+    managed: Vec<ManagedRunnerEffectiveState>,
+}
 
 /// The currently supported persisted Agent configuration schema.
 pub const CONFIG_SCHEMA_VERSION: u32 = 1;
@@ -262,11 +283,12 @@ pub trait MultiRunnerLifecycleBackend: Send + Sync {
     fn dispatch_scm(&self, request: &PrivilegedScmRequest) -> PrivilegedScmReport;
 
     /// Coordinates withdrawal of the reserved admission selector for the given scope and runner.
+    /// Returns `(verified_absent, remote_busy)`.
     fn withdraw_selector(
         &self,
         scope: &crate::RegistrationScope,
         runner_id: u64,
-    ) -> Result<bool, String>;
+    ) -> Result<(bool, Option<bool>), String>;
 
     /// Coordinates advertisement of the reserved admission selector for the given scope and runner.
     fn advertise_selector(
@@ -406,6 +428,8 @@ pub struct SandboxMultiRunnerLifecycleBackend<B> {
     dispatched_session_actions:
         Arc<Mutex<Vec<(String, crate::runner_session_backend::PreparedSessionAction)>>>,
     armed_session_gate: Arc<Mutex<Option<LiveSessionExecutionGate>>>,
+    /// When false, withdraw/advertise return Ok(false) (accepted but unverified).
+    selector_dispatch_verified: Arc<AtomicBool>,
 }
 
 impl<B: ScmControlBackend + Send + Sync + 'static> SandboxMultiRunnerLifecycleBackend<B> {
@@ -417,7 +441,13 @@ impl<B: ScmControlBackend + Send + Sync + 'static> SandboxMultiRunnerLifecycleBa
             advertised_selectors: Arc::new(Mutex::new(Vec::new())),
             dispatched_session_actions: Arc::new(Mutex::new(Vec::new())),
             armed_session_gate: Arc::new(Mutex::new(None)),
+            selector_dispatch_verified: Arc::new(AtomicBool::new(true)),
         }
+    }
+
+    pub fn set_selector_dispatch_verified(&self, verified: bool) {
+        self.selector_dispatch_verified
+            .store(verified, Ordering::Release);
     }
 
     pub fn helper(&self) -> &PrivilegedScmHelper<B> {
@@ -477,12 +507,15 @@ impl<B: ScmControlBackend + Send + Sync + 'static> MultiRunnerLifecycleBackend
         &self,
         scope: &crate::RegistrationScope,
         runner_id: u64,
-    ) -> Result<bool, String> {
+    ) -> Result<(bool, Option<bool>), String> {
         self.withdrawn_selectors
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .push((scope.clone(), runner_id));
-        Ok(true)
+        Ok((
+            self.selector_dispatch_verified.load(Ordering::Acquire),
+            None,
+        ))
     }
 
     fn advertise_selector(
@@ -494,7 +527,7 @@ impl<B: ScmControlBackend + Send + Sync + 'static> MultiRunnerLifecycleBackend
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .push((scope.clone(), runner_id));
-        Ok(true)
+        Ok(self.selector_dispatch_verified.load(Ordering::Acquire))
     }
 
     fn dispatch_session(
@@ -559,6 +592,13 @@ impl<B: ScmControlBackend + Send + Sync + 'static> MultiRunnerLifecycleBackend
     }
 }
 
+/// Selector observation including optional remote Worker busy evidence.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AdmissionSelectorObservation {
+    pub present: Option<bool>,
+    pub remote_busy: Option<bool>,
+}
+
 /// Coordinator for observing and applying GitHub admission selectors for multiple runners.
 pub trait MultiRunnerAdmissionCoordinator: Send + Sync {
     /// Observes the admission selector state for a runner. Returns Some(true) if present,
@@ -567,7 +607,16 @@ pub trait MultiRunnerAdmissionCoordinator: Send + Sync {
         &self,
         scope: &crate::RegistrationScope,
         runner_id: u64,
-    ) -> Result<Option<bool>, String>;
+    ) -> Result<Option<bool>, String> {
+        Ok(self.observe_selector_detail(scope, runner_id)?.present)
+    }
+
+    /// Observes selector presence plus GitHub exact-runner busy when available.
+    fn observe_selector_detail(
+        &self,
+        scope: &crate::RegistrationScope,
+        runner_id: u64,
+    ) -> Result<AdmissionSelectorObservation, String>;
 
     /// Advertises the admission selector for the given scope and runner.
     fn advertise_selector(
@@ -577,11 +626,12 @@ pub trait MultiRunnerAdmissionCoordinator: Send + Sync {
     ) -> Result<bool, String>;
 
     /// Withdraws the admission selector for the given scope and runner.
+    /// Returns `(verified_absent, remote_busy)`.
     fn withdraw_selector(
         &self,
         scope: &crate::RegistrationScope,
         runner_id: u64,
-    ) -> Result<bool, String>;
+    ) -> Result<(bool, Option<bool>), String>;
 }
 
 /// Coordinator for owned user-session runners.
@@ -1329,11 +1379,11 @@ impl<B: crate::AdmissionControlBackend> BoundRunnerAdmissionCoordinator<B> {
 impl<B: crate::AdmissionControlBackend + Send + Sync> MultiRunnerAdmissionCoordinator
     for BoundRunnerAdmissionCoordinator<B>
 {
-    fn observe_selector(
+    fn observe_selector_detail(
         &self,
         scope: &crate::RegistrationScope,
         runner_id: u64,
-    ) -> Result<Option<bool>, String> {
+    ) -> Result<AdmissionSelectorObservation, String> {
         if *scope != self.scope || runner_id != self.runner_id {
             return Err(format!(
                 "admission.scope-or-runner-id-mismatch: expected ({:?}, {}), got ({scope:?}, {runner_id})",
@@ -1342,10 +1392,13 @@ impl<B: crate::AdmissionControlBackend + Send + Sync> MultiRunnerAdmissionCoordi
         }
         let mut guard = self.backend.lock().map_err(|e| e.to_string())?;
         match guard.observe_admission_selector() {
-            Ok(obs) => Ok(match obs.selector {
-                crate::AdmissionSelectorState::Present => Some(true),
-                crate::AdmissionSelectorState::Absent => Some(false),
-                crate::AdmissionSelectorState::Unknown => None,
+            Ok(obs) => Ok(AdmissionSelectorObservation {
+                present: match obs.selector {
+                    crate::AdmissionSelectorState::Present => Some(true),
+                    crate::AdmissionSelectorState::Absent => Some(false),
+                    crate::AdmissionSelectorState::Unknown => None,
+                },
+                remote_busy: Some(obs.runner_busy),
             }),
             Err(e) => Err(e.to_string()),
         }
@@ -1370,13 +1423,16 @@ impl<B: crate::AdmissionControlBackend + Send + Sync> MultiRunnerAdmissionCoordi
         &self,
         scope: &crate::RegistrationScope,
         runner_id: u64,
-    ) -> Result<bool, String> {
+    ) -> Result<(bool, Option<bool>), String> {
         if *scope != self.scope || runner_id != self.runner_id {
             return Err("admission.scope-or-runner-id-mismatch".to_owned());
         }
         let mut guard = self.backend.lock().map_err(|e| e.to_string())?;
         match guard.withdraw_capacity() {
-            Ok(obs) => Ok(obs.selector == crate::AdmissionSelectorState::Absent),
+            Ok(obs) => Ok((
+                obs.selector == crate::AdmissionSelectorState::Absent,
+                Some(obs.runner_busy),
+            )),
             Err(e) => Err(e.to_string()),
         }
     }
@@ -1420,17 +1476,20 @@ impl InProcessAdmissionCoordinator {
 }
 
 impl MultiRunnerAdmissionCoordinator for InProcessAdmissionCoordinator {
-    fn observe_selector(
+    fn observe_selector_detail(
         &self,
         scope: &crate::RegistrationScope,
         runner_id: u64,
-    ) -> Result<Option<bool>, String> {
-        Ok(self
-            .selectors
-            .lock()
-            .unwrap()
-            .get(&(scope.clone(), runner_id))
-            .copied())
+    ) -> Result<AdmissionSelectorObservation, String> {
+        Ok(AdmissionSelectorObservation {
+            present: self
+                .selectors
+                .lock()
+                .unwrap()
+                .get(&(scope.clone(), runner_id))
+                .copied(),
+            remote_busy: None,
+        })
     }
 
     fn advertise_selector(
@@ -1452,12 +1511,12 @@ impl MultiRunnerAdmissionCoordinator for InProcessAdmissionCoordinator {
         &self,
         scope: &crate::RegistrationScope,
         runner_id: u64,
-    ) -> Result<bool, String> {
+    ) -> Result<(bool, Option<bool>), String> {
         self.selectors
             .lock()
             .unwrap()
             .insert((scope.clone(), runner_id), false);
-        Ok(true)
+        Ok((true, None))
     }
 }
 
@@ -1790,118 +1849,136 @@ impl<B: ScmControlBackend + Send + Sync + 'static> MultiRunnerLifecycleBackend
             let mut scm_state = None;
             let mut listener_state = None;
             let mut reason_code = None;
-            let (lifecycle, ownership, worker_present) = if is_user_session {
-                if let Some(transport_obs) = self
-                    .session
-                    .as_ref()
-                    .and_then(|s| s.observe_session_for_key(key))
-                {
-                    let busy = matches!(transport_obs, DiscoveredLifecycle::Busy);
-                    let valid_obs = !matches!(transport_obs, DiscoveredLifecycle::Unknown);
-                    listener_state = Some(transport_obs);
-                    if !valid_obs {
-                        reason_code = Some("runners-session-observation-unknown");
-                    }
-                    (transport_obs, valid_obs, busy)
-                } else if let Some(home) = runner_home {
-                    let (listener_active, worker_active, obs_ok) =
-                        crate::windows_runner_discovery::observe_runner_processes_for_home(home);
-                    if worker_active {
-                        listener_state = Some(DiscoveredLifecycle::Busy);
-                        (DiscoveredLifecycle::Busy, true, true)
-                    } else if !obs_ok {
-                        reason_code = Some("runners-process-evidence-incomplete");
-                        (DiscoveredLifecycle::Unknown, false, false)
-                    } else if listener_active {
-                        listener_state = Some(DiscoveredLifecycle::Listening);
-                        (DiscoveredLifecycle::Listening, true, false)
+            let (lifecycle, ownership, worker_present, process_evidence_complete) =
+                if is_user_session {
+                    if let Some(transport_obs) = self
+                        .session
+                        .as_ref()
+                        .and_then(|s| s.observe_session_for_key(key))
+                    {
+                        let busy = matches!(transport_obs, DiscoveredLifecycle::Busy);
+                        let valid_obs = !matches!(transport_obs, DiscoveredLifecycle::Unknown);
+                        listener_state = Some(transport_obs);
+                        if !valid_obs {
+                            reason_code = Some("runners-session-observation-unknown");
+                        }
+                        (transport_obs, valid_obs, busy, valid_obs)
+                    } else if let Some(home) = runner_home {
+                        let (listener_active, worker_active, obs_ok) =
+                            crate::windows_runner_discovery::observe_runner_processes_for_home(
+                                home,
+                            );
+                        if worker_active {
+                            // Preserve busy even when process evidence is incomplete.
+                            listener_state = Some(DiscoveredLifecycle::Busy);
+                            if !obs_ok {
+                                reason_code = Some("runners-process-evidence-incomplete");
+                            }
+                            (DiscoveredLifecycle::Busy, obs_ok, true, obs_ok)
+                        } else if !obs_ok {
+                            reason_code = Some("runners-process-evidence-incomplete");
+                            (DiscoveredLifecycle::Unknown, false, false, false)
+                        } else if listener_active {
+                            listener_state = Some(DiscoveredLifecycle::Listening);
+                            (DiscoveredLifecycle::Listening, true, false, true)
+                        } else {
+                            listener_state = Some(DiscoveredLifecycle::Stopped);
+                            (DiscoveredLifecycle::Stopped, true, false, true)
+                        }
                     } else {
-                        listener_state = Some(DiscoveredLifecycle::Stopped);
-                        (DiscoveredLifecycle::Stopped, true, false)
+                        reason_code = Some("runners-session-home-unregistered");
+                        (DiscoveredLifecycle::Unknown, false, false, false)
                     }
                 } else {
-                    reason_code = Some("runners-session-home-unregistered");
-                    (DiscoveredLifecycle::Unknown, false, false)
-                }
-            } else {
-                let service_query = target_reg
-                    .and_then(|r| r.service_name.as_deref())
-                    .unwrap_or(key.as_str());
+                    let service_query = target_reg
+                        .and_then(|r| r.service_name.as_deref())
+                        .unwrap_or(key.as_str());
 
-                let snap = self.helper.backend().query_exact(service_query);
-                match snap {
-                    Ok(s) => {
-                        scm_state = Some(s.observation.state);
-                        listener_state = s.listener_state;
-                        let effective_lifecycle = s.listener_state.unwrap_or(s.observation.state);
-                        let busy = s.worker_present.unwrap_or(false)
-                            || matches!(effective_lifecycle, DiscoveredLifecycle::Busy);
-                        // Refuse drift while planning, before the Agent can write the
-                        // selector or request a change through the SCM helper.
-                        let binding_matches = target_reg
-                            .and_then(|target| target.expected_service.as_ref())
-                            .is_none_or(|expected| {
-                                s.observation
-                                    .service_name
-                                    .eq_ignore_ascii_case(service_query)
-                                    && s.image_token.eq_ignore_ascii_case(&expected.image_token)
-                                    && s.execution_identity_token
-                                        .eq_ignore_ascii_case(&expected.execution_identity_token)
-                            });
-                        if !binding_matches {
-                            reason_code = Some("runners-service-binding-drift");
-                        } else if !s.observation.ownership_verified {
-                            reason_code = Some("runners-ownership-unverified");
-                        } else if matches!(s.observation.state, DiscoveredLifecycle::Unknown) {
-                            reason_code = Some("runners-scm-state-unknown");
-                        } else if matches!(effective_lifecycle, DiscoveredLifecycle::Unknown) {
-                            reason_code = Some("runners-process-evidence-incomplete");
+                    let snap = self.helper.backend().query_exact(service_query);
+                    match snap {
+                        Ok(s) => {
+                            scm_state = Some(s.observation.state);
+                            listener_state = s.listener_state;
+                            let effective_lifecycle =
+                                s.listener_state.unwrap_or(s.observation.state);
+                            let busy = s.worker_present.unwrap_or(false)
+                                || matches!(effective_lifecycle, DiscoveredLifecycle::Busy);
+                            let evidence_complete = s.process_evidence_complete.unwrap_or(
+                                !matches!(effective_lifecycle, DiscoveredLifecycle::Unknown)
+                                    && !matches!(s.observation.state, DiscoveredLifecycle::Unknown),
+                            );
+                            // Refuse drift while planning, before the Agent can write the
+                            // selector or request a change through the SCM helper.
+                            let binding_matches = target_reg
+                                .and_then(|target| target.expected_service.as_ref())
+                                .is_none_or(|expected| {
+                                    s.observation
+                                        .service_name
+                                        .eq_ignore_ascii_case(service_query)
+                                        && s.image_token.eq_ignore_ascii_case(&expected.image_token)
+                                        && s.execution_identity_token.eq_ignore_ascii_case(
+                                            &expected.execution_identity_token,
+                                        )
+                                });
+                            if !binding_matches {
+                                reason_code = Some("runners-service-binding-drift");
+                            } else if !s.observation.ownership_verified {
+                                reason_code = Some("runners-ownership-unverified");
+                            } else if matches!(s.observation.state, DiscoveredLifecycle::Unknown) {
+                                reason_code = Some("runners-scm-state-unknown");
+                            } else if !evidence_complete
+                                || matches!(effective_lifecycle, DiscoveredLifecycle::Unknown)
+                            {
+                                reason_code = Some("runners-process-evidence-incomplete");
+                            }
+                            (
+                                effective_lifecycle,
+                                s.observation.ownership_verified
+                                    && s.observation.image_path_matches
+                                    && binding_matches,
+                                busy,
+                                evidence_complete && binding_matches,
+                            )
                         }
-                        (
-                            effective_lifecycle,
-                            s.observation.ownership_verified
-                                && s.observation.image_path_matches
-                                && binding_matches,
-                            busy,
-                        )
+                        Err(_) => {
+                            reason_code = Some("runners-scm-query-unavailable");
+                            (DiscoveredLifecycle::Unknown, false, false, false)
+                        }
                     }
-                    Err(_) => {
-                        reason_code = Some("runners-scm-query-unavailable");
-                        (DiscoveredLifecycle::Unknown, false, false)
-                    }
-                }
-            };
+                };
 
-            let (selector_present, selector_unknown) = match target_reg {
+            let (selector_present, selector_unknown, remote_busy) = match target_reg {
                 Some(reg) => {
                     if let Some(coord) = self.get_admission_coordinator(&reg.scope, reg.runner_id) {
-                        match coord.observe_selector(&reg.scope, reg.runner_id) {
-                            Ok(Some(present)) => (Some(present), false),
-                            Ok(None) => {
-                                if reason_code.is_none() {
-                                    reason_code = Some("runners-selector-observation-empty");
+                        match coord.observe_selector_detail(&reg.scope, reg.runner_id) {
+                            Ok(detail) => match detail.present {
+                                Some(present) => (Some(present), false, detail.remote_busy),
+                                None => {
+                                    if reason_code.is_none() {
+                                        reason_code = Some("runners-selector-observation-empty");
+                                    }
+                                    (None, true, detail.remote_busy)
                                 }
-                                (None, true)
-                            }
+                            },
                             Err(_) => {
                                 if reason_code.is_none() {
                                     reason_code = Some("runners-selector-observation-failed");
                                 }
-                                (None, true)
+                                (None, true, None)
                             }
                         }
                     } else {
                         if reason_code.is_none() {
                             reason_code = Some("runners-admission-coordinator-missing");
                         }
-                        (None, true)
+                        (None, true, None)
                     }
                 }
                 None => {
                     if reason_code.is_none() {
                         reason_code = Some("runners-target-unregistered");
                     }
-                    (None, true)
+                    (None, true, None)
                 }
             };
 
@@ -1912,6 +1989,8 @@ impl<B: ScmControlBackend + Send + Sync + 'static> MultiRunnerLifecycleBackend
                 worker_present,
                 selector_present,
                 selector_observation_unknown: selector_unknown,
+                remote_busy,
+                process_evidence_complete,
                 legacy_generic_label_routing: false,
                 same_scope_managed_collision: false,
                 scm_state,
@@ -1930,7 +2009,7 @@ impl<B: ScmControlBackend + Send + Sync + 'static> MultiRunnerLifecycleBackend
         &self,
         scope: &crate::RegistrationScope,
         runner_id: u64,
-    ) -> Result<bool, String> {
+    ) -> Result<(bool, Option<bool>), String> {
         let coord = self
             .get_admission_coordinator(scope, runner_id)
             .ok_or_else(|| format!("admission.no-coordinator-for-runner:{scope:?}:{runner_id}"))?;
@@ -2223,9 +2302,9 @@ where
     pub fn reconcile_and_dispatch_multi_runners(
         &mut self,
         transaction_id: &str,
-    ) -> Vec<PrivilegedScmReport> {
+    ) -> MultiRunnerDispatchSummary {
         let Some(backend) = self.multi_runner_backend.as_ref().cloned() else {
-            return Vec::new();
+            return MultiRunnerDispatchSummary::default();
         };
 
         let keys: Vec<String> = self
@@ -2235,12 +2314,13 @@ where
             .map(|r| r.local_runner_key.clone())
             .collect();
         if keys.is_empty() {
-            return Vec::new();
+            return MultiRunnerDispatchSummary::default();
         }
 
         let observations = backend.observe_runners(&keys);
         let reconcile_report = self.reconcile_runners(&observations);
         let mut reports = Vec::new();
+        let mut managed = Vec::new();
 
         for result in &reconcile_report.results {
             let Some(record) = self
@@ -2262,7 +2342,9 @@ where
                 Ok(false)
             };
 
+            let mut dispatch_failed = false;
             if let Err(ref err) = advertise_result {
+                dispatch_failed = true;
                 reports.push(PrivilegedScmReport {
                     service_name: format!("admission:{}", record.local_runner_key),
                     transaction_id: transaction_id.to_string(),
@@ -2273,41 +2355,114 @@ where
                 });
             }
 
-            if result.plan == PerRunnerPlan::WithdrawSelector {
-                if let Err(err) =
-                    backend.withdraw_selector(&record.registration_scope, record.runner_id)
-                {
-                    reports.push(PrivilegedScmReport {
-                        service_name: format!("admission:{}", record.local_runner_key),
-                        transaction_id: transaction_id.to_string(),
-                        applied: false,
-                        achieved_state: result.observed_lifecycle,
-                        achieved_start_mode: crate::ServiceStartMode::Disabled,
-                        refusal_reason: Some(format!("admission.withdraw-failed:{err}")),
-                    });
+            let withdraw_result = if result.plan == PerRunnerPlan::WithdrawSelector {
+                match backend.withdraw_selector(&record.registration_scope, record.runner_id) {
+                    Ok((verified, remote_busy)) => Ok((verified, remote_busy)),
+                    Err(err) => {
+                        dispatch_failed = true;
+                        reports.push(PrivilegedScmReport {
+                            service_name: format!("admission:{}", record.local_runner_key),
+                            transaction_id: transaction_id.to_string(),
+                            applied: false,
+                            achieved_state: result.observed_lifecycle,
+                            achieved_start_mode: crate::ServiceStartMode::Disabled,
+                            refusal_reason: Some(format!("admission.withdraw-failed:{err}")),
+                        });
+                        Err(())
+                    }
                 }
-            }
-
-            // Step 2: Strictly verify dispatch guards before issuing Stop or Start
-            let selector_confirmed_absent = obs
-                .map(|o| o.selector_present == Some(false) && !o.selector_observation_unknown)
-                .unwrap_or(false);
-
-            let selector_confirmed_present = if result.plan == PerRunnerPlan::AdvertiseSelector {
-                matches!(advertise_result, Ok(true))
             } else {
-                obs.map(|o| o.selector_present == Some(true) && !o.selector_observation_unknown)
-                    .unwrap_or(false)
+                Ok((false, None))
             };
 
-            let worker_idle = result.observed_lifecycle != DiscoveredLifecycle::Busy
-                && !obs.map(|o| o.worker_present).unwrap_or(false);
+            // Prefer post-dispatch verified selector readback when the backend proved it.
+            let mut remote_busy = obs.and_then(|o| o.remote_busy);
+            let (selector_present, selector_unknown) =
+                if result.plan == PerRunnerPlan::AdvertiseSelector {
+                    match advertise_result {
+                        Ok(true) => (Some(true), false),
+                        Ok(false) => obs
+                            .map(|o| (o.selector_present, o.selector_observation_unknown))
+                            .unwrap_or((None, true)),
+                        Err(_) => (None, true),
+                    }
+                } else if result.plan == PerRunnerPlan::WithdrawSelector {
+                    match withdraw_result {
+                        Ok((true, withdraw_busy)) => {
+                            remote_busy = withdraw_busy.or(remote_busy);
+                            (Some(false), false)
+                        }
+                        Ok((false, withdraw_busy)) => {
+                            remote_busy = withdraw_busy.or(remote_busy);
+                            obs.map(|o| (o.selector_present, o.selector_observation_unknown))
+                                .unwrap_or((None, true))
+                        }
+                        Err(()) => (None, true),
+                    }
+                } else {
+                    obs.map(|o| (o.selector_present, o.selector_observation_unknown))
+                        .unwrap_or((None, true))
+                };
+
+            // Step 2: Strictly verify dispatch guards before issuing Stop or Start
+            let selector_confirmed_absent = selector_present == Some(false) && !selector_unknown;
+            let selector_confirmed_present = selector_present == Some(true) && !selector_unknown;
+
+            // Never combine a pre-withdrawal Worker sample with a just-confirmed
+            // selector-absent result. Re-observe local + remote busy evidence first.
+            let mut worker_present = obs.map(|o| o.worker_present).unwrap_or(false);
+            let mut observed_lifecycle = result.observed_lifecycle;
+            let mut ownership_verified = obs.map(|o| o.ownership_verified).unwrap_or(false);
+            let mut process_evidence_complete =
+                obs.map(|o| o.process_evidence_complete).unwrap_or(false);
+            let mut post_withdraw_refresh: Option<PerRunnerObservation> = None;
+            let withdrew_this_cycle =
+                result.plan == PerRunnerPlan::WithdrawSelector && selector_confirmed_absent;
+            let mut post_withdraw_defer = false;
+            if withdrew_this_cycle {
+                let refreshed =
+                    backend.observe_runners(std::slice::from_ref(&result.local_runner_key));
+                if let Some(fresh) = refreshed
+                    .iter()
+                    .find(|o| o.local_runner_key == result.local_runner_key)
+                {
+                    worker_present = fresh.worker_present;
+                    observed_lifecycle = fresh.lifecycle;
+                    remote_busy = fresh.remote_busy.or(remote_busy);
+                    ownership_verified = fresh.ownership_verified;
+                    process_evidence_complete = fresh.process_evidence_complete;
+                    let refresh_contradicts =
+                        fresh.selector_present != Some(false) || fresh.selector_observation_unknown;
+                    let refresh_busy = fresh.worker_present
+                        || fresh.remote_busy == Some(true)
+                        || fresh.lifecycle == DiscoveredLifecycle::Busy;
+                    if refresh_contradicts
+                        || !fresh.process_evidence_complete
+                        || !fresh.ownership_verified
+                        || refresh_busy
+                    {
+                        post_withdraw_defer = true;
+                    }
+                    post_withdraw_refresh = Some(fresh.clone());
+                } else {
+                    // Missing/unmatched refresh: sibling observations must not satisfy the target.
+                    post_withdraw_defer = true;
+                    process_evidence_complete = false;
+                    ownership_verified = false;
+                }
+            }
+            let worker_busy = observed_lifecycle == DiscoveredLifecycle::Busy
+                || worker_present
+                || remote_busy == Some(true)
+                || post_withdraw_defer;
+            let worker_idle = !worker_busy;
 
             let plan_allows_stop = result.plan == PerRunnerPlan::Noop
                 && (result.achieved == PerRunnerAchieved::Drained
                     || result.achieved == PerRunnerAchieved::Offline
                     || result.reason_code.as_str() == "runners-listener-stop-unproven");
 
+            let reports_before = reports.len();
             match &record.backend {
                 RegistryBackendBinding::WindowsService { service_name } => {
                     let action = if (!record.desired_enabled
@@ -2420,10 +2575,200 @@ where
                     }
                 }
             }
+
+            let scm_or_session_failed = reports[reports_before..]
+                .iter()
+                .any(|report| report.refusal_reason.is_some() || !report.applied);
+            let evidence_for_complete = post_withdraw_refresh.as_ref().or(obs);
+            let local_observation_complete = evidence_for_complete.is_some_and(|o| {
+                o.ownership_verified
+                    && o.process_evidence_complete
+                    && o.lifecycle != DiscoveredLifecycle::Unknown
+                    && o.reason_code.is_none_or(|code| {
+                        !matches!(
+                            code,
+                            "runners-process-evidence-incomplete"
+                                | "runners-scm-state-unknown"
+                                | "runners-scm-query-unavailable"
+                                | "runners-session-observation-unknown"
+                                | "runners-selector-observation-failed"
+                                | "runners-selector-observation-empty"
+                                | "runners-admission-coordinator-missing"
+                                | "runners-target-unregistered"
+                                | "runners-session-home-unregistered"
+                                | "runners-service-binding-drift"
+                                | "runners-ownership-unverified"
+                        )
+                    })
+            }) && process_evidence_complete
+                && ownership_verified
+                && !post_withdraw_defer;
+            let observation_complete =
+                local_observation_complete && !selector_unknown && selector_present.is_some();
+            let refused_or_failed = dispatch_failed
+                || scm_or_session_failed
+                || matches!(
+                    result.achieved,
+                    PerRunnerAchieved::Unknown | PerRunnerAchieved::Refused
+                )
+                || result.plan == PerRunnerPlan::Refuse
+                || !observation_complete;
+
+            if record.managed_admission && record.is_active_enrollment() {
+                managed.push(ManagedRunnerEffectiveState {
+                    desired_enabled: record.desired_enabled,
+                    desired: result.desired,
+                    worker_busy,
+                    selector_present,
+                    selector_unknown,
+                    observation_complete,
+                    refused_or_failed,
+                    ownership_verified,
+                });
+            }
         }
 
         self.last_runner_reports = reports.clone();
-        reports
+        MultiRunnerDispatchSummary { reports, managed }
+    }
+
+    /// True when at least one active enrolled managed-admission runner is present.
+    pub fn has_active_managed_runners(&self) -> bool {
+        self.runner_registry
+            .registry()
+            .active_records()
+            .any(|record| record.managed_admission)
+    }
+
+    /// Runner-control authority for ExitAfterDrain / stop-after-drain.
+    ///
+    /// When the multi-runner backend is attached, only active managed registry
+    /// records count — a stale legacy `RuntimeReconciler::Configured` after the
+    /// last managed runner is detached must not keep ExitAfterDrain hanging.
+    pub fn has_runner_control_authority(&self, legacy_runner_control_configured: bool) -> bool {
+        if self.multi_runner_backend.is_some() {
+            self.has_active_managed_runners()
+        } else {
+            legacy_runner_control_configured
+        }
+    }
+
+    fn derive_multi_runner_admission_control(
+        &self,
+        desired: DesiredAdmissionState,
+        managed: &[ManagedRunnerEffectiveState],
+    ) -> AdmissionControlSnapshot {
+        if managed.is_empty() {
+            return AdmissionControlSnapshot::not_configured(desired);
+        }
+
+        let any_worker_busy = managed.iter().any(|state| state.worker_busy);
+        let any_selector_present = managed
+            .iter()
+            .any(|state| state.selector_present == Some(true));
+        let any_unknown_or_refused = managed.iter().any(|state| state.refused_or_failed);
+        let all_selector_confirmed_absent = managed
+            .iter()
+            .all(|state| state.selector_present == Some(false) && !state.selector_unknown);
+        let all_observation_complete_and_idle = managed.iter().all(|state| {
+            state.observation_complete && !state.worker_busy && !state.refused_or_failed
+        });
+        let all_ownership_verified = managed.iter().all(|state| state.ownership_verified);
+        let any_enabled = managed.iter().any(|state| state.desired_enabled);
+        let drain_desired = desired == DesiredAdmissionState::Drained
+            || managed
+                .iter()
+                .all(|state| !state.desired_enabled || state.desired != PerRunnerDesired::Full);
+        let enabled_selectors_converged = managed.iter().all(|state| {
+            if state.desired_enabled && state.desired == PerRunnerDesired::Full {
+                state.selector_present == Some(true) && !state.selector_unknown
+            } else {
+                state.selector_present == Some(false) && !state.selector_unknown
+            }
+        });
+
+        let selector = if any_selector_present {
+            AdmissionSelectorState::Present
+        } else if all_selector_confirmed_absent {
+            AdmissionSelectorState::Absent
+        } else {
+            AdmissionSelectorState::Unknown
+        };
+        let identity = if all_ownership_verified && !any_unknown_or_refused {
+            ExactRunnerIdentityState::Verified
+        } else {
+            ExactRunnerIdentityState::Unknown
+        };
+        let ownership = if all_ownership_verified && !any_unknown_or_refused {
+            ReservedLabelOwnershipState::Verified
+        } else {
+            ReservedLabelOwnershipState::Unknown
+        };
+
+        let (lifecycle, reason_code) = if any_worker_busy {
+            if drain_desired {
+                if any_selector_present {
+                    (
+                        AdmissionLifecycleState::Withdrawing,
+                        Some(static_reason("multi-runner-draining-active-worker")),
+                    )
+                } else {
+                    (
+                        AdmissionLifecycleState::DrainPending,
+                        Some(static_reason("multi-runner-draining-active-worker")),
+                    )
+                }
+            } else {
+                (AdmissionLifecycleState::Busy, None)
+            }
+        } else if any_unknown_or_refused {
+            (
+                AdmissionLifecycleState::Unknown,
+                Some(static_reason("multi-runner-observation-incomplete")),
+            )
+        } else if drain_desired {
+            if any_selector_present {
+                (
+                    AdmissionLifecycleState::Withdrawing,
+                    Some(static_reason("multi-runner-withdrawing-selector")),
+                )
+            } else if all_selector_confirmed_absent && all_observation_complete_and_idle {
+                (
+                    AdmissionLifecycleState::Drained,
+                    Some(static_reason("multi-runner-drained")),
+                )
+            } else {
+                (
+                    AdmissionLifecycleState::Unknown,
+                    Some(static_reason("multi-runner-observation-incomplete")),
+                )
+            }
+        } else if any_enabled {
+            if enabled_selectors_converged {
+                (AdmissionLifecycleState::Listening, None)
+            } else {
+                (
+                    AdmissionLifecycleState::Advertising,
+                    Some(static_reason("multi-runner-reconciling")),
+                )
+            }
+        } else {
+            (
+                AdmissionLifecycleState::Withdrawing,
+                Some(static_reason("multi-runner-withdrawing-selector")),
+            )
+        };
+
+        AdmissionControlSnapshot {
+            desired,
+            lifecycle,
+            selector,
+            exact_runner_identity: identity,
+            reserved_label_ownership: ownership,
+            active_bound_worker: any_worker_busy,
+            reason_code,
+            retry: None,
+        }
     }
 
     /// Injects a read-only discovery report for subsequent enroll/inspect flows.
@@ -2658,7 +3003,8 @@ where
                 .unwrap_or(false);
 
             let worker_idle = result.observed_lifecycle != DiscoveredLifecycle::Busy
-                && !obs.map(|o| o.worker_present).unwrap_or(false);
+                && !obs.map(|o| o.worker_present).unwrap_or(false)
+                && obs.map(|o| o.remote_busy) != Some(Some(true));
 
             let plan_allows_stop = result.plan == PerRunnerPlan::Noop
                 && (result.achieved == PerRunnerAchieved::Drained
@@ -2803,24 +3149,22 @@ where
     pub fn observe_decide_reconcile(&mut self) -> Result<AgentSnapshot, AgentCoreError> {
         let observation = self.observer.observe().map_err(AgentCoreError::Observer)?;
         let decision = decide(&self.config, &observation);
-        let admission_control = if self.multi_runner_backend.is_some() {
-            // When multi-runner lifecycle backend is active, sole admission control authority belongs
-            // to it. The legacy single reconciler must not perform duplicate remote control actions.
-            observation
-                .admission_control
-                .clone()
-                .with_desired(DesiredAdmissionState::from_decision(&decision))
-        } else {
-            self.reconciler
-                .reconcile(&decision, &observation)
-                .map_err(AgentCoreError::Reconciler)?
-        };
+        let desired = DesiredAdmissionState::from_decision(&decision);
         self.observation = observation;
         self.decision = decision;
-        self.admission_control = admission_control;
 
         if self.multi_runner_backend.is_some() {
-            let _ = self.reconcile_and_dispatch_multi_runners("agent-cycle-tx");
+            // Multi-runner backend owns selector/SCM mutation. Aggregate admission
+            // truth comes from post-dispatch managed-runner evidence — never from
+            // the skipped legacy reconciler's NotConfigured placeholder.
+            let summary = self.reconcile_and_dispatch_multi_runners("agent-cycle-tx");
+            self.admission_control =
+                self.derive_multi_runner_admission_control(desired, &summary.managed);
+        } else {
+            self.admission_control = self
+                .reconciler
+                .reconcile(&self.decision, &self.observation)
+                .map_err(AgentCoreError::Reconciler)?;
         }
 
         Ok(self.snapshot())
@@ -2903,6 +3247,9 @@ where
             | AgentCommand::RunnersReconcile { .. }
             | AgentCommand::RunnersForget { .. }
             | AgentCommand::RunnersStatus { .. } => self.handle_runners_command(command),
+            AgentCommand::RunnersConfigureAdmission { .. } => {
+                self.handle_configure_admission(command)
+            }
             AgentCommand::AuthorizeOwnerMutation { request } => {
                 self.handle_authorize_owner_mutation(request)
             }
@@ -3409,25 +3756,200 @@ where
                 }
                 Ok(AgentResponse::Runners(report))
             }
-            Err(RegistryError::NotFound) => Ok(AgentResponse::Rejected {
-                reason_code: static_reason("runners-not-found"),
-            }),
-            Err(RegistryError::NotEnrollmentEligible) => Ok(AgentResponse::Rejected {
-                reason_code: static_reason("runners-not-enrollment-eligible"),
-            }),
-            Err(RegistryError::ProcessEvidenceIncomplete) => Ok(AgentResponse::Rejected {
-                reason_code: static_reason("runners-process-evidence-incomplete"),
-            }),
-            Err(RegistryError::SameScopeManagedAdmissionCollision) => Ok(AgentResponse::Rejected {
-                reason_code: static_reason("runners-same-scope-collision"),
-            }),
-            Err(RegistryError::Forgotten) => Ok(AgentResponse::Rejected {
-                reason_code: static_reason("runners-forgotten"),
-            }),
-            Err(_) => Ok(AgentResponse::Rejected {
-                reason_code: static_reason("runners-command-failed"),
+            Err(error) => Ok(AgentResponse::Rejected {
+                reason_code: registry_error_reason(error),
             }),
         }
+    }
+
+    fn handle_configure_admission(
+        &mut self,
+        command: AgentCommand,
+    ) -> Result<AgentResponse, AgentCoreError> {
+        let AgentCommand::RunnersConfigureAdmission {
+            local_runner_key,
+            managed_admission,
+            credential_ref,
+            prepare_only,
+        } = command
+        else {
+            return Ok(AgentResponse::Rejected {
+                reason_code: static_reason("runners-command-failed"),
+            });
+        };
+
+        #[cfg(windows)]
+        {
+            let mut credentials = crate::WindowsCredentialManagerProvider::new();
+            let mut identity = crate::WindowsAdmissionIdentityProbe;
+            let mut local_metadata = crate::WindowsLocalRunnerMetadataProbe;
+            self.configure_admission_with(
+                &local_runner_key,
+                managed_admission,
+                credential_ref,
+                prepare_only,
+                &mut credentials,
+                &mut identity,
+                &mut local_metadata,
+            )
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (
+                local_runner_key,
+                managed_admission,
+                credential_ref,
+                prepare_only,
+            );
+            Ok(AgentResponse::Rejected {
+                reason_code: static_reason("runners-admission-probe-unavailable"),
+            })
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[cfg(any(windows, test))]
+    pub(crate) fn configure_admission_with(
+        &mut self,
+        local_runner_key: &str,
+        managed_admission: bool,
+        credential_ref: Option<crate::CredentialReference>,
+        prepare_only: bool,
+        credentials: &mut dyn crate::CredentialProvider,
+        identity: &mut dyn crate::AdmissionIdentityProbe,
+        local_metadata: &mut dyn crate::LocalRunnerMetadataProbe,
+    ) -> Result<AgentResponse, AgentCoreError> {
+        use crate::{
+            validate_configure_admission, RunnerCommandReport, RUNNER_REGISTRY_SCHEMA_VERSION,
+        };
+
+        let observation = self
+            .multi_runner_backend
+            .as_ref()
+            .map(|backend| backend.observe_runners(&[local_runner_key.to_owned()]))
+            .and_then(|observations| {
+                observations
+                    .into_iter()
+                    .find(|o| o.local_runner_key == local_runner_key)
+            })
+            .map(|obs| crate::ConfigureAdmissionLocalEvidence {
+                scm_state: obs.scm_state,
+                listener_state: obs.listener_state,
+                worker_present: obs.worker_present,
+                ownership_verified: obs.ownership_verified,
+                process_evidence_complete: obs.process_evidence_complete,
+                selector_present: obs.selector_present,
+                selector_observation_unknown: obs.selector_observation_unknown,
+                remote_busy: obs.remote_busy,
+            });
+
+        if let Err(error) = validate_configure_admission(
+            &self.runner_registry,
+            local_runner_key,
+            managed_admission,
+            &credential_ref,
+            observation.as_ref(),
+            credentials,
+            identity,
+            local_metadata,
+        ) {
+            return Ok(AgentResponse::Rejected {
+                reason_code: registry_error_reason(error),
+            });
+        }
+
+        if prepare_only {
+            let mut report = RunnerCommandReport {
+                schema_version: RUNNER_REGISTRY_SCHEMA_VERSION,
+                read_only: false,
+                prepare_only: true,
+                applied: false,
+                reason_code: Some(static_reason("runners-configure-admission-prepared")),
+                records: self
+                    .runner_registry
+                    .registry()
+                    .records
+                    .iter()
+                    .map(crate::RunnerRecordView::from)
+                    .collect(),
+                discovered_keys: vec![local_runner_key.to_owned()],
+                same_scope_collisions: 0,
+                resource_aggregate: None,
+                partial_failure: false,
+                discovered_candidates: Vec::new(),
+            };
+            if let Some(record) = report
+                .records
+                .iter_mut()
+                .find(|row| row.local_runner_key == local_runner_key)
+            {
+                record.item_applied = Some(true);
+                record.item_reason_code =
+                    Some(static_reason("runners-configure-admission-prepared"));
+            }
+            return Ok(AgentResponse::Runners(report));
+        }
+
+        let registry_before = self.runner_registry.clone();
+        if let Err(error) = self.runner_registry.configure_managed_admission(
+            local_runner_key,
+            managed_admission,
+            credential_ref,
+        ) {
+            self.runner_registry = registry_before;
+            return Ok(AgentResponse::Rejected {
+                reason_code: registry_error_reason(error),
+            });
+        }
+        if let Err(error) = self.persist_registry() {
+            self.runner_registry = registry_before;
+            return Err(error);
+        }
+
+        if let Some(backend) = &self.multi_runner_backend {
+            if let Some(record) = self.runner_registry.registry().get(local_runner_key) {
+                if managed_admission {
+                    backend.register_runner_record(record);
+                } else {
+                    backend.unregister_runner_target(local_runner_key);
+                    backend.register_runner_record(record);
+                }
+            }
+        }
+
+        let reason = if managed_admission {
+            "runners-configure-admission-enabled"
+        } else {
+            "runners-configure-admission-disabled"
+        };
+        let mut report = RunnerCommandReport {
+            schema_version: RUNNER_REGISTRY_SCHEMA_VERSION,
+            read_only: false,
+            prepare_only: false,
+            applied: true,
+            reason_code: Some(static_reason(reason)),
+            records: self
+                .runner_registry
+                .registry()
+                .records
+                .iter()
+                .map(crate::RunnerRecordView::from)
+                .collect(),
+            discovered_keys: vec![local_runner_key.to_owned()],
+            same_scope_collisions: 0,
+            resource_aggregate: None,
+            partial_failure: false,
+            discovered_candidates: Vec::new(),
+        };
+        if let Some(record) = report
+            .records
+            .iter_mut()
+            .find(|row| row.local_runner_key == local_runner_key)
+        {
+            record.item_applied = Some(true);
+            record.item_reason_code = Some(static_reason(reason));
+        }
+        Ok(AgentResponse::Runners(report))
     }
 
     fn runner_locations(&self, key: &str) -> AgentResponse {
@@ -3651,6 +4173,35 @@ fn is_explicit_runner_home(path: &std::path::Path) -> bool {
 #[cfg(not(windows))]
 fn is_explicit_runner_home(_path: &std::path::Path) -> bool {
     false
+}
+
+fn registry_error_reason(error: RegistryError) -> ReasonCode {
+    match error {
+        RegistryError::NotFound => static_reason("runners-not-found"),
+        RegistryError::NotEnrollmentEligible => static_reason("runners-not-enrollment-eligible"),
+        RegistryError::ProcessEvidenceIncomplete => {
+            static_reason("runners-process-evidence-incomplete")
+        }
+        RegistryError::SameScopeManagedAdmissionCollision => {
+            static_reason("runners-same-scope-collision")
+        }
+        RegistryError::Forgotten => static_reason("runners-forgotten"),
+        RegistryError::AdmissionCredentialMissing => {
+            static_reason("runners-admission-credential-missing")
+        }
+        RegistryError::AdmissionCredentialInvalid => {
+            static_reason("runners-admission-credential-invalid")
+        }
+        RegistryError::AdmissionScopeMismatch => static_reason("runners-admission-scope-mismatch"),
+        RegistryError::AdmissionWithdrawalPending => {
+            static_reason("runners-admission-withdrawal-pending")
+        }
+        RegistryError::AdmissionProbeUnavailable => {
+            static_reason("runners-admission-probe-unavailable")
+        }
+        RegistryError::OwnershipUnverified => static_reason("runners-ownership-unverified"),
+        _ => static_reason("runners-command-failed"),
+    }
 }
 
 fn static_reason(value: &'static str) -> ReasonCode {
@@ -4314,6 +4865,8 @@ mod tests {
                 ownership_verified: true,
                 lifecycle: DiscoveredLifecycle::Listening,
                 worker_present: false,
+                remote_busy: None,
+                process_evidence_complete: true,
                 selector_present: Some(true),
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
@@ -4327,6 +4880,8 @@ mod tests {
                 ownership_verified: true,
                 lifecycle: DiscoveredLifecycle::Listening,
                 worker_present: false,
+                remote_busy: None,
+                process_evidence_complete: true,
                 selector_present: Some(true),
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
@@ -4389,6 +4944,8 @@ mod tests {
                 ownership_verified: true,
                 lifecycle: DiscoveredLifecycle::Listening,
                 worker_present: false,
+                remote_busy: None,
+                process_evidence_complete: true,
                 selector_present: Some(true),
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
@@ -4402,6 +4959,8 @@ mod tests {
                 ownership_verified: true,
                 lifecycle: DiscoveredLifecycle::Busy,
                 worker_present: true,
+                remote_busy: None,
+                process_evidence_complete: true,
                 selector_present: Some(true),
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
@@ -4437,6 +4996,8 @@ mod tests {
                 ownership_verified: true,
                 lifecycle: DiscoveredLifecycle::Stopped,
                 worker_present: false,
+                remote_busy: None,
+                process_evidence_complete: true,
                 selector_present: Some(false),
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
@@ -4450,6 +5011,8 @@ mod tests {
                 ownership_verified: true,
                 lifecycle: DiscoveredLifecycle::Listening,
                 worker_present: false,
+                remote_busy: None,
+                process_evidence_complete: true,
                 selector_present: Some(true),
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
@@ -4543,6 +5106,8 @@ mod tests {
                 ownership_verified: true,
                 lifecycle: DiscoveredLifecycle::Stopped,
                 worker_present: false,
+                remote_busy: None,
+                process_evidence_complete: true,
                 selector_present: Some(false),
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
@@ -4556,6 +5121,8 @@ mod tests {
                 ownership_verified: true,
                 lifecycle: DiscoveredLifecycle::Listening,
                 worker_present: false,
+                remote_busy: None,
+                process_evidence_complete: true,
                 selector_present: Some(true),
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
@@ -4694,6 +5261,8 @@ mod tests {
                 ownership_verified: true,
                 lifecycle: DiscoveredLifecycle::Listening,
                 worker_present: false,
+                remote_busy: None,
+                process_evidence_complete: true,
                 selector_present: Some(true),
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
@@ -4707,6 +5276,8 @@ mod tests {
                 ownership_verified: true,
                 lifecycle: DiscoveredLifecycle::Listening,
                 worker_present: false,
+                remote_busy: None,
+                process_evidence_complete: true,
                 selector_present: Some(true),
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
@@ -4817,6 +5388,8 @@ mod tests {
                 ownership_verified: true,
                 lifecycle: DiscoveredLifecycle::Busy,
                 worker_present: true,
+                remote_busy: None,
+                process_evidence_complete: true,
                 selector_present: Some(false),
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
@@ -4830,6 +5403,8 @@ mod tests {
                 ownership_verified: true,
                 lifecycle: DiscoveredLifecycle::Stopped,
                 worker_present: false,
+                remote_busy: None,
+                process_evidence_complete: true,
                 selector_present: Some(false),
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
@@ -5046,6 +5621,8 @@ mod tests {
                 ownership_verified: true,
                 lifecycle: DiscoveredLifecycle::Listening,
                 worker_present: false,
+                remote_busy: None,
+                process_evidence_complete: true,
                 selector_present: Some(true),
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
@@ -5059,6 +5636,8 @@ mod tests {
                 ownership_verified: true,
                 lifecycle: DiscoveredLifecycle::Listening,
                 worker_present: true,
+                remote_busy: None,
+                process_evidence_complete: true,
                 selector_present: Some(true),
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
@@ -5111,6 +5690,8 @@ mod tests {
                 ownership_verified: true,
                 lifecycle: DiscoveredLifecycle::Listening,
                 worker_present: false,
+                remote_busy: None,
+                process_evidence_complete: true,
                 selector_present: Some(true),
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
@@ -5124,6 +5705,8 @@ mod tests {
                 ownership_verified: true,
                 lifecycle: DiscoveredLifecycle::Listening,
                 worker_present: true,
+                remote_busy: None,
+                process_evidence_complete: true,
                 selector_present: Some(true),
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
@@ -5148,6 +5731,8 @@ mod tests {
                 ownership_verified: true,
                 lifecycle: DiscoveredLifecycle::Listening,
                 worker_present: false,
+                remote_busy: None,
+                process_evidence_complete: true,
                 selector_present: None,
                 selector_observation_unknown: true,
                 legacy_generic_label_routing: false,
@@ -5161,6 +5746,8 @@ mod tests {
                 ownership_verified: true,
                 lifecycle: DiscoveredLifecycle::Listening,
                 worker_present: true,
+                remote_busy: None,
+                process_evidence_complete: true,
                 selector_present: Some(true),
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
@@ -5185,6 +5772,8 @@ mod tests {
                 ownership_verified: true,
                 lifecycle: DiscoveredLifecycle::Busy,
                 worker_present: true,
+                remote_busy: None,
+                process_evidence_complete: true,
                 selector_present: Some(false),
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
@@ -5198,6 +5787,8 @@ mod tests {
                 ownership_verified: true,
                 lifecycle: DiscoveredLifecycle::Listening,
                 worker_present: true,
+                remote_busy: None,
+                process_evidence_complete: true,
                 selector_present: Some(true),
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
@@ -5218,6 +5809,8 @@ mod tests {
                 ownership_verified: true,
                 lifecycle: DiscoveredLifecycle::Listening,
                 worker_present: false,
+                remote_busy: None,
+                process_evidence_complete: true,
                 selector_present: Some(false),
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
@@ -5231,6 +5824,8 @@ mod tests {
                 ownership_verified: true,
                 lifecycle: DiscoveredLifecycle::Listening,
                 worker_present: true,
+                remote_busy: None,
+                process_evidence_complete: true,
                 selector_present: Some(true),
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
@@ -5408,6 +6003,8 @@ mod tests {
             ownership_verified: true,
             lifecycle: DiscoveredLifecycle::Listening,
             worker_present: false,
+            remote_busy: None,
+            process_evidence_complete: true,
             selector_present: Some(false), // Needs to be advertised!
             selector_observation_unknown: false,
             legacy_generic_label_routing: false,
@@ -5521,6 +6118,8 @@ mod tests {
             ownership_verified: true,
             lifecycle: DiscoveredLifecycle::Listening,
             worker_present: false,
+            remote_busy: None,
+            process_evidence_complete: true,
             selector_present: Some(false),
             selector_observation_unknown: false,
             legacy_generic_label_routing: false,
@@ -5667,7 +6266,7 @@ mod tests {
         assert!(!obs[0].selector_observation_unknown);
 
         // 2. Withdrawal through coordinator
-        assert!(backend.withdraw_selector(&scope, 555).unwrap());
+        assert!(backend.withdraw_selector(&scope, 555).unwrap().0);
         let obs_after_withdraw = backend.observe_runners(&["runner-c2".to_string()]);
         assert_eq!(obs_after_withdraw[0].selector_present, Some(false));
         assert!(!obs_after_withdraw[0].selector_observation_unknown);
@@ -5942,6 +6541,8 @@ mod tests {
                 ownership_verified: true,
                 lifecycle: DiscoveredLifecycle::Busy,
                 worker_present: true,
+                remote_busy: None,
+                process_evidence_complete: true,
                 selector_present: Some(true),
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
@@ -5955,6 +6556,8 @@ mod tests {
                 ownership_verified: true,
                 lifecycle: DiscoveredLifecycle::Stopped,
                 worker_present: false,
+                remote_busy: None,
+                process_evidence_complete: true,
                 selector_present: Some(false),
                 selector_observation_unknown: false,
                 legacy_generic_label_routing: false,
@@ -6658,5 +7261,791 @@ mod tests {
         assert_eq!(busy.listener_state, Some(crate::DiscoveredLifecycle::Busy));
         assert_eq!(busy.lifecycle, crate::DiscoveredLifecycle::Busy);
         assert!(busy.worker_present);
+    }
+
+    fn mark_all_managed(
+        core: &mut AgentCore<QueueObserver, RecordingReconciler, MemoryConfigStore>,
+    ) {
+        let mut registry = core.runner_registry().clone();
+        for record in &mut registry.records {
+            record.managed_admission = true;
+        }
+        core.runner_registry = crate::RunnerRegistryEditor::new(registry).unwrap();
+    }
+
+    fn obs(
+        key: &str,
+        lifecycle: DiscoveredLifecycle,
+        worker_present: bool,
+        selector_present: Option<bool>,
+        selector_unknown: bool,
+    ) -> PerRunnerObservation {
+        PerRunnerObservation {
+            local_runner_key: key.to_owned(),
+            ownership_verified: true,
+            lifecycle,
+            worker_present,
+            remote_busy: None,
+            process_evidence_complete: true,
+            selector_present,
+            selector_observation_unknown: selector_unknown,
+            legacy_generic_label_routing: false,
+            same_scope_managed_collision: false,
+            scm_state: Some(lifecycle),
+            listener_state: Some(lifecycle),
+            reason_code: None,
+        }
+    }
+
+    #[test]
+    fn r01_multi_runner_aggregate_drain_truth_table() {
+        let root = temporary_root();
+        let mock_scm = crate::MockScmBackend::new();
+        let helper = PrivilegedScmHelper::new(mock_scm, LiveScmExecutionGate::CLOSED);
+        let sandbox_backend = Arc::new(SandboxMultiRunnerLifecycleBackend::new(helper));
+        let mut core = AgentCore::with_registry_store(
+            QueueObserver::new(vec![healthy_observation(); 24]),
+            RecordingReconciler::default(),
+            MemoryConfigStore::new(AgentConfig::default()),
+            build(),
+            Box::new(crate::FileRegistryStore::new(root.join("reg.json"))),
+        )
+        .unwrap();
+        core.set_multi_runner_backend(sandbox_backend.clone());
+        let identity = crate::OpaqueIdentityReference::new(
+            crate::WINDOWS_SID_SHA256_IDENTITY_PROVIDER,
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        )
+        .unwrap();
+        let home = root.join("runner-drain");
+        fs::create_dir_all(&home).unwrap();
+        core.set_runner_discovery(DiscoveryReport {
+            schema_version: crate::RUNNER_DISCOVERY_SCHEMA_VERSION,
+            read_only: true,
+            exhaustive: false,
+            service_enumeration: crate::DiscoveryEnumerationStatus::Ok,
+            session_enumeration: crate::DiscoveryEnumerationStatus::Ok,
+            process_observation: crate::DiscoveryEnumerationStatus::Ok,
+            candidates: vec![crate::DiscoveredRunner {
+                local_discovery_key: "runner-drain".to_owned(),
+                disposition: crate::DiscoveryDisposition::ObservedOnly,
+                refusal: None,
+                backend: crate::RunnerBackendKind::WindowsService,
+                identity: crate::DiscoveredRunnerIdentity {
+                    registration_scope: Some(crate::RegistrationScope::Repository {
+                        owner: "org".to_owned(),
+                        repository: "runner-drain".to_owned(),
+                    }),
+                    runner_id: Some(77),
+                    expected_runner_name: Some("runner-drain".to_owned()),
+                    runner_home: home.clone(),
+                    work_root: Some(home.join("_work")),
+                    execution_identity_ref: Some(identity),
+                },
+                service: Some(crate::DiscoveredServiceBinding {
+                    service_name: "actions.runner.runner-drain".to_owned(),
+                    display_name: None,
+                    image_path: None,
+                    state: DiscoveredLifecycle::Listening,
+                }),
+                session: None,
+                capabilities: crate::DiscoveryCapabilities {
+                    service_control_contract: true,
+                    user_session_control_contract: false,
+                    enrollment_eligible: true,
+                },
+                same_scope_collision: false,
+                observed_lifecycle: DiscoveredLifecycle::Listening,
+            }],
+        });
+        core.handle_command(AgentCommand::RunnersEnroll {
+            local_runner_key: "runner-drain".to_owned(),
+            prepare_only: false,
+        })
+        .unwrap();
+        mark_all_managed(&mut core);
+        assert!(core.has_active_managed_runners());
+        assert!(core.has_runner_control_authority(false));
+
+        // 1) Busy worker while draining -> never Drained.
+        core.handle_command(AgentCommand::SetMode {
+            mode: UserMode::Work,
+        })
+        .unwrap();
+        sandbox_backend.set_observations(vec![obs(
+            "runner-drain",
+            DiscoveredLifecycle::Busy,
+            true,
+            Some(true),
+            false,
+        )]);
+        let busy = core.observe_decide_reconcile().unwrap();
+        assert!(busy.admission_control.active_bound_worker);
+        assert_ne!(
+            busy.admission_control.lifecycle,
+            AdmissionLifecycleState::Drained
+        );
+        assert_eq!(busy.achieved_node_state, None);
+        assert!(sandbox_backend
+            .withdrawn_selectors()
+            .iter()
+            .any(|(_, id)| *id == 77));
+
+        // 2) Selector readback still present (unverified withdraw) -> Withdrawing.
+        sandbox_backend.set_selector_dispatch_verified(false);
+        sandbox_backend.set_observations(vec![obs(
+            "runner-drain",
+            DiscoveredLifecycle::Listening,
+            false,
+            Some(true),
+            false,
+        )]);
+        let withdrawing = core.observe_decide_reconcile().unwrap();
+        assert_eq!(
+            withdrawing.admission_control.lifecycle,
+            AdmissionLifecycleState::Withdrawing
+        );
+        assert_eq!(withdrawing.achieved_node_state, None);
+        assert!(!withdrawing.admission_control.active_bound_worker);
+        sandbox_backend.set_selector_dispatch_verified(true);
+
+        // Busy worker with selector already absent -> DrainPending, never Drained.
+        sandbox_backend.set_observations(vec![obs(
+            "runner-drain",
+            DiscoveredLifecycle::Busy,
+            true,
+            Some(false),
+            false,
+        )]);
+        let busy_absent = core.observe_decide_reconcile().unwrap();
+        assert_eq!(
+            busy_absent.admission_control.lifecycle,
+            AdmissionLifecycleState::DrainPending
+        );
+        assert_eq!(busy_absent.achieved_node_state, None);
+
+        // 3) Unknown / incomplete observation -> fail closed.
+        sandbox_backend.set_observations(vec![PerRunnerObservation {
+            local_runner_key: "runner-drain".to_owned(),
+            ownership_verified: false,
+            lifecycle: DiscoveredLifecycle::Unknown,
+            worker_present: false,
+            remote_busy: None,
+            process_evidence_complete: true,
+            selector_present: None,
+            selector_observation_unknown: true,
+            legacy_generic_label_routing: false,
+            same_scope_managed_collision: false,
+            scm_state: Some(DiscoveredLifecycle::Unknown),
+            listener_state: None,
+            reason_code: Some("runners-process-evidence-incomplete"),
+        }]);
+        let unknown = core.observe_decide_reconcile().unwrap();
+        assert_eq!(
+            unknown.admission_control.lifecycle,
+            AdmissionLifecycleState::Unknown
+        );
+        assert_eq!(unknown.achieved_node_state, None);
+
+        // 4) Selector confirmed absent + idle -> genuine Drained.
+        sandbox_backend.set_observations(vec![obs(
+            "runner-drain",
+            DiscoveredLifecycle::Listening,
+            false,
+            Some(false),
+            false,
+        )]);
+        let drained = core.observe_decide_reconcile().unwrap();
+        assert_eq!(
+            drained.admission_control.lifecycle,
+            AdmissionLifecycleState::Drained
+        );
+        assert_eq!(
+            drained.admission_control.selector,
+            AdmissionSelectorState::Absent
+        );
+        assert!(!drained.admission_control.active_bound_worker);
+        assert_eq!(drained.achieved_node_state, Some(crate::NodeState::Drained));
+
+        // 5) Zero managed runners -> NotConfigured and no runner-control authority.
+        let mut empty = AgentCore::new(
+            QueueObserver::new(vec![healthy_observation(); 4]),
+            RecordingReconciler::default(),
+            MemoryConfigStore::default(),
+            build(),
+        )
+        .unwrap();
+        empty.set_multi_runner_backend(sandbox_backend.clone());
+        assert!(!empty.has_active_managed_runners());
+        assert!(!empty.has_runner_control_authority(false));
+        let not_configured = empty.observe_decide_reconcile().unwrap();
+        assert_eq!(
+            not_configured.admission_control.lifecycle,
+            AdmissionLifecycleState::NotConfigured
+        );
+        assert_eq!(not_configured.achieved_node_state, None);
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn r01_multi_runner_full_converged_and_unmanaged_ignored() {
+        let root = temporary_root();
+        let mock_scm = crate::MockScmBackend::new();
+        let helper = PrivilegedScmHelper::new(mock_scm, LiveScmExecutionGate::CLOSED);
+        let sandbox_backend = Arc::new(SandboxMultiRunnerLifecycleBackend::new(helper));
+        let mut core = AgentCore::with_registry_store(
+            QueueObserver::new(vec![healthy_observation(); 12]),
+            RecordingReconciler::default(),
+            MemoryConfigStore::new(AgentConfig::default()),
+            build(),
+            Box::new(crate::FileRegistryStore::new(root.join("reg.json"))),
+        )
+        .unwrap();
+        core.set_multi_runner_backend(sandbox_backend.clone());
+        let identity = crate::OpaqueIdentityReference::new(
+            crate::WINDOWS_SID_SHA256_IDENTITY_PROVIDER,
+            "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        )
+        .unwrap();
+        let home = root.join("runner-full");
+        fs::create_dir_all(&home).unwrap();
+        core.set_runner_discovery(DiscoveryReport {
+            schema_version: crate::RUNNER_DISCOVERY_SCHEMA_VERSION,
+            read_only: true,
+            exhaustive: false,
+            service_enumeration: crate::DiscoveryEnumerationStatus::Ok,
+            session_enumeration: crate::DiscoveryEnumerationStatus::Ok,
+            process_observation: crate::DiscoveryEnumerationStatus::Ok,
+            candidates: vec![crate::DiscoveredRunner {
+                local_discovery_key: "runner-full".to_owned(),
+                disposition: crate::DiscoveryDisposition::ObservedOnly,
+                refusal: None,
+                backend: crate::RunnerBackendKind::WindowsService,
+                identity: crate::DiscoveredRunnerIdentity {
+                    registration_scope: Some(crate::RegistrationScope::Repository {
+                        owner: "org".to_owned(),
+                        repository: "runner-full".to_owned(),
+                    }),
+                    runner_id: Some(88),
+                    expected_runner_name: Some("runner-full".to_owned()),
+                    runner_home: home.clone(),
+                    work_root: Some(home.join("_work")),
+                    execution_identity_ref: Some(identity),
+                },
+                service: Some(crate::DiscoveredServiceBinding {
+                    service_name: "actions.runner.runner-full".to_owned(),
+                    display_name: None,
+                    image_path: None,
+                    state: DiscoveredLifecycle::Listening,
+                }),
+                session: None,
+                capabilities: crate::DiscoveryCapabilities {
+                    service_control_contract: true,
+                    user_session_control_contract: false,
+                    enrollment_eligible: true,
+                },
+                same_scope_collision: false,
+                observed_lifecycle: DiscoveredLifecycle::Listening,
+            }],
+        });
+        core.handle_command(AgentCommand::RunnersEnroll {
+            local_runner_key: "runner-full".to_owned(),
+            prepare_only: false,
+        })
+        .unwrap();
+        // Unmanaged enrollment must not claim aggregate admission authority.
+        assert!(!core.has_active_managed_runners());
+        sandbox_backend.set_observations(vec![obs(
+            "runner-full",
+            DiscoveredLifecycle::Listening,
+            false,
+            Some(true),
+            false,
+        )]);
+        core.handle_command(AgentCommand::SetMode {
+            mode: UserMode::ForceCi,
+        })
+        .unwrap();
+        let unmanaged = core.observe_decide_reconcile().unwrap();
+        assert_eq!(
+            unmanaged.admission_control.lifecycle,
+            AdmissionLifecycleState::NotConfigured
+        );
+
+        mark_all_managed(&mut core);
+        sandbox_backend.set_observations(vec![obs(
+            "runner-full",
+            DiscoveredLifecycle::Listening,
+            false,
+            Some(true),
+            false,
+        )]);
+        let full = core.observe_decide_reconcile().unwrap();
+        assert_eq!(
+            full.admission_control.lifecycle,
+            AdmissionLifecycleState::Listening
+        );
+        assert_eq!(
+            full.admission_control.selector,
+            AdmissionSelectorState::Present
+        );
+        assert_eq!(full.achieved_node_state, Some(crate::NodeState::Full));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn remote_busy_blocks_aggregate_drained_and_exit_authority_follows_managed() {
+        let root = temporary_root();
+        let mock_scm = crate::MockScmBackend::new();
+        let helper = PrivilegedScmHelper::new(mock_scm, LiveScmExecutionGate::CLOSED);
+        let sandbox_backend = Arc::new(SandboxMultiRunnerLifecycleBackend::new(helper));
+        let mut core = AgentCore::with_registry_store(
+            QueueObserver::new(vec![healthy_observation(); 24]),
+            RecordingReconciler::default(),
+            MemoryConfigStore::new(AgentConfig::default()),
+            build(),
+            Box::new(crate::FileRegistryStore::new(root.join("reg.json"))),
+        )
+        .unwrap();
+        core.set_multi_runner_backend(sandbox_backend.clone());
+        let identity = crate::OpaqueIdentityReference::new(
+            crate::WINDOWS_SID_SHA256_IDENTITY_PROVIDER,
+            "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        )
+        .unwrap();
+        let scope = RegistrationScope::Repository {
+            owner: "fixture-owner".to_owned(),
+            repository: "remote-busy".to_owned(),
+        };
+        let record = RunnerRecord {
+            local_runner_key: "runner-busy".to_owned(),
+            registration_scope: scope,
+            runner_id: 42,
+            expected_runner_name: "fixture-42".to_owned(),
+            runner_home: root.join("home"),
+            work_root: root.join("work"),
+            execution_identity_ref: identity,
+            backend: RegistryBackendBinding::UserSession,
+            enrollment_state: EnrollmentState::Enrolled,
+            desired_enabled: false,
+            managed_admission: true,
+            credential_ref: Some(
+                crate::CredentialReference::new(
+                    crate::WINDOWS_CREDENTIAL_MANAGER_PROVIDER,
+                    "fixture-ref",
+                )
+                .unwrap(),
+            ),
+        };
+        core.runner_registry = crate::RunnerRegistryEditor::new(RunnerRegistry {
+            schema_version: crate::RUNNER_REGISTRY_SCHEMA_VERSION,
+            records: vec![record],
+            legacy_v01_binding_key: None,
+        })
+        .unwrap();
+
+        let mut busy_obs = obs(
+            "runner-busy",
+            DiscoveredLifecycle::Stopped,
+            false,
+            Some(false),
+            false,
+        );
+        busy_obs.remote_busy = Some(true);
+        sandbox_backend.set_observations(vec![busy_obs]);
+        let snapshot = core.observe_decide_reconcile().unwrap();
+        assert_ne!(
+            snapshot.admission_control.lifecycle,
+            AdmissionLifecycleState::Drained
+        );
+        assert!(snapshot.admission_control.active_bound_worker);
+
+        assert!(core.has_runner_control_authority(true));
+        let mut cleared = core.runner_registry.registry().clone();
+        for record in &mut cleared.records {
+            record.managed_admission = false;
+        }
+        core.runner_registry = crate::RunnerRegistryEditor::new(cleared).unwrap();
+        assert!(
+            !core.has_runner_control_authority(true),
+            "legacy Configured must not keep authority after last managed runner is detached"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn rejected_disable_with_credential_leaves_registry_unchanged() {
+        struct OkCreds;
+        impl crate::CredentialProvider for OkCreds {
+            fn resolve(
+                &mut self,
+                _reference: &crate::CredentialReference,
+            ) -> Result<crate::CredentialLease, crate::AdmissionBackendError> {
+                crate::CredentialLease::from_secret(b"synthetic-token-shape")
+                    .map_err(|_| crate::AdmissionBackendError::CredentialMalformed)
+            }
+        }
+        struct OkId;
+        impl crate::AdmissionIdentityProbe for OkId {
+            fn prove_exact_runner(
+                &mut self,
+                _scope: &RegistrationScope,
+                _runner_id: u64,
+                _expected_runner_name: &str,
+                _credential_ref: &crate::CredentialReference,
+            ) -> Result<(), crate::RegistryError> {
+                Ok(())
+            }
+        }
+        struct OkMeta;
+        impl crate::LocalRunnerMetadataProbe for OkMeta {
+            fn prove_local_metadata(
+                &mut self,
+                _record: &RunnerRecord,
+                _credential_ref: &crate::CredentialReference,
+            ) -> Result<(), crate::RegistryError> {
+                Ok(())
+            }
+        }
+
+        let root = temporary_root();
+        let mut core = AgentCore::with_registry_store(
+            QueueObserver::new(vec![healthy_observation(); 8]),
+            RecordingReconciler::default(),
+            MemoryConfigStore::new(AgentConfig::default()),
+            build(),
+            Box::new(crate::FileRegistryStore::new(root.join("reg.json"))),
+        )
+        .unwrap();
+        let identity = crate::OpaqueIdentityReference::new(
+            crate::WINDOWS_SID_SHA256_IDENTITY_PROVIDER,
+            "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        )
+        .unwrap();
+        let record = RunnerRecord {
+            local_runner_key: "runner-cfg".to_owned(),
+            registration_scope: RegistrationScope::Repository {
+                owner: "fixture-owner".to_owned(),
+                repository: "cfg".to_owned(),
+            },
+            runner_id: 7,
+            expected_runner_name: "fixture-7".to_owned(),
+            runner_home: root.join("home"),
+            work_root: root.join("work"),
+            execution_identity_ref: identity,
+            backend: RegistryBackendBinding::UserSession,
+            enrollment_state: EnrollmentState::Enrolled,
+            desired_enabled: true,
+            managed_admission: true,
+            credential_ref: Some(
+                crate::CredentialReference::new(
+                    crate::WINDOWS_CREDENTIAL_MANAGER_PROVIDER,
+                    "original-ref",
+                )
+                .unwrap(),
+            ),
+        };
+        core.runner_registry = crate::RunnerRegistryEditor::new(RunnerRegistry {
+            schema_version: crate::RUNNER_REGISTRY_SCHEMA_VERSION,
+            records: vec![record],
+            legacy_v01_binding_key: None,
+        })
+        .unwrap();
+        let before = core.runner_registry.clone();
+        let response = core
+            .configure_admission_with(
+                "runner-cfg",
+                false,
+                Some(
+                    crate::CredentialReference::new(
+                        crate::WINDOWS_CREDENTIAL_MANAGER_PROVIDER,
+                        "other-ref",
+                    )
+                    .unwrap(),
+                ),
+                false,
+                &mut OkCreds,
+                &mut OkId,
+                &mut OkMeta,
+            )
+            .unwrap();
+        assert!(matches!(
+            response,
+            AgentResponse::Rejected { reason_code }
+            if reason_code.as_str() == "runners-admission-credential-invalid"
+        ));
+        assert!(core.runner_registry.registry() == before.registry());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn missing_post_withdrawal_refresh_defers_drained() {
+        let root = temporary_root();
+        let mock_scm = crate::MockScmBackend::new();
+        let helper = PrivilegedScmHelper::new(mock_scm, LiveScmExecutionGate::CLOSED);
+        let sandbox_backend = Arc::new(SandboxMultiRunnerLifecycleBackend::new(helper));
+        sandbox_backend.set_selector_dispatch_verified(true);
+        let mut core = AgentCore::with_registry_store(
+            QueueObserver::new(vec![healthy_observation(); 24]),
+            RecordingReconciler::default(),
+            MemoryConfigStore::new(AgentConfig::default()),
+            build(),
+            Box::new(crate::FileRegistryStore::new(root.join("reg.json"))),
+        )
+        .unwrap();
+        core.set_multi_runner_backend(sandbox_backend.clone());
+        let identity = crate::OpaqueIdentityReference::new(
+            crate::WINDOWS_SID_SHA256_IDENTITY_PROVIDER,
+            "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        )
+        .unwrap();
+        let record = RunnerRecord {
+            local_runner_key: "runner-refresh".to_owned(),
+            registration_scope: RegistrationScope::Repository {
+                owner: "fixture-owner".to_owned(),
+                repository: "refresh".to_owned(),
+            },
+            runner_id: 55,
+            expected_runner_name: "fixture-55".to_owned(),
+            runner_home: root.join("home"),
+            work_root: root.join("work"),
+            execution_identity_ref: identity,
+            backend: RegistryBackendBinding::UserSession,
+            enrollment_state: EnrollmentState::Enrolled,
+            desired_enabled: false,
+            managed_admission: true,
+            credential_ref: Some(
+                crate::CredentialReference::new(
+                    crate::WINDOWS_CREDENTIAL_MANAGER_PROVIDER,
+                    "fixture-ref",
+                )
+                .unwrap(),
+            ),
+        };
+        core.runner_registry = crate::RunnerRegistryEditor::new(RunnerRegistry {
+            schema_version: crate::RUNNER_REGISTRY_SCHEMA_VERSION,
+            records: vec![record],
+            legacy_v01_binding_key: None,
+        })
+        .unwrap();
+        // Pre-withdrawal observation shows selector present; refresh returns empty.
+        sandbox_backend.set_observations(vec![obs(
+            "runner-refresh",
+            DiscoveredLifecycle::Listening,
+            false,
+            Some(true),
+            false,
+        )]);
+        core.handle_command(AgentCommand::SetMode {
+            mode: UserMode::Work,
+        })
+        .unwrap();
+        // Clear observations so post-withdrawal refresh is missing.
+        sandbox_backend.set_observations(Vec::new());
+        let snapshot = core.observe_decide_reconcile().unwrap();
+        assert_ne!(
+            snapshot.admission_control.lifecycle,
+            AdmissionLifecycleState::Drained
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn sibling_idle_post_withdrawal_refresh_does_not_satisfy_target() {
+        let root = temporary_root();
+        let mock_scm = crate::MockScmBackend::new();
+        let helper = PrivilegedScmHelper::new(mock_scm, LiveScmExecutionGate::CLOSED);
+        let sandbox_backend = Arc::new(SandboxMultiRunnerLifecycleBackend::new(helper));
+        sandbox_backend.set_selector_dispatch_verified(true);
+        let mut core = AgentCore::with_registry_store(
+            QueueObserver::new(vec![healthy_observation(); 24]),
+            RecordingReconciler::default(),
+            MemoryConfigStore::new(AgentConfig::default()),
+            build(),
+            Box::new(crate::FileRegistryStore::new(root.join("reg.json"))),
+        )
+        .unwrap();
+        core.set_multi_runner_backend(sandbox_backend.clone());
+        let identity = crate::OpaqueIdentityReference::new(
+            crate::WINDOWS_SID_SHA256_IDENTITY_PROVIDER,
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        )
+        .unwrap();
+        let record = RunnerRecord {
+            local_runner_key: "runner-target".to_owned(),
+            registration_scope: RegistrationScope::Repository {
+                owner: "fixture-owner".to_owned(),
+                repository: "target".to_owned(),
+            },
+            runner_id: 56,
+            expected_runner_name: "fixture-56".to_owned(),
+            runner_home: root.join("home"),
+            work_root: root.join("work"),
+            execution_identity_ref: identity,
+            backend: RegistryBackendBinding::UserSession,
+            enrollment_state: EnrollmentState::Enrolled,
+            desired_enabled: false,
+            managed_admission: true,
+            credential_ref: Some(
+                crate::CredentialReference::new(
+                    crate::WINDOWS_CREDENTIAL_MANAGER_PROVIDER,
+                    "fixture-ref",
+                )
+                .unwrap(),
+            ),
+        };
+        core.runner_registry = crate::RunnerRegistryEditor::new(RunnerRegistry {
+            schema_version: crate::RUNNER_REGISTRY_SCHEMA_VERSION,
+            records: vec![record],
+            legacy_v01_binding_key: None,
+        })
+        .unwrap();
+        core.handle_command(AgentCommand::SetMode {
+            mode: UserMode::Work,
+        })
+        .unwrap();
+        // Only a sibling idle observation is available on refresh; unmatched keys
+        // must not satisfy the target's post-withdrawal evidence.
+        let mut sibling = obs(
+            "runner-sibling",
+            DiscoveredLifecycle::Stopped,
+            false,
+            Some(false),
+            false,
+        );
+        sibling.remote_busy = Some(false);
+        sandbox_backend.set_observations(vec![sibling]);
+        let snapshot = core.observe_decide_reconcile().unwrap();
+        assert_ne!(
+            snapshot.admission_control.lifecycle,
+            AdmissionLifecycleState::Drained
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn configure_disable_ignores_sibling_idle_observation() {
+        struct OkCreds;
+        impl crate::CredentialProvider for OkCreds {
+            fn resolve(
+                &mut self,
+                _reference: &crate::CredentialReference,
+            ) -> Result<crate::CredentialLease, crate::AdmissionBackendError> {
+                crate::CredentialLease::from_secret(b"synthetic-token-shape")
+                    .map_err(|_| crate::AdmissionBackendError::CredentialMalformed)
+            }
+        }
+        struct OkId;
+        impl crate::AdmissionIdentityProbe for OkId {
+            fn prove_exact_runner(
+                &mut self,
+                _scope: &RegistrationScope,
+                _runner_id: u64,
+                _expected_runner_name: &str,
+                _credential_ref: &crate::CredentialReference,
+            ) -> Result<(), crate::RegistryError> {
+                Ok(())
+            }
+        }
+        struct OkMeta;
+        impl crate::LocalRunnerMetadataProbe for OkMeta {
+            fn prove_local_metadata(
+                &mut self,
+                _record: &RunnerRecord,
+                _credential_ref: &crate::CredentialReference,
+            ) -> Result<(), crate::RegistryError> {
+                Ok(())
+            }
+        }
+
+        let root = temporary_root();
+        let mock_scm = crate::MockScmBackend::new();
+        let helper = PrivilegedScmHelper::new(mock_scm, LiveScmExecutionGate::CLOSED);
+        let sandbox_backend = Arc::new(SandboxMultiRunnerLifecycleBackend::new(helper));
+        let mut core = AgentCore::with_registry_store(
+            QueueObserver::new(vec![healthy_observation(); 8]),
+            RecordingReconciler::default(),
+            MemoryConfigStore::new(AgentConfig::default()),
+            build(),
+            Box::new(crate::FileRegistryStore::new(root.join("reg.json"))),
+        )
+        .unwrap();
+        core.set_multi_runner_backend(sandbox_backend.clone());
+        let identity = crate::OpaqueIdentityReference::new(
+            crate::WINDOWS_SID_SHA256_IDENTITY_PROVIDER,
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        )
+        .unwrap();
+        let record = RunnerRecord {
+            local_runner_key: "runner-cfg".to_owned(),
+            registration_scope: RegistrationScope::Repository {
+                owner: "fixture-owner".to_owned(),
+                repository: "cfg".to_owned(),
+            },
+            runner_id: 8,
+            expected_runner_name: "fixture-8".to_owned(),
+            runner_home: root.join("home"),
+            work_root: root.join("work"),
+            execution_identity_ref: identity,
+            backend: RegistryBackendBinding::UserSession,
+            enrollment_state: EnrollmentState::Enrolled,
+            desired_enabled: true,
+            managed_admission: true,
+            credential_ref: Some(
+                crate::CredentialReference::new(
+                    crate::WINDOWS_CREDENTIAL_MANAGER_PROVIDER,
+                    "original-ref",
+                )
+                .unwrap(),
+            ),
+        };
+        core.runner_registry = crate::RunnerRegistryEditor::new(RunnerRegistry {
+            schema_version: crate::RUNNER_REGISTRY_SCHEMA_VERSION,
+            records: vec![record],
+            legacy_v01_binding_key: None,
+        })
+        .unwrap();
+        let before = core.runner_registry.clone();
+        // Sibling idle+complete is listed first so a naive .first() would pass
+        // disable gates for a still-busy target.
+        let mut sibling = obs(
+            "runner-sibling",
+            DiscoveredLifecycle::Stopped,
+            false,
+            Some(false),
+            false,
+        );
+        sibling.remote_busy = Some(false);
+        sibling.listener_state = Some(DiscoveredLifecycle::Stopped);
+        let mut target = obs(
+            "runner-cfg",
+            DiscoveredLifecycle::Busy,
+            true,
+            Some(true),
+            false,
+        );
+        target.remote_busy = Some(true);
+        sandbox_backend.set_observations(vec![sibling, target]);
+        let response = core
+            .configure_admission_with(
+                "runner-cfg",
+                false,
+                None,
+                false,
+                &mut OkCreds,
+                &mut OkId,
+                &mut OkMeta,
+            )
+            .unwrap();
+        assert!(matches!(
+            response,
+            AgentResponse::Rejected { reason_code }
+            if reason_code.as_str() == "runners-admission-withdrawal-pending"
+                || reason_code.as_str() == "runners-process-evidence-incomplete"
+                || reason_code.as_str() == "runners-ownership-unverified"
+        ));
+        assert!(core.runner_registry.registry() == before.registry());
+        let _ = fs::remove_dir_all(root);
     }
 }

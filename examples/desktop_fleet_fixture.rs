@@ -88,6 +88,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 item_applied: None,
                 item_reason_code: None,
                 observation: None,
+                credential_ref_key: None,
             }
         })
         .collect::<Vec<_>>();

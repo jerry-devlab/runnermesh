@@ -1900,6 +1900,8 @@ pub struct ScmExactSnapshot {
     pub listener_state: Option<DiscoveredLifecycle>,
     /// Independent `Runner.Worker` presence from process observation.
     pub worker_present: Option<bool>,
+    /// Whether Worker/Listener process observation completed (Some for Actions Runner images).
+    pub process_evidence_complete: Option<bool>,
 }
 
 /// Injectable SCM transport. Production Windows adapter must honor the live gate.
@@ -2151,6 +2153,7 @@ impl ScmControlBackend for MockScmBackend {
             execution_identity_token: record.execution_identity_token,
             listener_state,
             worker_present,
+            process_evidence_complete: Some(true),
         })
     }
 
@@ -3518,7 +3521,7 @@ fn windows_query_exact(service_name: &str) -> Result<ScmExactSnapshot, ScmApiErr
         // Keep raw SCM `state` separate from independent Actions Runner
         // Listener/Worker process evidence. Ordinary Windows services leave
         // process-derived listener/worker facets unset.
-        let (listener_state, worker_present) = if clean_image
+        let (listener_state, worker_present, process_evidence_complete) = if clean_image
             .is_some_and(is_actions_runner_service_image)
         {
             let runner_home = clean_image.and_then(|p| {
@@ -3539,12 +3542,12 @@ fn windows_query_exact(service_name: &str) -> Result<ScmExactSnapshot, ScmApiErr
                     worker_active,
                     obs_ok,
                 );
-                (Some(derived), Some(worker_active))
+                (Some(derived), Some(worker_active), Some(obs_ok))
             } else {
-                (None, None)
+                (None, None, Some(false))
             }
         } else {
-            (None, None)
+            (None, None, None)
         };
 
         let _ = ERROR_SERVICE_DOES_NOT_EXIST;
@@ -3552,6 +3555,7 @@ fn windows_query_exact(service_name: &str) -> Result<ScmExactSnapshot, ScmApiErr
             service_snapshot_from_scm_config(service_name, &image, &start_name, state, start_mode);
         snapshot.listener_state = listener_state;
         snapshot.worker_present = worker_present;
+        snapshot.process_evidence_complete = process_evidence_complete;
         Ok(snapshot)
     }
 }
@@ -3577,6 +3581,7 @@ fn service_snapshot_from_scm_config(
         execution_identity_token: identity.map(|identity| identity.key).unwrap_or_default(),
         listener_state: None,
         worker_present: None,
+        process_evidence_complete: None,
     }
 }
 
