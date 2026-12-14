@@ -6,13 +6,14 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use runnermesh::{
-    handle_runners_command, observe_runner_processes_with_pids_from_images_with_exclusions,
+    classify_service_discovery_observation, handle_runners_command, intersect_stable_scm_services,
+    observe_runner_processes_with_pids_from_images_with_exclusions,
     sibling_excluded_runner_process_ids, AgentCommand, DiscoveredLifecycle, DiscoveredRunner,
     DiscoveredRunnerIdentity, DiscoveredServiceBinding, DiscoveredSessionBinding,
     DiscoveryCapabilities, DiscoveryDisposition, DiscoveryEnumerationStatus, DiscoveryReport,
     OpaqueIdentityReference, ProcessImage, RegistrationScope, RegistryError, RunnerBackendKind,
-    RunnerRegistry, RunnerRegistryEditor, SiblingServiceExclusion, RUNNER_DISCOVERY_SCHEMA_VERSION,
-    WINDOWS_SID_SHA256_IDENTITY_PROVIDER,
+    RunnerRegistry, RunnerRegistryEditor, ScmServiceRunState, SiblingServiceExclusion,
+    RUNNER_DISCOVERY_SCHEMA_VERSION, WINDOWS_SID_SHA256_IDENTITY_PROVIDER,
 };
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -66,6 +67,7 @@ impl TempFixture {
                 user_matches_current: Some(false),
                 user_sid: Some("S-1-5-20".to_owned()),
                 parent_process_id: Some(4),
+                creation_time_us: Some(10_000),
             },
             ProcessImage {
                 process_id: 1001,
@@ -74,6 +76,7 @@ impl TempFixture {
                 user_matches_current: None,
                 user_sid: None,
                 parent_process_id: Some(1000),
+                creation_time_us: Some(11_000),
             },
             ProcessImage {
                 process_id: 2001,
@@ -82,6 +85,7 @@ impl TempFixture {
                 user_matches_current: Some(true),
                 user_sid: Some("S-1-5-21-fixture".to_owned()),
                 parent_process_id: Some(3000),
+                creation_time_us: Some(20_000),
             },
         ]
     }
@@ -236,15 +240,11 @@ fn sibling_service_inaccessible_listener_does_not_poison_user_session() {
 fn conflicting_service_image_path_refuses_exclusion() {
     let fx = TempFixture::new("conflicting-path");
     let mut images = fx.mixed_identity_images();
-    // RunnerService.exe PID 1000 claims to live under home_b instead of home_a!
     images[0].executable_path = Some(fx.home_b.join("bin").join("RunnerService.exe"));
     let exclusions = vec![fx.sibling_a()];
 
     let excluded = sibling_excluded_runner_process_ids(&fx.home_b, &images, &exclusions);
-    assert!(
-        excluded.is_empty(),
-        "conflicting RunnerService.exe path must never exclude inaccessible children"
-    );
+    assert!(excluded.is_empty());
     let obs_b = observe_runner_processes_with_pids_from_images_with_exclusions(
         &fx.home_b,
         &images,
@@ -255,10 +255,134 @@ fn conflicting_service_image_path_refuses_exclusion() {
 }
 
 #[test]
+fn reused_parent_pid_for_listener_or_worker_refuses_exclusion() {
+    let fx = TempFixture::new("reused-ppid");
+    // Case A: orphaned Listener (created at 5_000) predates RunnerService (created at 10_000).
+    let mut images_listener = fx.mixed_identity_images();
+    images_listener[1].creation_time_us = Some(5_000);
+    let excluded_l =
+        sibling_excluded_runner_process_ids(&fx.home_b, &images_listener, &[fx.sibling_a()]);
+    assert!(
+        !excluded_l.contains(&1001),
+        "Listener older than its claimed RunnerService parent indicates PID reuse"
+    );
+    let obs_l = observe_runner_processes_with_pids_from_images_with_exclusions(
+        &fx.home_b,
+        &images_listener,
+        None,
+        &[fx.sibling_a()],
+    );
+    assert!(!obs_l.evidence_complete);
+
+    // Case B: orphaned Worker (created at 9_000) predates sibling Listener (created at 11_000).
+    let mut images_worker = fx.mixed_identity_images();
+    images_worker.push(ProcessImage {
+        process_id: 1002,
+        executable_name: "Runner.Worker.exe".to_owned(),
+        executable_path: None,
+        user_matches_current: None,
+        user_sid: None,
+        parent_process_id: Some(1001),
+        creation_time_us: Some(9_000),
+    });
+    let excluded_w =
+        sibling_excluded_runner_process_ids(&fx.home_b, &images_worker, &[fx.sibling_a()]);
+    assert!(excluded_w.contains(&1001));
+    assert!(
+        !excluded_w.contains(&1002),
+        "Worker older than sibling Listener indicates parent PID reuse and must fail closed"
+    );
+    let obs_w = observe_runner_processes_with_pids_from_images_with_exclusions(
+        &fx.home_b,
+        &images_worker,
+        None,
+        &[fx.sibling_a()],
+    );
+    assert!(!obs_w.evidence_complete);
+    assert!(obs_w.worker_present);
+    assert_eq!(obs_w.worker_pid, Some(1002));
+}
+
+#[test]
+fn missing_creation_time_refuses_exclusion_fail_closed() {
+    let fx = TempFixture::new("missing-ctime");
+    let mut images = fx.mixed_identity_images();
+    images[1].creation_time_us = None;
+    let excluded = sibling_excluded_runner_process_ids(&fx.home_b, &images, &[fx.sibling_a()]);
+    assert!(excluded.is_empty());
+    let obs_b = observe_runner_processes_with_pids_from_images_with_exclusions(
+        &fx.home_b,
+        &images,
+        None,
+        &[fx.sibling_a()],
+    );
+    assert!(!obs_b.evidence_complete);
+}
+
+#[test]
+fn transitional_scm_state_fails_closed_even_when_observation_clean() {
+    let (state, complete) = classify_service_discovery_observation(
+        ScmServiceRunState::Transitional,
+        false,
+        false,
+        true,
+    );
+    assert_eq!(state, DiscoveredLifecycle::Unknown);
+    assert!(!complete);
+
+    let (state_zero, complete_zero) =
+        classify_service_discovery_observation(ScmServiceRunState::Running(0), false, false, true);
+    assert_eq!(state_zero, DiscoveredLifecycle::Unknown);
+    assert!(!complete_zero);
+
+    let (state_stopped, complete_stopped) =
+        classify_service_discovery_observation(ScmServiceRunState::Stopped, false, false, true);
+    assert_eq!(state_stopped, DiscoveredLifecycle::Stopped);
+    assert!(complete_stopped);
+
+    let (state_running_no_listener, complete_no_listener) = classify_service_discovery_observation(
+        ScmServiceRunState::Running(4242),
+        false,
+        false,
+        true,
+    );
+    assert_eq!(state_running_no_listener, DiscoveredLifecycle::Unknown);
+    assert!(!complete_no_listener);
+}
+
+#[test]
+fn unstable_before_after_scm_intersection_drops_changed_or_vanished_pids() {
+    let fx = TempFixture::new("scm-intersect");
+    let before = vec![
+        SiblingServiceExclusion {
+            runner_home: fx.home_a.clone(),
+            service_pid: 1000,
+        },
+        SiblingServiceExclusion {
+            runner_home: fx.home_b.clone(),
+            service_pid: 2000,
+        },
+    ];
+    let after = vec![
+        SiblingServiceExclusion {
+            runner_home: fx.home_a.clone(),
+            service_pid: 1000,
+        },
+        SiblingServiceExclusion {
+            runner_home: fx.home_b.clone(),
+            service_pid: 2999, // PID changed between snapshots
+        },
+    ];
+    let stable = intersect_stable_scm_services(&before, &after);
+    assert_eq!(stable.len(), 1);
+    assert_eq!(stable[0].service_pid, 1000);
+    assert_eq!(stable[0].runner_home, fx.home_a);
+}
+
+#[test]
 fn non_direct_grandchild_worker_is_not_excluded() {
     let fx = TempFixture::new("non-direct-grandchild");
     let mut images = fx.mixed_identity_images();
-    // Intermediate non-Listener shell PID 1050 under RunnerService 1000 -> Worker 1099.
     images.push(ProcessImage {
         process_id: 1050,
         executable_name: "cmd.exe".to_owned(),
@@ -266,6 +390,7 @@ fn non_direct_grandchild_worker_is_not_excluded() {
         user_matches_current: None,
         user_sid: None,
         parent_process_id: Some(1000),
+        creation_time_us: Some(10_500),
     });
     images.push(ProcessImage {
         process_id: 1099,
@@ -274,15 +399,13 @@ fn non_direct_grandchild_worker_is_not_excluded() {
         user_matches_current: None,
         user_sid: None,
         parent_process_id: Some(1050),
+        creation_time_us: Some(12_000),
     });
     let exclusions = vec![fx.sibling_a()];
 
     let excluded = sibling_excluded_runner_process_ids(&fx.home_b, &images, &exclusions);
     assert!(excluded.contains(&1001));
-    assert!(
-        !excluded.contains(&1099),
-        "only direct Worker children of excluded sibling Listeners may be excluded"
-    );
+    assert!(!excluded.contains(&1099));
     let obs_b = observe_runner_processes_with_pids_from_images_with_exclusions(
         &fx.home_b,
         &images,
@@ -304,6 +427,7 @@ fn unattributable_inaccessible_listener_still_fails_closed_for_user_session() {
         user_matches_current: None,
         user_sid: None,
         parent_process_id: Some(9999),
+        creation_time_us: Some(15_000),
     });
     let obs_b = observe_runner_processes_with_pids_from_images_with_exclusions(
         &fx.home_b,
@@ -325,6 +449,7 @@ fn unattributable_inaccessible_worker_marks_busy_and_incomplete() {
         user_matches_current: None,
         user_sid: None,
         parent_process_id: Some(8888),
+        creation_time_us: Some(15_000),
     });
     let obs_b = observe_runner_processes_with_pids_from_images_with_exclusions(
         &fx.home_b,
@@ -348,6 +473,7 @@ fn sibling_service_inaccessible_worker_excluded_from_user_session_only() {
         user_matches_current: None,
         user_sid: None,
         parent_process_id: Some(1001),
+        creation_time_us: Some(12_000),
     });
     let exclusions = vec![fx.sibling_a()];
 

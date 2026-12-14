@@ -833,6 +833,7 @@ mod tests {
                 user_matches_current: Some(true),
                 user_sid: None,
                 parent_process_id: None,
+                creation_time_us: None,
             },
             crate::process_snapshot::ProcessImage {
                 process_id: 11,
@@ -841,6 +842,7 @@ mod tests {
                 user_matches_current: Some(true),
                 user_sid: None,
                 parent_process_id: None,
+                creation_time_us: None,
             },
         ];
 

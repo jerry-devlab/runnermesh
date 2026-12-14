@@ -8108,6 +8108,7 @@ mod tests {
             crate::ProcessImage {
                 process_id: 1000,
                 parent_process_id: Some(4),
+                creation_time_us: Some(10_000),
                 executable_name: "RunnerService.exe".to_owned(),
                 executable_path: None,
                 user_matches_current: None,
@@ -8116,6 +8117,7 @@ mod tests {
             crate::ProcessImage {
                 process_id: 1001,
                 parent_process_id: Some(1000),
+                creation_time_us: Some(11_000),
                 executable_name: "Runner.Listener.exe".to_owned(),
                 executable_path: None,
                 user_matches_current: None,
@@ -8124,6 +8126,7 @@ mod tests {
             crate::ProcessImage {
                 process_id: 2001,
                 parent_process_id: Some(500),
+                creation_time_us: Some(20_000),
                 executable_name: "Runner.Listener.exe".to_owned(),
                 executable_path: Some(home_b.join("bin").join("Runner.Listener.exe")),
                 user_matches_current: Some(true),

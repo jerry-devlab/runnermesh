@@ -2029,6 +2029,7 @@ fn regression_f01_inaccessible_worker_process_evidence_fails_closed() {
         user_matches_current: None,
         user_sid: None,
         parent_process_id: None,
+        creation_time_us: None,
     }];
 
     // 2. observe_runner_processes_from_images must NOT silently drop it!
@@ -2128,6 +2129,7 @@ fn regression_finding1_runner_ownership_verification_fails_closed() {
             user_matches_current: Some(false),
             user_sid: None,
             parent_process_id: None,
+            creation_time_us: None,
         },
         runnermesh::ProcessImage {
             process_id: 112,
@@ -2136,6 +2138,7 @@ fn regression_finding1_runner_ownership_verification_fails_closed() {
             user_matches_current: Some(false),
             user_sid: None,
             parent_process_id: None,
+            creation_time_us: None,
         },
     ];
     let (listener_f, worker_f, complete_f) =
@@ -2161,6 +2164,7 @@ fn regression_finding1_runner_ownership_verification_fails_closed() {
         user_matches_current: None,
         user_sid: None,
         parent_process_id: None,
+        creation_time_us: None,
     }];
     let (listener_a, worker_a, complete_a) =
         runnermesh::observe_runner_processes_from_images(&runner_home, &images_ambiguous);
@@ -2226,6 +2230,7 @@ fn regression_finding_r2_a_01_service_account_worker_prevents_stop_with_zero_cal
         user_matches_current: Some(false),
         user_sid: Some(service_sid.to_string()),
         parent_process_id: None,
+        creation_time_us: None,
     }];
 
     // Discovery with service identity must detect the active worker
@@ -2321,6 +2326,7 @@ fn regression_finding_r2_a_01_service_account_worker_prevents_stop_with_zero_cal
         user_matches_current: Some(false),
         user_sid: Some("S-1-5-99".to_string()),
         parent_process_id: None,
+        creation_time_us: None,
     }];
 
     // Discovery with different service identity must NOT degrade to idle:
@@ -4688,7 +4694,7 @@ fn regression_s4_authentic_dual_package_upgrade_rollback() {
     assert_eq!(receipt_1.version, "0.2.0-rc.1");
     assert!(receipt_1.activated, "First slot should be active");
 
-    // 2. Resolve authentic distinct candidate package v0.2.0-rc.4 from explicit inputs only.
+    // 2. Resolve authentic distinct candidate package v0.2.0-rc.5 from explicit inputs only.
     // Arbitrary target searches and obsolete SHA fallbacks are forbidden.
     let new_pkg_source = if let Some(pkg_path) = std::env::var("RUNNERMESH_NEW_RC_PACKAGE_PATH")
         .ok()
@@ -4703,7 +4709,7 @@ fn regression_s4_authentic_dual_package_upgrade_rollback() {
     {
         std::fs::canonicalize(pkg_path).expect("canonicalize RUNNERMESH_RC_PACKAGE_PATH")
     } else if let Some(pkg_path) = [std::path::PathBuf::from(
-        r"target\artifacts\lrm-rc\runnermesh-0.2.0-rc.4-windows-x64.zip",
+        r"target\artifacts\lrm-rc\runnermesh-0.2.0-rc.5-windows-x64.zip",
     )]
     .into_iter()
     .find(|p| p.is_file())
@@ -4731,7 +4737,7 @@ fn regression_s4_authentic_dual_package_upgrade_rollback() {
 
         let new_pkg_input = runnermesh::PackageInput {
             provenance: runnermesh::PackageProvenance {
-                version: "0.2.0-rc.4".to_string(),
+                version: "0.2.0-rc.5".to_string(),
                 commit: commit_str,
                 channel: "rc".to_string(),
                 target: env!("RUNNERMESH_BUILD_TARGET").to_string(),
@@ -4811,9 +4817,9 @@ fn regression_s4_authentic_dual_package_upgrade_rollback() {
         compatible: true,
     };
 
-    let tx = update_coordinator.stage(&update_req).expect("stage rc.3");
+    let tx = update_coordinator.stage(&update_req).expect("stage rc.5");
     assert_eq!(tx.phase, runnermesh::UpdatePhase::ReadyToActivate);
-    assert_eq!(tx.requested_version, "0.2.0-rc.4");
+    assert_eq!(tx.requested_version, "0.2.0-rc.5");
     assert_eq!(tx.previous_version, "0.2.0-rc.1");
 
     // Deferral when active bound work is present
@@ -4846,14 +4852,14 @@ fn regression_s4_authentic_dual_package_upgrade_rollback() {
     );
     assert_eq!(
         installation.state().unwrap().active_version.as_deref(),
-        Some("0.2.0-rc.4"),
-        "Active version must advance to rc.3 upon idle activation"
+        Some("0.2.0-rc.5"),
+        "Active version must advance to rc.5 upon idle activation"
     );
     assert!(installation
         .active_agent_path()
         .unwrap()
         .to_string_lossy()
-        .contains("0.2.0-rc.4"));
+        .contains("0.2.0-rc.5"));
 
     // Verify config persists across activation
     assert!(
