@@ -377,15 +377,20 @@ pub fn handle_runners_command(
             prepare_only,
         } => {
             let report = discovery.ok_or(RegistryError::NotFound)?;
-            if report.process_observation != DiscoveryEnumerationStatus::Ok {
-                return Err(RegistryError::ProcessEvidenceIncomplete);
+            match report.process_observation {
+                DiscoveryEnumerationStatus::Unavailable => {
+                    return Err(RegistryError::ProcessEvidenceIncomplete);
+                }
+                DiscoveryEnumerationStatus::Ok | DiscoveryEnumerationStatus::Incomplete => {}
             }
             let candidate = report
                 .candidates
                 .iter()
                 .find(|candidate| candidate.local_discovery_key == *local_runner_key)
                 .ok_or(RegistryError::NotFound)?;
-            if candidate.observed_lifecycle == DiscoveredLifecycle::Unknown {
+            if candidate.observed_lifecycle == DiscoveredLifecycle::Unknown
+                || !candidate.process_evidence_complete
+            {
                 return Err(RegistryError::ProcessEvidenceIncomplete);
             }
             if !candidate.capabilities.enrollment_eligible {
@@ -700,6 +705,7 @@ mod tests {
                     user_session_control_contract: true,
                     enrollment_eligible: true,
                 },
+                process_evidence_complete: true,
             }],
         }
     }

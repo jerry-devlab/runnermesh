@@ -145,6 +145,7 @@ fn regular_agent_loop_drives_multi_runner_stop_guard_and_leaves_b_isolated() {
                 },
                 same_scope_collision: false,
                 observed_lifecycle: DiscoveredLifecycle::Listening,
+                process_evidence_complete: true,
             },
             DiscoveredRunner {
                 local_discovery_key: "runner-b".to_string(),
@@ -176,6 +177,7 @@ fn regular_agent_loop_drives_multi_runner_stop_guard_and_leaves_b_isolated() {
                 },
                 same_scope_collision: false,
                 observed_lifecycle: DiscoveredLifecycle::Listening,
+                process_evidence_complete: true,
             },
         ],
     });
@@ -472,6 +474,7 @@ fn regular_agent_loop_drives_multi_runner_stop_guard_and_leaves_b_isolated() {
         },
         same_scope_collision: true,
         observed_lifecycle: DiscoveredLifecycle::Listening,
+        process_evidence_complete: true,
     };
 
     let mut reg = reloaded_core.runner_registry().clone();

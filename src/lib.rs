@@ -261,13 +261,17 @@ pub use windows_github::{
     WindowsGithubRepositoryAccessClient, WindowsGithubWorkflowClient,
 };
 pub use windows_runner_discovery::{
-    discover_local_runners_read_only, host_service_discovery_source, hux1_zenbookduo_operator_card,
+    collect_sibling_service_exclusions, discover_local_runners_read_only,
+    host_service_discovery_source, hux1_zenbookduo_operator_card,
     observe_runner_processes_for_home, observe_runner_processes_for_service,
     observe_runner_processes_from_images, observe_runner_processes_with_pids,
     observe_runner_processes_with_pids_for_service, observe_runner_processes_with_pids_from_images,
+    observe_runner_processes_with_pids_from_images_with_exclusions,
     observe_runner_processes_with_pids_from_images_with_identity, runner_home_from_image,
-    service_image_path_token, ConfiguredSessionDiscoverySource, DiscoveredRunnerProcesses,
-    PrivacySafeDiscoverySummary, WindowsServiceDiscoverySource,
+    service_image_path_token, sibling_excluded_runner_process_ids,
+    sibling_service_exclusions_from_images, ConfiguredSessionDiscoverySource,
+    DiscoveredRunnerProcesses, PrivacySafeDiscoverySummary, SiblingServiceExclusion,
+    WindowsServiceDiscoverySource,
 };
 pub use windows_scm_executor::{
     map_service_lifecycle_from_process_observation, opaque_image_token,

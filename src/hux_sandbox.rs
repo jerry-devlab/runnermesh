@@ -180,6 +180,7 @@ fn synthetic_candidate(key: &str, repo: &str, runner_id: u64) -> DiscoveredRunne
             user_session_control_contract: true,
             enrollment_eligible: true,
         },
+        process_evidence_complete: true,
     }
 }
 

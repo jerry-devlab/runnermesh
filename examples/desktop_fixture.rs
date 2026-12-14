@@ -232,7 +232,9 @@ mod fixture {
         }
         fs::write(
             home.join("run.cmd"),
-            "@echo off\r\n\"%~dp0bin\\Runner.Listener.exe\" --fixture-child\r\n",
+            "@echo off\r
+\"%~dp0bin\\Runner.Listener.exe\" --fixture-child\r
+",
         )?;
         let lifecycle = if busy {
             DiscoveredLifecycle::Busy
@@ -273,6 +275,7 @@ mod fixture {
                 user_session_control_contract: true,
                 enrollment_eligible: true,
             },
+            process_evidence_complete: true,
         };
         let mut entry = Entry {
             identity,

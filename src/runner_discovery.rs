@@ -159,6 +159,10 @@ pub struct DiscoveredRunner {
     /// Discovery remains safe; managed-admission enrollment is later blocked.
     pub same_scope_collision: bool,
     pub capabilities: DiscoveryCapabilities,
+    /// Per-candidate process evidence completeness. Safe default is `false`
+    /// (unknown / incomplete). Set `true` only when observation affirmatively
+    /// proved complete evidence and lifecycle is not `Unknown`.
+    pub process_evidence_complete: bool,
 }
 
 /// Host-side enumeration health. Empty candidate lists are only trustworthy
@@ -208,6 +212,18 @@ impl DiscoveryReport {
             || !matches!(self.process_observation, DiscoveryEnumerationStatus::Ok)
     }
 
+    /// Keeps global `process_observation` honest when any candidate lacks
+    /// affirmative process evidence, without upgrading Unavailable/Refused.
+    pub fn reconcile_process_observation_from_candidates(&mut self) {
+        let any_incomplete = self
+            .candidates
+            .iter()
+            .any(|candidate| !candidate.process_evidence_complete);
+        if any_incomplete && matches!(self.process_observation, DiscoveryEnumerationStatus::Ok) {
+            self.process_observation = DiscoveryEnumerationStatus::Incomplete;
+        }
+    }
+
     /// False empty success: unavailable service enumeration with zero candidates.
     pub fn is_false_empty_success(&self) -> bool {
         self.candidates.is_empty()
@@ -250,6 +266,9 @@ pub struct ServiceCandidateFact {
     pub expected_runner_name: Option<String>,
     pub execution_identity_ref: Option<OpaqueIdentityReference>,
     pub state: DiscoveredLifecycle,
+    /// Affirmative per-candidate process evidence completeness. Defaults false
+    /// when process observation for this service failed or was access-denied.
+    pub process_evidence_complete: bool,
 }
 
 /// Raw user-session candidate supplied by an injectable source.
@@ -265,6 +284,9 @@ pub struct SessionCandidateFact {
     pub listener_present: bool,
     pub worker_present: bool,
     pub state: DiscoveredLifecycle,
+    /// Affirmative per-candidate process evidence completeness. Defaults false
+    /// when unknown so enroll/configure gates fail closed.
+    pub process_evidence_complete: bool,
 }
 
 /// Raw scheduled-task / unsupported candidate. Always observation-only or refused.
@@ -453,7 +475,7 @@ where
         });
 
         debug_assert!(read_only_boundary::discovery_is_read_only::<Self>());
-        DiscoveryReport {
+        let mut report = DiscoveryReport {
             schema_version: RUNNER_DISCOVERY_SCHEMA_VERSION,
             read_only: true,
             exhaustive: false,
@@ -461,7 +483,9 @@ where
             session_enumeration: self.session_source.enumeration_status(),
             process_observation: self.session_source.process_status(),
             candidates: drafts,
-        }
+        };
+        report.reconcile_process_observation_from_candidates();
+        report
     }
 
     /// Like [`discover`](Self::discover), but allows the Windows adapter to
@@ -502,6 +526,8 @@ fn draft_from_service(fact: ServiceCandidateFact) -> DiscoveredRunner {
         Some(fact.service_name.as_str()),
         None,
     );
+    let process_evidence_complete =
+        fact.process_evidence_complete && !matches!(fact.state, DiscoveredLifecycle::Unknown);
     DiscoveredRunner {
         local_discovery_key: key,
         backend,
@@ -518,6 +544,7 @@ fn draft_from_service(fact: ServiceCandidateFact) -> DiscoveredRunner {
         observed_lifecycle: fact.state,
         same_scope_collision: false,
         capabilities: DiscoveryCapabilities::for_backend(backend, enrollment_eligible),
+        process_evidence_complete,
     }
 }
 
@@ -551,6 +578,8 @@ fn draft_from_session(fact: SessionCandidateFact) -> DiscoveredRunner {
     };
     let enrollment_eligible = enrollment_eligible_for(disposition, backend, &identity);
     let key = discovery_key(backend, &identity.runner_home, None, None);
+    let process_evidence_complete =
+        fact.process_evidence_complete && !matches!(lifecycle, DiscoveredLifecycle::Unknown);
     DiscoveredRunner {
         local_discovery_key: key,
         backend,
@@ -566,6 +595,7 @@ fn draft_from_session(fact: SessionCandidateFact) -> DiscoveredRunner {
         observed_lifecycle: lifecycle,
         same_scope_collision: false,
         capabilities: DiscoveryCapabilities::for_backend(backend, enrollment_eligible),
+        process_evidence_complete,
     }
 }
 
@@ -601,6 +631,7 @@ fn draft_from_unsupported(fact: UnsupportedCandidateFact) -> DiscoveredRunner {
         observed_lifecycle: fact.state,
         same_scope_collision: false,
         capabilities: DiscoveryCapabilities::for_backend(backend, false),
+        process_evidence_complete: false,
     }
 }
 
@@ -851,6 +882,7 @@ mod tests {
             expected_runner_name: Some(format!("fixture-{name}")),
             execution_identity_ref: Some(owned_identity()),
             state,
+            process_evidence_complete: !matches!(state, DiscoveredLifecycle::Unknown),
         }
     }
 
@@ -879,6 +911,7 @@ mod tests {
             ),
             worker_present: state == DiscoveredLifecycle::Busy,
             state,
+            process_evidence_complete: !matches!(state, DiscoveredLifecycle::Unknown),
         }
     }
 

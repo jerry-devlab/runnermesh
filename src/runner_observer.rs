@@ -832,6 +832,7 @@ mod tests {
                 executable_path: Some(unrelated.join("bin").join("Runner.Listener.exe")),
                 user_matches_current: Some(true),
                 user_sid: None,
+                parent_process_id: None,
             },
             crate::process_snapshot::ProcessImage {
                 process_id: 11,
@@ -839,6 +840,7 @@ mod tests {
                 executable_path: Some(unrelated.join("bin").join("Runner.Worker.exe")),
                 user_matches_current: Some(true),
                 user_sid: None,
+                parent_process_id: None,
             },
         ];
 

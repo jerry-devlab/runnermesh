@@ -24,6 +24,10 @@ pub struct ProcessImage {
     pub user_matches_current: Option<bool>,
     /// Process user SID string (e.g. "S-1-5-18") when accessible.
     pub user_sid: Option<String>,
+    /// ToolHelp parent PID. Available without `OpenProcess`, including for
+    /// inaccessible service-account children, so sibling service trees can be
+    /// attributed without granting path-based authority.
+    pub parent_process_id: Option<u32>,
 }
 
 /// Returns executable names from one local process snapshot without launching
@@ -121,6 +125,7 @@ pub(crate) fn executable_images() -> Result<Vec<ProcessImage>, ProcessSnapshotEr
                 executable_path,
                 user_matches_current,
                 user_sid,
+                parent_process_id: Some(entry.th32ParentProcessID),
             });
         }
 
@@ -425,6 +430,7 @@ mod windows_tests {
             executable_path: None,
             user_matches_current: None,
             user_sid: None,
+            parent_process_id: None,
         }];
         assert_eq!(
             super::classify_process_image_presence(&current, &unresolved),
@@ -439,6 +445,7 @@ mod windows_tests {
             executable_path: None,
             user_matches_current: Some(false),
             user_sid: None,
+            parent_process_id: None,
         }];
         assert_eq!(
             super::classify_process_image_presence(&current, &unrelated),
@@ -451,6 +458,7 @@ mod windows_tests {
             executable_path: Some(current.clone()),
             user_matches_current: Some(true),
             user_sid: None,
+            parent_process_id: None,
         }];
         assert_eq!(
             super::classify_process_image_presence(&current, &present),

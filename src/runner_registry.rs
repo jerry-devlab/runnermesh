@@ -862,6 +862,7 @@ mod tests {
                 user_session_control_contract: matches!(backend, RunnerBackendKind::UserSession),
                 enrollment_eligible: true,
             },
+            process_evidence_complete: true,
         }
     }
 

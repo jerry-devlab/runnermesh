@@ -260,6 +260,7 @@ fn test_discovered_runner(
             user_session_control_contract: false,
             enrollment_eligible: true,
         },
+        process_evidence_complete: true,
     }
 }
 

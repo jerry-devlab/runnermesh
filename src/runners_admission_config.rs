@@ -387,6 +387,7 @@ mod tests {
                 user_session_control_contract: true,
                 enrollment_eligible: true,
             },
+            process_evidence_complete: true,
         };
         editor
             .enroll_with_intent(&candidate, None, false, false)
@@ -622,6 +623,7 @@ mod tests {
                 user_session_control_contract: false,
                 enrollment_eligible: true,
             },
+            process_evidence_complete: true,
         };
         editor
             .enroll_with_intent(&candidate, None, false, false)
@@ -805,6 +807,7 @@ mod tests {
                 user_session_control_contract: true,
                 enrollment_eligible: true,
             },
+            process_evidence_complete: true,
         };
         editor
             .enroll_with_intent(
