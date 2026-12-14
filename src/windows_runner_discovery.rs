@@ -80,8 +80,7 @@ pub(crate) fn registered_service_entrypoint(service: &str, home: &Path) -> Optio
         if scm.is_null() {
             return None;
         }
-        let fact =
-            service_fact_from_scm(scm, service, None, DiscoveredLifecycle::Unknown, Some(home));
+        let fact = service_fact_from_scm(scm, service, None, None, Some(home));
         unsafe { CloseServiceHandle(scm) };
         fact.flatten().and_then(|fact| fact.image_path)
     }
@@ -165,11 +164,11 @@ pub(crate) fn observe_inventory_statuses(
 ) -> Vec<crate::InventoryStatus> {
     let checked_at_unix_ms = crate::runner_inventory::unix_ms();
     #[cfg(windows)]
-    let images = if entries
+    let session_snapshot = if entries
         .iter()
         .any(|entry| entry.candidate.backend_kind == "user-session")
     {
-        inventory_session_images()
+        capture_images_with_bracketed_scm_siblings()
     } else {
         None
     };
@@ -192,7 +191,7 @@ pub(crate) fn observe_inventory_statuses(
                 );
             }
             #[cfg(windows)]
-            let result = observe_inventory_entry(entry, images.as_deref());
+            let result = observe_inventory_entry(entry, session_snapshot.as_ref());
             #[cfg(not(windows))]
             let result: Result<
                 (
@@ -295,7 +294,10 @@ fn scm_observation_reason(error: crate::windows_scm_executor::ScmApiError) -> &'
 #[cfg(windows)]
 fn observe_inventory_entry(
     entry: &crate::InventoryEntry,
-    images: Option<&[crate::process_snapshot::ProcessImage]>,
+    session_snapshot: Option<&(
+        Vec<crate::process_snapshot::ProcessImage>,
+        Vec<SiblingServiceExclusion>,
+    )>,
 ) -> Result<
     (
         DiscoveredLifecycle,
@@ -349,10 +351,13 @@ fn observe_inventory_entry(
             {
                 return Err("runner-identity-unverified");
             }
-            let images = images.ok_or("process-observation-unavailable")?;
-            let siblings = collect_sibling_service_exclusions(home, images);
+            let (images, all_scm_services) =
+                session_snapshot.ok_or("process-observation-unavailable")?;
             let observed = observe_runner_processes_with_pids_from_images_with_exclusions(
-                home, images, None, &siblings,
+                home,
+                images,
+                None,
+                all_scm_services,
             );
             if !observed.evidence_complete {
                 return Err("process-state-unverified");
@@ -407,26 +412,39 @@ fn process_session_id(pid: u32) -> Option<u32> {
     (unsafe { ProcessIdToSessionId(pid, &mut session) } != 0).then_some(session)
 }
 
+/// Captures one atomic ToolHelp process snapshot bracketed before and after by
+/// SCM `SERVICE_RUNNING` service enumeration. Only services running with the
+/// exact same `(runner_home, service_pid)` both before and after the snapshot
+/// survive, closing PID-reuse and start/stop transition races.
 #[cfg(windows)]
-fn inventory_session_images() -> Option<Vec<crate::process_snapshot::ProcessImage>> {
-    let session = process_session_id(std::process::id())?;
-    let mut images = crate::process_snapshot::executable_images().ok()?;
-    // A known other identity or session cannot affect this user-session
-    // observation. Missing ownership and session evidence still fails closed.
-    images.retain(|image| {
-        image
-            .executable_name
-            .eq_ignore_ascii_case("RunnerService.exe")
-            || ((image
-                .executable_name
-                .eq_ignore_ascii_case("Runner.Listener.exe")
-                || image
-                    .executable_name
-                    .eq_ignore_ascii_case("Runner.Worker.exe"))
-                && image.user_matches_current != Some(false)
-                && process_session_id(image.process_id).is_none_or(|observed| observed == session))
-    });
-    Some(images)
+fn capture_images_with_bracketed_scm_siblings() -> Option<(
+    Vec<crate::process_snapshot::ProcessImage>,
+    Vec<SiblingServiceExclusion>,
+)> {
+    let scm_before = running_runner_services_from_scm();
+    let images = crate::process_snapshot::executable_images().ok()?;
+    let scm_after = running_runner_services_from_scm();
+    let stable = intersect_stable_scm_services(&scm_before, &scm_after);
+    Some((images, stable))
+}
+
+#[cfg(windows)]
+fn intersect_stable_scm_services(
+    before: &[SiblingServiceExclusion],
+    after: &[SiblingServiceExclusion],
+) -> Vec<SiblingServiceExclusion> {
+    before
+        .iter()
+        .filter(|entry| {
+            entry.service_pid != 0
+                && after.iter().any(|candidate| {
+                    candidate.service_pid == entry.service_pid
+                        && normalize_path_key(&candidate.runner_home)
+                            == normalize_path_key(&entry.runner_home)
+                })
+        })
+        .cloned()
+        .collect()
 }
 
 impl ServiceDiscoverySource for ServiceDiscoverySnapshot {
@@ -851,15 +869,23 @@ pub fn observe_runner_processes_with_pids_from_images_with_exclusions(
     }
 }
 
-/// Builds the set of Listener/Worker PIDs positively rooted under distinct
-/// sibling `RunnerService.exe` process trees. Same-home service roots are never
-/// treated as siblings.
+/// Builds the set of inaccessible Listener/Worker PIDs positively attributed
+/// to distinct SCM-corroborated sibling `RunnerService.exe` trees via strict
+/// two-level direct-parent attribution:
+///
+/// - Level 1 (`excluded_listeners`): inaccessible `Runner.Listener.exe` whose
+///   direct `parent_process_id` is a verified distinct sibling `RunnerService.exe`.
+/// - Level 2 (`excluded_workers`): inaccessible `Runner.Worker.exe` whose direct
+///   `parent_process_id` is in `excluded_listeners`.
+///
+/// Same-home roots, roots with conflicting image paths, accessible processes,
+/// and non-direct/unattributable chains are never excluded.
 pub fn sibling_excluded_runner_process_ids(
     target_runner_home: &Path,
     images: &[crate::process_snapshot::ProcessImage],
     sibling_exclusions: &[SiblingServiceExclusion],
 ) -> std::collections::HashSet<u32> {
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashSet;
 
     let target_key = normalize_path_key(target_runner_home);
     let mut roots = HashSet::new();
@@ -867,106 +893,72 @@ pub fn sibling_excluded_runner_process_ids(
         if sibling.service_pid == 0 {
             continue;
         }
-        if normalize_path_key(&sibling.runner_home) == target_key {
+        let sibling_home_key = normalize_path_key(&sibling.runner_home);
+        if sibling_home_key == target_key {
             continue;
         }
-        let verified = images.iter().any(|image| {
+        let Some(svc_image) = images.iter().find(|image| {
             image.process_id == sibling.service_pid
                 && image
                     .executable_name
                     .eq_ignore_ascii_case("RunnerService.exe")
-        });
-        if verified {
-            roots.insert(sibling.service_pid);
+        }) else {
+            continue;
+        };
+        if let Some(path) = svc_image.executable_path.as_ref() {
+            let path_key = normalize_path_key(path);
+            if path_is_under_home_key(&path_key, &target_key)
+                || !path_is_under_home_key(&path_key, &sibling_home_key)
+            {
+                // Conflicting image path vs SCM home: refuse to exclude.
+                continue;
+            }
         }
+        roots.insert(sibling.service_pid);
     }
     if roots.is_empty() {
         return HashSet::new();
     }
 
-    let parents: HashMap<u32, u32> = images
-        .iter()
-        .filter_map(|image| {
-            image
-                .parent_process_id
-                .map(|parent| (image.process_id, parent))
-        })
-        .collect();
-
-    let mut excluded = HashSet::new();
+    let mut excluded_listeners = HashSet::new();
     for image in images {
-        let name = image.executable_name.to_ascii_lowercase();
-        let is_runner_child = name == "runner.listener.exe" || name == "runner.worker.exe";
-        if !is_runner_child {
+        if image.executable_path.is_some() {
+            // Accessible processes are attributed directly by path, never excluded.
             continue;
         }
-        if let Some(path) = image.executable_path.as_ref() {
-            if path_is_under_home_key(&normalize_path_key(path), &target_key) {
-                // Affirmatively under the target home: never exclude.
-                continue;
-            }
+        if !image
+            .executable_name
+            .eq_ignore_ascii_case("Runner.Listener.exe")
+        {
+            continue;
         }
-        if process_is_descendant_of_roots(image.process_id, &parents, &roots) {
+        if image
+            .parent_process_id
+            .is_some_and(|ppid| roots.contains(&ppid))
+        {
+            excluded_listeners.insert(image.process_id);
+        }
+    }
+
+    let mut excluded = excluded_listeners.clone();
+    for image in images {
+        if image.executable_path.is_some() {
+            continue;
+        }
+        if !image
+            .executable_name
+            .eq_ignore_ascii_case("Runner.Worker.exe")
+        {
+            continue;
+        }
+        if image
+            .parent_process_id
+            .is_some_and(|ppid| excluded_listeners.contains(&ppid))
+        {
             excluded.insert(image.process_id);
         }
     }
     excluded
-}
-
-fn process_is_descendant_of_roots(
-    process_id: u32,
-    parents: &std::collections::HashMap<u32, u32>,
-    roots: &std::collections::HashSet<u32>,
-) -> bool {
-    use std::collections::HashSet;
-    let mut seen = HashSet::new();
-    let mut current = process_id;
-    for _ in 0..64 {
-        if !seen.insert(current) {
-            return false;
-        }
-        if roots.contains(&current) {
-            return true;
-        }
-        match parents.get(&current).copied() {
-            Some(parent) if parent != 0 && parent != current => current = parent,
-            _ => return false,
-        }
-    }
-    false
-}
-
-/// Collects sibling Windows Service exclusions for `target_runner_home` from a
-/// process snapshot plus optional explicit roots. Image-path-derived
-/// `RunnerService.exe` homes are included when path evidence is available.
-pub fn sibling_service_exclusions_from_images(
-    target_runner_home: &Path,
-    images: &[crate::process_snapshot::ProcessImage],
-) -> Vec<SiblingServiceExclusion> {
-    let target_key = normalize_path_key(target_runner_home);
-    let mut out = Vec::new();
-    for image in images {
-        if !image
-            .executable_name
-            .eq_ignore_ascii_case("RunnerService.exe")
-        {
-            continue;
-        }
-        let Some(path) = image.executable_path.as_ref() else {
-            continue;
-        };
-        let Some(home) = runner_home_from_image(path) else {
-            continue;
-        };
-        if normalize_path_key(&home) == target_key {
-            continue;
-        }
-        out.push(SiblingServiceExclusion {
-            runner_home: home,
-            service_pid: image.process_id,
-        });
-    }
-    out
 }
 
 pub fn observe_runner_processes_from_images(
@@ -989,9 +981,8 @@ pub fn observe_runner_processes_with_pids(runner_home: &Path) -> DiscoveredRunne
                 worker_pid: None,
             };
         }
-        match crate::process_snapshot::executable_images() {
-            Ok(images) => {
-                let siblings = collect_sibling_service_exclusions(runner_home, &images);
+        match capture_images_with_bracketed_scm_siblings() {
+            Some((images, siblings)) => {
                 observe_runner_processes_with_pids_from_images_with_exclusions(
                     runner_home,
                     &images,
@@ -999,7 +990,7 @@ pub fn observe_runner_processes_with_pids(runner_home: &Path) -> DiscoveredRunne
                     &siblings,
                 )
             }
-            Err(_) => DiscoveredRunnerProcesses {
+            None => DiscoveredRunnerProcesses {
                 listener_present: false,
                 worker_present: false,
                 evidence_complete: false,
@@ -1062,9 +1053,8 @@ pub fn observe_runner_processes_with_pids_for_service(
                 worker_pid: None,
             };
         }
-        match crate::process_snapshot::executable_images() {
-            Ok(images) => {
-                let siblings = collect_sibling_service_exclusions(runner_home, &images);
+        match capture_images_with_bracketed_scm_siblings() {
+            Some((images, siblings)) => {
                 observe_runner_processes_with_pids_from_images_with_exclusions(
                     runner_home,
                     &images,
@@ -1072,7 +1062,7 @@ pub fn observe_runner_processes_with_pids_for_service(
                     &siblings,
                 )
             }
-            Err(_) => DiscoveredRunnerProcesses {
+            None => DiscoveredRunnerProcesses {
                 listener_present: false,
                 worker_present: false,
                 evidence_complete: false,
@@ -1094,36 +1084,8 @@ pub fn observe_runner_processes_with_pids_for_service(
     }
 }
 
-/// Merges image-path-derived sibling roots with SCM-enumerated Actions Runner
-/// service PIDs so inaccessible `RunnerService.exe` path evidence still yields
-/// positive sibling trees when SCM `dwProcessId` matches a ToolHelp name.
-pub fn collect_sibling_service_exclusions(
-    target_runner_home: &Path,
-    images: &[crate::process_snapshot::ProcessImage],
-) -> Vec<SiblingServiceExclusion> {
-    let mut out = sibling_service_exclusions_from_images(target_runner_home, images);
-    #[cfg(windows)]
-    {
-        for sibling in sibling_service_exclusions_from_scm(target_runner_home) {
-            let duplicate = out.iter().any(|existing| {
-                existing.service_pid == sibling.service_pid
-                    && normalize_path_key(&existing.runner_home)
-                        == normalize_path_key(&sibling.runner_home)
-            });
-            if !duplicate {
-                out.push(sibling);
-            }
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = images;
-    }
-    out
-}
-
 #[cfg(windows)]
-fn sibling_service_exclusions_from_scm(target_runner_home: &Path) -> Vec<SiblingServiceExclusion> {
+fn running_runner_services_from_scm() -> Vec<SiblingServiceExclusion> {
     use std::ptr;
     use windows_sys::Win32::{
         Foundation::ERROR_MORE_DATA,
@@ -1131,11 +1093,10 @@ fn sibling_service_exclusions_from_scm(target_runner_home: &Path) -> Vec<Sibling
             CloseServiceHandle, EnumServicesStatusExW, OpenSCManagerW, OpenServiceW,
             QueryServiceConfigW, ENUM_SERVICE_STATUS_PROCESSW, QUERY_SERVICE_CONFIGW,
             SC_ENUM_PROCESS_INFO, SC_MANAGER_CONNECT, SC_MANAGER_ENUMERATE_SERVICE,
-            SERVICE_QUERY_CONFIG, SERVICE_STATE_ALL, SERVICE_WIN32,
+            SERVICE_QUERY_CONFIG, SERVICE_RUNNING, SERVICE_STATE_ALL, SERVICE_WIN32,
         },
     };
 
-    let target_key = normalize_path_key(target_runner_home);
     let mut out = Vec::new();
     unsafe {
         let scm = OpenSCManagerW(
@@ -1193,6 +1154,11 @@ fn sibling_service_exclusions_from_scm(target_runner_home: &Path) -> Vec<Sibling
             if !name.to_ascii_lowercase().starts_with(ACTIONS_RUNNER_PREFIX) {
                 continue;
             }
+            // Only accept steady SERVICE_RUNNING services with non-zero PID;
+            // start/stop transitions can carry stale or invalid SCM PIDs.
+            if entry.ServiceStatusProcess.dwCurrentState != SERVICE_RUNNING {
+                continue;
+            }
             let service_pid = entry.ServiceStatusProcess.dwProcessId;
             if service_pid == 0 {
                 continue;
@@ -1228,9 +1194,6 @@ fn sibling_service_exclusions_from_scm(target_runner_home: &Path) -> Vec<Sibling
                     .unwrap_or_else(|| Path::new("."))
                     .to_path_buf()
             });
-            if normalize_path_key(&runner_home) == target_key {
-                continue;
-            }
             out.push(SiblingServiceExclusion {
                 runner_home,
                 service_pid,
@@ -1508,8 +1471,13 @@ fn enumerate_actions_runner_services(
                 continue;
             }
             let display = wide_to_string(entry.lpDisplayName);
-            let state = map_service_state(entry.ServiceStatusProcess);
-            match service_fact_from_scm(scm, &name, Some(display), state, home) {
+            match service_fact_from_scm(
+                scm,
+                &name,
+                Some(display),
+                Some(entry.ServiceStatusProcess),
+                home,
+            ) {
                 Some(Some(fact)) => out.push(fact),
                 Some(None) => {}
                 None => incomplete = true,
@@ -1530,7 +1498,7 @@ fn service_fact_from_scm(
     scm: windows_sys::Win32::System::Services::SC_HANDLE,
     service_name: &str,
     display_name: Option<String>,
-    state: DiscoveredLifecycle,
+    service_status: Option<windows_sys::Win32::System::Services::SERVICE_STATUS_PROCESS>,
     home: Option<&Path>,
 ) -> Option<Option<ServiceCandidateFact>> {
     use std::ptr;
@@ -1623,8 +1591,27 @@ fn service_fact_from_scm(
         // When the service account cannot be hashed, leave identity missing
         // rather than inventing current-user ownership for a Service runner.
         let execution_identity_ref = opaque_from_account_name(&start_name);
-        let (_, _, process_evidence_complete) =
-            observe_runner_processes_for_service(&runner_home, None);
+        let (state, process_evidence_complete) = match service_status {
+            Some(status) => {
+                let service_is_running =
+                    status.dwCurrentState == windows_sys::Win32::System::Services::SERVICE_RUNNING;
+                let service_pid = status.dwProcessId;
+                let service_sid =
+                    crate::windows_scm_executor::resolve_service_sid(&start_name, service_pid);
+                let (listener_present, worker_present, obs_ok) =
+                    observe_runner_processes_for_service(&runner_home, service_sid.as_deref());
+                let derived = crate::map_service_lifecycle_from_process_observation(
+                    service_is_running,
+                    service_pid,
+                    listener_present,
+                    worker_present,
+                    obs_ok,
+                );
+                let complete = obs_ok && !matches!(derived, DiscoveredLifecycle::Unknown);
+                (derived, complete)
+            }
+            None => (DiscoveredLifecycle::Unknown, false),
+        };
         Some(Some(ServiceCandidateFact {
             service_name: service_name.to_owned(),
             display_name,
@@ -1704,24 +1691,6 @@ pub fn runner_home_from_image(image_path: &Path) -> Option<PathBuf> {
             }
         }
         Some(PathBuf::from(parent_key))
-    }
-}
-
-#[cfg(windows)]
-fn map_service_state(
-    status: windows_sys::Win32::System::Services::SERVICE_STATUS_PROCESS,
-) -> DiscoveredLifecycle {
-    use windows_sys::Win32::System::Services::{
-        SERVICE_PAUSED, SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STOPPED,
-        SERVICE_STOP_PENDING,
-    };
-    match status.dwCurrentState {
-        SERVICE_RUNNING => DiscoveredLifecycle::Listening,
-        SERVICE_STOPPED => DiscoveredLifecycle::Stopped,
-        SERVICE_START_PENDING | SERVICE_STOP_PENDING | SERVICE_PAUSED => {
-            DiscoveredLifecycle::Unknown
-        }
-        _ => DiscoveredLifecycle::Unknown,
     }
 }
 

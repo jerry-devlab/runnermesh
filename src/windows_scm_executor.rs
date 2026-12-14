@@ -3779,7 +3779,7 @@ fn map_start_type(start_type: u32) -> ServiceStartMode {
 }
 
 #[cfg(windows)]
-fn resolve_service_sid(start_name: &str, service_pid: u32) -> Option<String> {
+pub(crate) fn resolve_service_sid(start_name: &str, service_pid: u32) -> Option<String> {
     use windows_sys::Win32::{
         Foundation::{CloseHandle, LocalFree, HANDLE},
         Security::{

@@ -496,6 +496,7 @@ where
     ) -> DiscoveryReport {
         let mut report = self.discover();
         report.process_observation = process_observation;
+        report.reconcile_process_observation_from_candidates();
         report
     }
 }

@@ -4743,7 +4743,7 @@ fn regression_s4_authentic_dual_package_upgrade_rollback() {
         };
 
         let new_pkg_receipt = runnermesh::PackageVerifier::create(&new_pkg_input, &new_pkg_out)
-            .expect("Authentic creation of candidate v0.2.0-rc.4 package");
+            .expect("Authentic creation of candidate v0.2.0-rc.5 package");
         new_pkg_receipt.archive
     } else {
         panic!(
@@ -4753,13 +4753,13 @@ fn regression_s4_authentic_dual_package_upgrade_rollback() {
 
     let (new_manifest, _new_hash) = runnermesh::PackageVerifier::verify_with_hash(&new_pkg_source)
         .expect("Candidate package verification");
-    assert_eq!(new_manifest.provenance.version, "0.2.0-rc.4");
+    assert_eq!(new_manifest.provenance.version, "0.2.0-rc.5");
     assert_eq!(new_manifest.provenance.channel, "rc");
     assert_eq!(new_manifest.provenance.commit.len(), 40);
 
     let staging_2 = temp_root.join("staging-2");
     runnermesh::PackageVerifier::extract_runtime(&new_pkg_source, &staging_2)
-        .expect("extract candidate rc.3 archive");
+        .expect("extract candidate rc.5 archive");
 
     // Real PE execution proof: verify candidate binary identity and version match manifest provenance
     let candidate_cli = staging_2.join("runnermesh.exe");
@@ -4782,15 +4782,15 @@ fn regression_s4_authentic_dual_package_upgrade_rollback() {
         "version output must contain 'runnermesh'"
     );
     assert!(
-        version_str.contains("0.2.0-rc.4"),
-        "version output must contain '0.2.0-rc.4'"
+        version_str.contains("0.2.0-rc.5"),
+        "version output must contain '0.2.0-rc.5'"
     );
 
     let payload_2_hash = runnermesh::payload_sha256(&staging_2).expect("payload 2 sha256");
 
     assert_ne!(
         payload_1_hash, payload_2_hash,
-        "Authentic rc.1 and rc.3 must have distinct payload hashes"
+        "Authentic predecessor and candidate must have distinct payload hashes"
     );
 
     // B10: Setup initial runner config in install_root with a distinct user mode to prove persistence
@@ -4805,7 +4805,7 @@ fn regression_s4_authentic_dual_package_upgrade_rollback() {
     // 3. Exercise full UpdateCoordinator: staging -> safe point deferral -> safe point activation -> rollback
     let update_coordinator = runnermesh::UpdateCoordinator::new(installation.clone());
     let update_req = runnermesh::UpdateRequest {
-        version: "0.2.0-rc.4".to_string(),
+        version: "0.2.0-rc.5".to_string(),
         payload: staging_2.clone(),
         expected_payload_sha256: payload_2_hash,
         compatible: true,

@@ -32,13 +32,23 @@ pub trait CredentialStore {
 ///
 /// Contract:
 /// - Empty or oversized raw buffers (`> 8192`) are malformed.
-/// - Buffers with no `0x00` bytes are treated as legacy raw ASCII.
-/// - Buffers containing any `0x00` are treated as UTF-16LE (even length).
-/// - Empirically, `cmdkey` / Credential Manager UI store ASCII secrets as
-///   UTF-16LE **without** a trailing UTF-16 NUL. A single trailing UTF-16 NUL
-///   is still stripped if present (defensive); embedded NULs are rejected.
-/// - Always zeros the input buffer before returning (success or failure).
-/// - On failure after allocating a decoded buffer, zeros that buffer too.
+/// - Because Windows `CREDENTIALW.CredentialBlob` carries no charset tag,
+///   buffers containing **no `0x00` bytes** where every byte is printable ASCII
+///   (`0x21..=0x7E`, `1..=4096` bytes) are deterministically interpreted as
+///   legacy raw ASCII (preserving backwards compatibility with existing
+///   `CredWriteW` callers). Note the inherent tagless-blob limit: an all-graphic-
+///   ASCII byte sequence cannot be distinguished from non-ASCII UTF-16LE code
+///   units whose low and high bytes both happen to lie in `0x21..=0x7E`.
+/// - Buffers containing any `0x00` byte enter the strict UTF-16LE decoder
+///   (even length `2..=8192`, rejects BOMs `0xFEFF`/`0xFFFE`, UTF-16BE,
+///   surrogates, non-ASCII `> 0x7E`, control chars, whitespace, and embedded
+///   NULs; strips at most one optional trailing UTF-16 NUL).
+/// - Zeroing contract:
+///   - Legacy raw ASCII transfers ownership of `raw` directly into
+///     `CredentialLease`, which scrubs it on drop; malformed raw buffers are
+///     zeroed before returning `Err`.
+///   - UTF-16LE scrubs `raw` and intermediate `Vec<u16>` units before returning
+///     (both `Ok` and `Err`), and scrubs any partial `decoded` buffer on `Err`.
 pub fn decode_windows_generic_credential_blob(
     mut raw: Vec<u8>,
 ) -> Result<Vec<u8>, WindowsCredentialDecodeError> {

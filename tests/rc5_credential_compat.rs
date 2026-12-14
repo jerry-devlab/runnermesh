@@ -125,6 +125,10 @@ fn malformed_blobs_map_to_credential_malformed_not_unavailable() {
         b"tab\there".to_vec(),
         b"ctrl\x01x".to_vec(),
         vec![0xC2, 0xA9],
+        // Standalone non-ASCII UTF-16LE with non-graphic bytes (no ASCII prefix):
+        vec![0xE9, 0x00],             // U+00E9 ('é')
+        vec![0x00, 0x01],             // U+0100
+        vec![0x3D, 0xD8, 0x00, 0xDE], // surrogate pair U+1F600
     ];
 
     for (idx, case) in cases.into_iter().enumerate() {
@@ -135,6 +139,16 @@ fn malformed_blobs_map_to_credential_malformed_not_unavailable() {
             "case {idx} must be CredentialMalformed"
         );
     }
+}
+
+#[test]
+fn documented_tagless_boundary_nul_free_graphic_ascii_takes_legacy_branch() {
+    // Windows CREDENTIALW has no charset tag: a NUL-free graphic ASCII byte
+    // sequence is deterministically interpreted as legacy raw ASCII.
+    let bytes = vec![0x2D, 0x4E]; // "-N" in ASCII (also happens to be U+4E2D bytes)
+    let mut p = provider(FakeStore(Ok(bytes.clone())));
+    let lease = p.resolve(&reference()).unwrap();
+    assert_eq!(lease.expose_for_transport(), bytes.as_slice());
 }
 
 #[test]

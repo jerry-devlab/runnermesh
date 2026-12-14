@@ -68,14 +68,20 @@ qualification:
      configure-admission -> advertise -> busy preserve -> withdraw -> natural
      drain for Runner B while Runner A stays `UNKNOWN` and untouched.
 3. **F02 Windows Credential Compatibility**:
-   - Legacy raw ASCII blobs remain accepted.
-   - Windows GUI / `cmdkey` UTF-16LE ASCII-graphic blobs are decoded and
-     accepted.
-   - Malformed UTF-16LE, odd lengths, BOMs, non-ASCII Unicode, control chars,
-     whitespace, embedded NULs, empty blobs, and overlength inputs are rejected
-     with typed credential error.
-   - Raw and decoded secret buffers are securely zeroed on both success and
-     error paths; zero secret plaintext in logs/IPC/errors.
+   - Legacy raw ASCII blobs remain accepted (note: because Windows
+     `CREDENTIALW.CredentialBlob` carries no encoding tag, any NUL-free
+     printable ASCII `0x21..=0x7E` byte sequence deterministically takes the
+     legacy raw ASCII branch and transfers ownership to `CredentialLease`).
+   - Windows GUI / `cmdkey` UTF-16LE ASCII-graphic blobs (containing `0x00`
+     high bytes) are decoded and accepted.
+   - Malformed UTF-16LE, odd lengths, BOMs, UTF-16BE, non-ASCII Unicode with
+     non-graphic bytes, surrogates, control chars, whitespace, embedded NULs,
+     empty blobs, and overlength inputs are rejected with typed
+     `AdmissionBackendError::CredentialMalformed`.
+   - Raw and intermediate UTF-16LE buffers are securely zeroed before returning;
+     legacy ASCII transfers ownership to `CredentialLease` (scrubbed on drop);
+     all error paths zero every allocated secret buffer; zero secret plaintext
+     in logs/IPC/errors.
 4. **F03–F05 Verification & Delivery**:
    - Local targeted tests, `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
      and `public_audit.py` PASS.
