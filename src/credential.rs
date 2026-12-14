@@ -86,15 +86,15 @@ fn secure_zero_u16(units: &mut [u16]) {
 }
 
 fn decode_utf16le_ascii(mut raw: Vec<u8>) -> Result<Vec<u8>, WindowsCredentialDecodeError> {
-    if raw.len() < 2 || raw.len() % 2 != 0 || raw.len() > MAX_RAW_CREDENTIAL_BLOB_LEN {
+    if raw.len() < 2 || !raw.len().is_multiple_of(2) || raw.len() > MAX_RAW_CREDENTIAL_BLOB_LEN {
         secure_zero_bytes(&mut raw);
         return Err(WindowsCredentialDecodeError::Malformed);
     }
 
     let unit_count = raw.len() / 2;
     let mut units = Vec::with_capacity(unit_count);
-    for pair in raw.chunks_exact(2) {
-        units.push(u16::from_le_bytes([pair[0], pair[1]]));
+    for pair in raw.as_chunks::<2>().0 {
+        units.push(u16::from_le_bytes(*pair));
     }
     // Raw blob no longer needed; scrub before continuing.
     secure_zero_bytes(&mut raw);

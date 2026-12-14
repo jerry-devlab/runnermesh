@@ -125,7 +125,7 @@ fn service_candidate_a(
             )),
         },
         service: Some(DiscoveredServiceBinding {
-            service_name: "actions.runner.fixture-org-fixture-repo-a.fixture-runner-a".to_owned(),
+            service_name: "actions.runner.example-org-repo-a.example-runner-a".to_owned(),
             display_name: Some("Fixture Runner A".to_owned()),
             image_path: Some(home_a.join("bin").join("RunnerService.exe")),
             state: lifecycle,
