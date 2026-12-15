@@ -275,6 +275,7 @@ fn regression_r6_installed_agent_sandbox_ipc_and_sequential_stop() {
                 },
                 same_scope_collision: false,
                 observed_lifecycle: DiscoveredLifecycle::Listening,
+                process_evidence_complete: true,
             },
             DiscoveredRunner {
                 local_discovery_key: "runner-b".to_string(),
@@ -306,6 +307,7 @@ fn regression_r6_installed_agent_sandbox_ipc_and_sequential_stop() {
                 },
                 same_scope_collision: false,
                 observed_lifecycle: DiscoveredLifecycle::Listening,
+                process_evidence_complete: true,
             },
         ],
     };
@@ -641,6 +643,7 @@ fn regression_r6_installed_agent_sandbox_ipc_and_sequential_stop() {
         },
         same_scope_collision: true,
         observed_lifecycle: DiscoveredLifecycle::Listening,
+        process_evidence_complete: true,
     };
 
     let mut reg = reloaded_core.runner_registry().clone();
@@ -756,6 +759,7 @@ fn regression_r6_falsifiability_proves_disabled_scheduler_produces_zero_actions(
                 },
                 same_scope_collision: false,
                 observed_lifecycle: DiscoveredLifecycle::Listening,
+                process_evidence_complete: true,
             },
             DiscoveredRunner {
                 local_discovery_key: "runner-b".to_string(),
@@ -787,6 +791,7 @@ fn regression_r6_falsifiability_proves_disabled_scheduler_produces_zero_actions(
                 },
                 same_scope_collision: false,
                 observed_lifecycle: DiscoveredLifecycle::Listening,
+                process_evidence_complete: true,
             },
         ],
     };
@@ -1008,6 +1013,7 @@ fn regression_c5_lrm_sandbox_package_and_installed_agent_verification() {
             },
             same_scope_collision: false,
             observed_lifecycle: DiscoveredLifecycle::Listening,
+            process_evidence_complete: true,
         }],
     };
 
@@ -1794,7 +1800,12 @@ fn regression_c3_user_session_process_observation_and_transport() {
     let runner_home = temp_dir.join("session-home");
     std::fs::create_dir_all(&runner_home).unwrap();
     let entrypoint = runner_home.join("run.cmd");
-    std::fs::write(&entrypoint, b"@echo off\r\n").unwrap();
+    std::fs::write(
+        &entrypoint,
+        b"@echo off\r
+",
+    )
+    .unwrap();
     let work_root = temp_dir.join("session-work");
     std::fs::create_dir_all(&work_root).unwrap();
 
@@ -2017,6 +2028,8 @@ fn regression_f01_inaccessible_worker_process_evidence_fails_closed() {
         executable_path: None,
         user_matches_current: None,
         user_sid: None,
+        parent_process_id: None,
+        creation_time_us: None,
     }];
 
     // 2. observe_runner_processes_from_images must NOT silently drop it!
@@ -2115,6 +2128,8 @@ fn regression_finding1_runner_ownership_verification_fails_closed() {
             executable_path: Some(listener_exe.clone()),
             user_matches_current: Some(false),
             user_sid: None,
+            parent_process_id: None,
+            creation_time_us: None,
         },
         runnermesh::ProcessImage {
             process_id: 112,
@@ -2122,6 +2137,8 @@ fn regression_finding1_runner_ownership_verification_fails_closed() {
             executable_path: Some(worker_exe.clone()),
             user_matches_current: Some(false),
             user_sid: None,
+            parent_process_id: None,
+            creation_time_us: None,
         },
     ];
     let (listener_f, worker_f, complete_f) =
@@ -2146,6 +2163,8 @@ fn regression_finding1_runner_ownership_verification_fails_closed() {
         executable_path: Some(worker_exe.clone()),
         user_matches_current: None,
         user_sid: None,
+        parent_process_id: None,
+        creation_time_us: None,
     }];
     let (listener_a, worker_a, complete_a) =
         runnermesh::observe_runner_processes_from_images(&runner_home, &images_ambiguous);
@@ -2210,6 +2229,8 @@ fn regression_finding_r2_a_01_service_account_worker_prevents_stop_with_zero_cal
         executable_path: Some(worker_exe.clone()),
         user_matches_current: Some(false),
         user_sid: Some(service_sid.to_string()),
+        parent_process_id: None,
+        creation_time_us: None,
     }];
 
     // Discovery with service identity must detect the active worker
@@ -2304,6 +2325,8 @@ fn regression_finding_r2_a_01_service_account_worker_prevents_stop_with_zero_cal
         executable_path: Some(worker_exe.clone()),
         user_matches_current: Some(false),
         user_sid: Some("S-1-5-99".to_string()),
+        parent_process_id: None,
+        creation_time_us: None,
     }];
 
     // Discovery with different service identity must NOT degrade to idle:
@@ -2441,6 +2464,7 @@ fn regression_finding2_incomplete_process_evidence_propagates_and_gates_enrollme
         },
         same_scope_collision: false,
         observed_lifecycle: DiscoveredLifecycle::Listening,
+        process_evidence_complete: true,
     };
 
     // 1. Report with process_observation = Unavailable must reject RunnersEnroll
@@ -2769,7 +2793,12 @@ fn regression_c2_c3_multirunner_assembly_service_and_session_real_ipc_and_tick()
     let home_3 = temp_dir.join("runner-3");
     std::fs::create_dir_all(&home_3).unwrap();
     let entry_3 = home_3.join("run.cmd");
-    std::fs::write(&entry_3, b"@echo off\r\n").unwrap();
+    std::fs::write(
+        &entry_3,
+        b"@echo off\r
+",
+    )
+    .unwrap();
     let work_3 = temp_dir.join("work-3");
     std::fs::create_dir_all(&work_3).unwrap();
 
@@ -2993,14 +3022,14 @@ fn regression_c5b_immutable_rc_sandbox_install_upgrade_rollback_uninstall() {
             .map(std::path::PathBuf::from)
             .ok(),
         Some(std::path::PathBuf::from(
-            r"target\artifacts\lrm-rc\runnermesh-0.2.0-rc.4-windows-x64.zip",
+            r"target\artifacts\lrm-rc\runnermesh-0.2.0-rc.5-windows-x64.zip",
         )),
     ];
 
     let Some(rc_archive_source) = candidate_paths.into_iter().flatten().find(|p| p.is_file())
     else {
         eprintln!(
-            "UNAVAILABLE: authentic 0.2.0-rc.4 package missing at env path or target/artifacts/lrm-rc; skipping rather than stubbing"
+            "UNAVAILABLE: authentic 0.2.0-rc.5 package missing at env path or target/artifacts/lrm-rc; skipping rather than stubbing"
         );
         return;
     };
@@ -3021,13 +3050,13 @@ fn regression_c5b_immutable_rc_sandbox_install_upgrade_rollback_uninstall() {
         "Authentic archive bytes must be authentic binary size (>1MB), not stub"
     );
 
-    let target_archive = temp_root.join("runnermesh-0.2.0-rc.4-windows-x64.zip");
+    let target_archive = temp_root.join("runnermesh-0.2.0-rc.5-windows-x64.zip");
     std::fs::copy(&rc_archive_source, &target_archive).unwrap();
     let rc_archive = target_archive;
 
     let (manifest, hash) = runnermesh::PackageVerifier::verify_with_hash(&rc_archive).unwrap();
     assert!(!hash.is_empty(), "RC package hash must be non-empty");
-    assert_eq!(manifest.provenance.version, "0.2.0-rc.4");
+    assert_eq!(manifest.provenance.version, "0.2.0-rc.5");
     let expected_channel =
         std::env::var("RUNNERMESH_BUILD_CHANNEL").unwrap_or_else(|_| "rc".to_owned());
     assert_eq!(manifest.provenance.channel, expected_channel);
@@ -3049,15 +3078,15 @@ fn regression_c5b_immutable_rc_sandbox_install_upgrade_rollback_uninstall() {
         files: extracted.files,
     };
     let receipt = installation
-        .install_with_manifest("0.2.0-rc.4", &staging_1, &accepted_members)
+        .install_with_manifest("0.2.0-rc.5", &staging_1, &accepted_members)
         .unwrap();
     assert!(receipt.activated);
-    assert_eq!(receipt.version, "0.2.0-rc.4");
+    assert_eq!(receipt.version, "0.2.0-rc.5");
     assert_eq!(
         installation.active_agent_path().unwrap(),
         install_root
             .join("versions")
-            .join("0.2.0-rc.4")
+            .join("0.2.0-rc.5")
             .join("runnermesh-agent.exe")
     );
     if accepted_members
@@ -3066,7 +3095,7 @@ fn regression_c5b_immutable_rc_sandbox_install_upgrade_rollback_uninstall() {
     {
         assert!(install_root
             .join("versions")
-            .join("0.2.0-rc.4")
+            .join("0.2.0-rc.5")
             .join("runnermesh-desktop.exe")
             .is_file());
     }
@@ -3074,7 +3103,7 @@ fn regression_c5b_immutable_rc_sandbox_install_upgrade_rollback_uninstall() {
     // Real byte execution proof: execute the extracted authentic PE binary
     let active_cli = install_root
         .join("versions")
-        .join("0.2.0-rc.4")
+        .join("0.2.0-rc.5")
         .join("runnermesh.exe");
     assert!(active_cli.is_file(), "Extracted CLI binary must exist");
     let run_res = std::process::Command::new(&active_cli)
@@ -3092,8 +3121,8 @@ fn regression_c5b_immutable_rc_sandbox_install_upgrade_rollback_uninstall() {
         "Execution output must contain runnermesh: {ver_str}"
     );
     assert!(
-        ver_str.contains("0.2.0-rc.4"),
-        "Execution output must match unified release version 0.2.0-rc.4: {ver_str}"
+        ver_str.contains("0.2.0-rc.5"),
+        "Execution output must match unified release version 0.2.0-rc.5: {ver_str}"
     );
 
     // Refusal proof: missing Desktop or tampered member must never weaken PayloadManifestMismatch.
@@ -3112,7 +3141,7 @@ fn regression_c5b_immutable_rc_sandbox_install_upgrade_rollback_uninstall() {
         }
         assert_eq!(
             installation.install_with_manifest(
-                "0.2.0-rc.4-missing-desktop",
+                "0.2.0-rc.5-missing-desktop",
                 &missing_desktop,
                 &accepted_members
             ),
@@ -3131,15 +3160,36 @@ fn regression_c5b_immutable_rc_sandbox_install_upgrade_rollback_uninstall() {
         std::fs::copy(staging_1.join(name), destination).unwrap();
     }
     let receipt_2 = installation
-        .install_with_manifest("0.2.0-rc.5", &staging_2, &accepted_members)
+        .install_with_manifest("0.2.0-rc.6", &staging_2, &accepted_members)
         .unwrap();
     assert!(
         !receipt_2.activated,
         "Second version slot installation must not automatically activate"
     );
-    assert_eq!(receipt_2.version, "0.2.0-rc.5");
+    assert_eq!(receipt_2.version, "0.2.0-rc.6");
 
-    // Slot switch: select active 0.2.0-rc.5
+    // Slot switch: select active 0.2.0-rc.6
+    installation.select_active("0.2.0-rc.6").unwrap();
+    assert_eq!(
+        installation.active_agent_path().unwrap(),
+        install_root
+            .join("versions")
+            .join("0.2.0-rc.6")
+            .join("runnermesh-agent.exe")
+    );
+
+    // Real byte execution proof on switched slot
+    let upgraded_cli = install_root
+        .join("versions")
+        .join("0.2.0-rc.6")
+        .join("runnermesh.exe");
+    let run_upgraded = std::process::Command::new(&upgraded_cli)
+        .arg("version")
+        .output()
+        .expect("Switched binary must execute successfully");
+    assert!(run_upgraded.status.success());
+
+    // Rollback: select active 0.2.0-rc.5
     installation.select_active("0.2.0-rc.5").unwrap();
     assert_eq!(
         installation.active_agent_path().unwrap(),
@@ -3149,31 +3199,10 @@ fn regression_c5b_immutable_rc_sandbox_install_upgrade_rollback_uninstall() {
             .join("runnermesh-agent.exe")
     );
 
-    // Real byte execution proof on switched slot
-    let upgraded_cli = install_root
-        .join("versions")
-        .join("0.2.0-rc.5")
-        .join("runnermesh.exe");
-    let run_upgraded = std::process::Command::new(&upgraded_cli)
-        .arg("version")
-        .output()
-        .expect("Switched binary must execute successfully");
-    assert!(run_upgraded.status.success());
-
-    // Rollback: select active 0.2.0-rc.4
-    installation.select_active("0.2.0-rc.4").unwrap();
-    assert_eq!(
-        installation.active_agent_path().unwrap(),
-        install_root
-            .join("versions")
-            .join("0.2.0-rc.4")
-            .join("runnermesh-agent.exe")
-    );
-
     // Real byte execution proof on rolled-back slot
     let rolled_back_cli = install_root
         .join("versions")
-        .join("0.2.0-rc.4")
+        .join("0.2.0-rc.5")
         .join("runnermesh.exe");
     let run_rolled_back = std::process::Command::new(&rolled_back_cli)
         .arg("version")
@@ -3445,8 +3474,14 @@ fn regression_finding2_incomplete_process_evidence_yields_unknown_and_refuses() 
     // must report Unknown, never masquerading as Stopped!
     let record = make_f_runner_record(
         "nonexistent-runner",
-        std::path::PathBuf::from("Z:\\nonexistent\\path\\unlikely\\to\\exist"),
-        std::path::PathBuf::from("Z:\\nonexistent\\work\\path"),
+        std::path::PathBuf::from(
+            "Z:\
+onexistent\\path\\unlikely\\to\\exist",
+        ),
+        std::path::PathBuf::from(
+            "Z:\
+onexistent\\work\\path",
+        ),
     );
     let transport = GatedUserSessionProcessTransport::closed();
     let obs = transport.observe_session(&record);
@@ -3471,7 +3506,12 @@ fn regression_finding3_session_action_performs_post_action_readback_truthfully()
     );
     std::fs::create_dir_all(&record.runner_home).unwrap();
     std::fs::create_dir_all(&record.work_root).unwrap();
-    std::fs::write(record.runner_home.join("run.cmd"), b"@echo off\r\n").unwrap();
+    std::fs::write(
+        record.runner_home.join("run.cmd"),
+        b"@echo off\r
+",
+    )
+    .unwrap();
 
     // 1. COUNTEREXAMPLE: Transport claims stop succeeded, but readback still sees Listening process.
     // StandardSessionCoordinator must fail closed with session.stop-readback-unconfirmed!
@@ -3684,7 +3724,11 @@ fn regression_finding7_strict_post_action_readback_unknown_fails_closed() {
     );
     let _ = std::fs::create_dir_all(&record.runner_home);
     let _ = std::fs::create_dir_all(&record.work_root);
-    let _ = std::fs::write(record.runner_home.join("run.cmd"), b"@echo off\r\n");
+    let _ = std::fs::write(
+        record.runner_home.join("run.cmd"),
+        b"@echo off\r
+",
+    );
 
     // 1. Post-stop readback of Unknown must fail closed with session.stop-readback-unconfirmed
     struct TransitionToUnknownStopTransport {
@@ -4650,7 +4694,7 @@ fn regression_s4_authentic_dual_package_upgrade_rollback() {
     assert_eq!(receipt_1.version, "0.2.0-rc.1");
     assert!(receipt_1.activated, "First slot should be active");
 
-    // 2. Resolve authentic distinct candidate package v0.2.0-rc.4 from explicit inputs only.
+    // 2. Resolve authentic distinct candidate package v0.2.0-rc.5 from explicit inputs only.
     // Arbitrary target searches and obsolete SHA fallbacks are forbidden.
     let new_pkg_source = if let Some(pkg_path) = std::env::var("RUNNERMESH_NEW_RC_PACKAGE_PATH")
         .ok()
@@ -4665,7 +4709,7 @@ fn regression_s4_authentic_dual_package_upgrade_rollback() {
     {
         std::fs::canonicalize(pkg_path).expect("canonicalize RUNNERMESH_RC_PACKAGE_PATH")
     } else if let Some(pkg_path) = [std::path::PathBuf::from(
-        r"target\artifacts\lrm-rc\runnermesh-0.2.0-rc.4-windows-x64.zip",
+        r"target\artifacts\lrm-rc\runnermesh-0.2.0-rc.5-windows-x64.zip",
     )]
     .into_iter()
     .find(|p| p.is_file())
@@ -4693,7 +4737,7 @@ fn regression_s4_authentic_dual_package_upgrade_rollback() {
 
         let new_pkg_input = runnermesh::PackageInput {
             provenance: runnermesh::PackageProvenance {
-                version: "0.2.0-rc.4".to_string(),
+                version: "0.2.0-rc.5".to_string(),
                 commit: commit_str,
                 channel: "rc".to_string(),
                 target: env!("RUNNERMESH_BUILD_TARGET").to_string(),
@@ -4705,7 +4749,7 @@ fn regression_s4_authentic_dual_package_upgrade_rollback() {
         };
 
         let new_pkg_receipt = runnermesh::PackageVerifier::create(&new_pkg_input, &new_pkg_out)
-            .expect("Authentic creation of candidate v0.2.0-rc.4 package");
+            .expect("Authentic creation of candidate v0.2.0-rc.5 package");
         new_pkg_receipt.archive
     } else {
         panic!(
@@ -4715,13 +4759,13 @@ fn regression_s4_authentic_dual_package_upgrade_rollback() {
 
     let (new_manifest, _new_hash) = runnermesh::PackageVerifier::verify_with_hash(&new_pkg_source)
         .expect("Candidate package verification");
-    assert_eq!(new_manifest.provenance.version, "0.2.0-rc.4");
+    assert_eq!(new_manifest.provenance.version, "0.2.0-rc.5");
     assert_eq!(new_manifest.provenance.channel, "rc");
     assert_eq!(new_manifest.provenance.commit.len(), 40);
 
     let staging_2 = temp_root.join("staging-2");
     runnermesh::PackageVerifier::extract_runtime(&new_pkg_source, &staging_2)
-        .expect("extract candidate rc.3 archive");
+        .expect("extract candidate rc.5 archive");
 
     // Real PE execution proof: verify candidate binary identity and version match manifest provenance
     let candidate_cli = staging_2.join("runnermesh.exe");
@@ -4744,15 +4788,15 @@ fn regression_s4_authentic_dual_package_upgrade_rollback() {
         "version output must contain 'runnermesh'"
     );
     assert!(
-        version_str.contains("0.2.0-rc.4"),
-        "version output must contain '0.2.0-rc.4'"
+        version_str.contains("0.2.0-rc.5"),
+        "version output must contain '0.2.0-rc.5'"
     );
 
     let payload_2_hash = runnermesh::payload_sha256(&staging_2).expect("payload 2 sha256");
 
     assert_ne!(
         payload_1_hash, payload_2_hash,
-        "Authentic rc.1 and rc.3 must have distinct payload hashes"
+        "Authentic predecessor and candidate must have distinct payload hashes"
     );
 
     // B10: Setup initial runner config in install_root with a distinct user mode to prove persistence
@@ -4767,15 +4811,15 @@ fn regression_s4_authentic_dual_package_upgrade_rollback() {
     // 3. Exercise full UpdateCoordinator: staging -> safe point deferral -> safe point activation -> rollback
     let update_coordinator = runnermesh::UpdateCoordinator::new(installation.clone());
     let update_req = runnermesh::UpdateRequest {
-        version: "0.2.0-rc.4".to_string(),
+        version: "0.2.0-rc.5".to_string(),
         payload: staging_2.clone(),
         expected_payload_sha256: payload_2_hash,
         compatible: true,
     };
 
-    let tx = update_coordinator.stage(&update_req).expect("stage rc.3");
+    let tx = update_coordinator.stage(&update_req).expect("stage rc.5");
     assert_eq!(tx.phase, runnermesh::UpdatePhase::ReadyToActivate);
-    assert_eq!(tx.requested_version, "0.2.0-rc.4");
+    assert_eq!(tx.requested_version, "0.2.0-rc.5");
     assert_eq!(tx.previous_version, "0.2.0-rc.1");
 
     // Deferral when active bound work is present
@@ -4808,14 +4852,14 @@ fn regression_s4_authentic_dual_package_upgrade_rollback() {
     );
     assert_eq!(
         installation.state().unwrap().active_version.as_deref(),
-        Some("0.2.0-rc.4"),
-        "Active version must advance to rc.3 upon idle activation"
+        Some("0.2.0-rc.5"),
+        "Active version must advance to rc.5 upon idle activation"
     );
     assert!(installation
         .active_agent_path()
         .unwrap()
         .to_string_lossy()
-        .contains("0.2.0-rc.4"));
+        .contains("0.2.0-rc.5"));
 
     // Verify config persists across activation
     assert!(
@@ -5050,7 +5094,11 @@ fn regression_windows_scripts_apostrophe_path_data_only_and_verify_desktop() {
 
     std::fs::write(
         dist.join("SHA256SUMS"),
-        format!("{helper_sha}  runnermesh-package.exe\n{archive_sha}  {archive_name}\n"),
+        format!(
+            "{helper_sha}  runnermesh-package.exe
+{archive_sha}  {archive_name}
+"
+        ),
     )
     .unwrap();
 
@@ -5066,7 +5114,8 @@ fn regression_windows_scripts_apostrophe_path_data_only_and_verify_desktop() {
         .output()
         .expect("run Install.cmd");
     let install_combined = format!(
-        "{}\n{}",
+        "{}
+{}",
         String::from_utf8_lossy(&install_out.stdout),
         String::from_utf8_lossy(&install_out.stderr)
     );
@@ -5094,7 +5143,8 @@ fn regression_windows_scripts_apostrophe_path_data_only_and_verify_desktop() {
         "Launch-Desktop.cmd must refuse absent/unverified install root"
     );
     let launch_combined = format!(
-        "{}\n{}",
+        "{}
+{}",
         String::from_utf8_lossy(&launch_out.stdout),
         String::from_utf8_lossy(&launch_out.stderr)
     );
@@ -5120,7 +5170,8 @@ fn regression_windows_scripts_apostrophe_path_data_only_and_verify_desktop() {
         .output()
         .expect("run Uninstall.cmd");
     let uninstall_combined = format!(
-        "{}\n{}",
+        "{}
+{}",
         String::from_utf8_lossy(&uninstall_out.stdout),
         String::from_utf8_lossy(&uninstall_out.stderr)
     );
@@ -5150,7 +5201,8 @@ fn regression_windows_scripts_apostrophe_path_data_only_and_verify_desktop() {
         .expect("run Launch-Desktop.cmd without SHA256SUMS");
     assert!(!missing_sums.status.success());
     let missing_text = format!(
-        "{}\n{}",
+        "{}
+{}",
         String::from_utf8_lossy(&missing_sums.stdout),
         String::from_utf8_lossy(&missing_sums.stderr)
     );
@@ -5160,7 +5212,12 @@ fn regression_windows_scripts_apostrophe_path_data_only_and_verify_desktop() {
     );
 
     // 4b. Malformed SHA256SUMS
-    std::fs::write(&sums_path, "not-a-valid-sha256-line\n").unwrap();
+    std::fs::write(
+        &sums_path,
+        "not-a-valid-sha256-line
+",
+    )
+    .unwrap();
     let malformed_sums = std::process::Command::new("cmd")
         .args([
             "/C",
@@ -5171,7 +5228,8 @@ fn regression_windows_scripts_apostrophe_path_data_only_and_verify_desktop() {
         .expect("run Launch-Desktop.cmd with malformed SHA256SUMS");
     assert!(!malformed_sums.status.success());
     let malformed_text = format!(
-        "{}\n{}",
+        "{}
+{}",
         String::from_utf8_lossy(&malformed_sums.stdout),
         String::from_utf8_lossy(&malformed_sums.stderr)
     );
@@ -5182,7 +5240,14 @@ fn regression_windows_scripts_apostrophe_path_data_only_and_verify_desktop() {
 
     // 4c. Hash mismatch for runnermesh-package.exe
     let wrong_sha = "0".repeat(64);
-    std::fs::write(&sums_path, format!("{wrong_sha}  runnermesh-package.exe\n")).unwrap();
+    std::fs::write(
+        &sums_path,
+        format!(
+            "{wrong_sha}  runnermesh-package.exe
+"
+        ),
+    )
+    .unwrap();
     let mismatch_sums = std::process::Command::new("cmd")
         .args([
             "/C",
@@ -5193,7 +5258,8 @@ fn regression_windows_scripts_apostrophe_path_data_only_and_verify_desktop() {
         .expect("run Launch-Desktop.cmd with mismatched SHA256SUMS");
     assert!(!mismatch_sums.status.success());
     let mismatch_text = format!(
-        "{}\n{}",
+        "{}
+{}",
         String::from_utf8_lossy(&mismatch_sums.stdout),
         String::from_utf8_lossy(&mismatch_sums.stderr)
     );
@@ -5220,7 +5286,10 @@ fn regression_windows_scripts_apostrophe_path_data_only_and_verify_desktop() {
                 .unwrap_or(trimmed)
         })
         .collect();
-    let mut ps_guard = ps_guard_lines.join("\n");
+    let mut ps_guard = ps_guard_lines.join(
+        "
+",
+    );
     // Strip the closing brace of `if (Test-Path ...)` from the extracted snippet.
     if let Some(pos) = ps_guard.rfind('}') {
         ps_guard.truncate(pos);
@@ -5232,7 +5301,9 @@ fn regression_windows_scripts_apostrophe_path_data_only_and_verify_desktop() {
                 "-NonInteractive",
                 "-Command",
                 &format!(
-                    "$ErrorActionPreference = 'Stop'; $stopRaw = $env:RM_TEST_JSON;\n{ps_guard}\nWrite-Host 'GUARD_PASSED'"
+                    "$ErrorActionPreference = 'Stop'; $stopRaw = $env:RM_TEST_JSON;
+{ps_guard}
+Write-Host 'GUARD_PASSED'"
                 ),
             ])
             .env("RM_TEST_JSON", payload)

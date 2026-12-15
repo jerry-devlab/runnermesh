@@ -4668,6 +4668,7 @@ mod tests {
             },
             same_scope_collision: false,
             observed_lifecycle: DiscoveredLifecycle::Stopped,
+            process_evidence_complete: true,
         };
 
         {
@@ -4790,6 +4791,7 @@ mod tests {
             },
             same_scope_collision: same_scope,
             observed_lifecycle: DiscoveredLifecycle::Stopped,
+            process_evidence_complete: true,
         };
 
         // 1. Initialize AgentCore with persistent file store
@@ -5209,6 +5211,7 @@ mod tests {
                     },
                     same_scope_collision: false,
                     observed_lifecycle: DiscoveredLifecycle::Listening,
+                    process_evidence_complete: true,
                 },
                 DiscoveredRunner {
                     local_discovery_key: "runner-sess".to_owned(),
@@ -5235,6 +5238,7 @@ mod tests {
                     },
                     same_scope_collision: false,
                     observed_lifecycle: DiscoveredLifecycle::Listening,
+                    process_evidence_complete: true,
                 },
             ],
         });
@@ -5522,6 +5526,7 @@ mod tests {
                     },
                     same_scope_collision: false,
                     observed_lifecycle: DiscoveredLifecycle::Listening,
+                    process_evidence_complete: true,
                 },
                 DiscoveredRunner {
                     local_discovery_key: "runner-b".to_owned(),
@@ -5553,6 +5558,7 @@ mod tests {
                     },
                     same_scope_collision: false,
                     observed_lifecycle: DiscoveredLifecycle::Listening,
+                    process_evidence_complete: true,
                 },
             ],
         });
@@ -5983,6 +5989,7 @@ mod tests {
                 },
                 same_scope_collision: false,
                 observed_lifecycle: DiscoveredLifecycle::Listening,
+                process_evidence_complete: true,
             }],
         };
         core.set_runner_discovery(discovery);
@@ -6096,6 +6103,7 @@ mod tests {
                 },
                 same_scope_collision: false,
                 observed_lifecycle: DiscoveredLifecycle::Listening,
+                process_evidence_complete: true,
             }],
         };
         core.set_runner_discovery(discovery);
@@ -6451,6 +6459,7 @@ mod tests {
                     },
                     same_scope_collision: false,
                     observed_lifecycle: DiscoveredLifecycle::Listening,
+                    process_evidence_complete: true,
                 },
                 DiscoveredRunner {
                     local_discovery_key: "r2".to_string(),
@@ -6482,6 +6491,7 @@ mod tests {
                     },
                     same_scope_collision: false,
                     observed_lifecycle: DiscoveredLifecycle::Listening,
+                    process_evidence_complete: true,
                 },
             ],
         };
@@ -7021,6 +7031,7 @@ mod tests {
             },
             same_scope_collision: false,
             observed_lifecycle: DiscoveredLifecycle::Listening,
+            process_evidence_complete: true,
         }
     }
 
@@ -7356,6 +7367,7 @@ mod tests {
                 },
                 same_scope_collision: false,
                 observed_lifecycle: DiscoveredLifecycle::Listening,
+                process_evidence_complete: true,
             }],
         });
         core.handle_command(AgentCommand::RunnersEnroll {
@@ -7547,6 +7559,7 @@ mod tests {
                 },
                 same_scope_collision: false,
                 observed_lifecycle: DiscoveredLifecycle::Listening,
+                process_evidence_complete: true,
             }],
         });
         core.handle_command(AgentCommand::RunnersEnroll {
@@ -8046,6 +8059,493 @@ mod tests {
                 || reason_code.as_str() == "runners-ownership-unverified"
         ));
         assert!(core.runner_registry.registry() == before.registry());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn rc5_mixed_identity_dual_runner_end_to_end_isolation_and_utf16le_credential() {
+        struct Utf16FakeStore {
+            blob: Vec<u8>,
+        }
+        impl crate::CredentialStore for Utf16FakeStore {
+            fn read_generic(&mut self, _key: &str) -> Result<Vec<u8>, crate::CredentialStoreError> {
+                Ok(self.blob.clone())
+            }
+        }
+        struct OkId;
+        impl crate::AdmissionIdentityProbe for OkId {
+            fn prove_exact_runner(
+                &mut self,
+                _scope: &RegistrationScope,
+                _runner_id: u64,
+                _expected_runner_name: &str,
+                _credential_ref: &crate::CredentialReference,
+            ) -> Result<(), crate::RegistryError> {
+                Ok(())
+            }
+        }
+        struct OkMeta;
+        impl crate::LocalRunnerMetadataProbe for OkMeta {
+            fn prove_local_metadata(
+                &mut self,
+                _record: &RunnerRecord,
+                _credential_ref: &crate::CredentialReference,
+            ) -> Result<(), crate::RegistryError> {
+                Ok(())
+            }
+        }
+
+        let root = temporary_root();
+        let home_a = root.join("service-runner-a");
+        let home_b = root.join("session-runner-b");
+        fs::create_dir_all(home_a.join("bin")).unwrap();
+        fs::create_dir_all(home_b.join("bin")).unwrap();
+
+        // 1. Mixed-identity process snapshot: Runner A is NETWORK SERVICE
+        //    (RunnerService.exe 1000 -> inaccessible Runner.Listener.exe 1001),
+        //    Runner B is current-user UserSession (accessible Listener 2001).
+        let images = vec![
+            crate::ProcessImage {
+                process_id: 1000,
+                parent_process_id: Some(4),
+                creation_time_us: Some(10_000),
+                executable_name: "RunnerService.exe".to_owned(),
+                executable_path: None,
+                user_matches_current: None,
+                user_sid: None,
+            },
+            crate::ProcessImage {
+                process_id: 1001,
+                parent_process_id: Some(1000),
+                creation_time_us: Some(11_000),
+                executable_name: "Runner.Listener.exe".to_owned(),
+                executable_path: None,
+                user_matches_current: None,
+                user_sid: None,
+            },
+            crate::ProcessImage {
+                process_id: 2001,
+                parent_process_id: Some(500),
+                creation_time_us: Some(20_000),
+                executable_name: "Runner.Listener.exe".to_owned(),
+                executable_path: Some(home_b.join("bin").join("Runner.Listener.exe")),
+                user_matches_current: Some(true),
+                user_sid: None,
+            },
+        ];
+        let exclusions = vec![crate::SiblingServiceExclusion {
+            runner_home: home_a.clone(),
+            service_pid: 1000,
+        }];
+        let obs_a_procs = crate::observe_runner_processes_with_pids_from_images_with_exclusions(
+            &home_a,
+            &images,
+            None,
+            &exclusions,
+        );
+        let obs_b_procs = crate::observe_runner_processes_with_pids_from_images_with_exclusions(
+            &home_b,
+            &images,
+            None,
+            &exclusions,
+        );
+        assert!(!obs_a_procs.evidence_complete);
+        assert!(obs_b_procs.evidence_complete);
+        assert!(obs_b_procs.listener_present);
+        assert!(!obs_b_procs.worker_present);
+
+        // 2. Build AgentCore with Runner A already enrolled+managed+UNKNOWN
+        //    (desired_enabled=false) and Runner B discovered alongside A.
+        let mock_scm = crate::MockScmBackend::new();
+        let helper = PrivilegedScmHelper::new(mock_scm, LiveScmExecutionGate::CLOSED);
+        let sandbox_backend = Arc::new(SandboxMultiRunnerLifecycleBackend::new(helper));
+        sandbox_backend.set_selector_dispatch_verified(true);
+
+        let mut core = AgentCore::with_registry_store(
+            QueueObserver::new(vec![healthy_observation(); 32]),
+            RecordingReconciler::default(),
+            MemoryConfigStore::new(AgentConfig::default()),
+            build(),
+            Box::new(crate::FileRegistryStore::new(root.join("reg.json"))),
+        )
+        .unwrap();
+        core.set_multi_runner_backend(sandbox_backend.clone());
+
+        let identity_a = crate::OpaqueIdentityReference::new(
+            crate::WINDOWS_SID_SHA256_IDENTITY_PROVIDER,
+            "1111111111111111111111111111111111111111111111111111111111111111",
+        )
+        .unwrap();
+        let identity_b = crate::OpaqueIdentityReference::new(
+            crate::WINDOWS_SID_SHA256_IDENTITY_PROVIDER,
+            "2222222222222222222222222222222222222222222222222222222222222222",
+        )
+        .unwrap();
+        let scope_a = RegistrationScope::Repository {
+            owner: "fixture-owner".to_owned(),
+            repository: "fixture-repo-a".to_owned(),
+        };
+        let scope_b = RegistrationScope::Repository {
+            owner: "fixture-owner".to_owned(),
+            repository: "fixture-repo-b".to_owned(),
+        };
+
+        let record_a = RunnerRecord {
+            local_runner_key: "runner-a".to_owned(),
+            registration_scope: scope_a.clone(),
+            runner_id: 21,
+            expected_runner_name: "fixture-runner-a".to_owned(),
+            runner_home: home_a.clone(),
+            work_root: home_a.join("_work"),
+            execution_identity_ref: identity_a.clone(),
+            backend: RegistryBackendBinding::WindowsService {
+                service_name: "actions.runner.fixture-a".to_owned(),
+            },
+            enrollment_state: EnrollmentState::Enrolled,
+            desired_enabled: false,
+            managed_admission: true,
+            credential_ref: Some(
+                crate::CredentialReference::new(
+                    crate::WINDOWS_CREDENTIAL_MANAGER_PROVIDER,
+                    "fixture-cred-a",
+                )
+                .unwrap(),
+            ),
+        };
+        core.runner_registry = crate::RunnerRegistryEditor::new(RunnerRegistry {
+            schema_version: crate::RUNNER_REGISTRY_SCHEMA_VERSION,
+            records: vec![record_a],
+            legacy_v01_binding_key: None,
+        })
+        .unwrap();
+
+        let mut discovery = crate::DiscoveryReport {
+            schema_version: crate::RUNNER_DISCOVERY_SCHEMA_VERSION,
+            read_only: true,
+            exhaustive: false,
+            service_enumeration: crate::DiscoveryEnumerationStatus::Ok,
+            session_enumeration: crate::DiscoveryEnumerationStatus::Ok,
+            process_observation: crate::DiscoveryEnumerationStatus::Ok,
+            candidates: vec![
+                crate::DiscoveredRunner {
+                    local_discovery_key: "runner-a-new".to_owned(),
+                    backend: crate::RunnerBackendKind::WindowsService,
+                    disposition: crate::DiscoveryDisposition::ObservedOnly,
+                    refusal: None,
+                    identity: crate::DiscoveredRunnerIdentity {
+                        registration_scope: Some(scope_a.clone()),
+                        runner_id: Some(21),
+                        expected_runner_name: Some("fixture-runner-a".to_owned()),
+                        runner_home: home_a.clone(),
+                        work_root: Some(home_a.join("_work")),
+                        execution_identity_ref: Some(identity_a.clone()),
+                    },
+                    service: Some(crate::DiscoveredServiceBinding {
+                        service_name: "actions.runner.fixture-a".to_owned(),
+                        display_name: Some("Fixture A".to_owned()),
+                        image_path: Some(home_a.join("bin").join("RunnerService.exe")),
+                        state: DiscoveredLifecycle::Unknown,
+                    }),
+                    session: None,
+                    observed_lifecycle: DiscoveredLifecycle::Unknown,
+                    same_scope_collision: false,
+                    capabilities: crate::DiscoveryCapabilities {
+                        service_control_contract: true,
+                        user_session_control_contract: false,
+                        enrollment_eligible: true,
+                    },
+                    process_evidence_complete: obs_a_procs.evidence_complete,
+                },
+                crate::DiscoveredRunner {
+                    local_discovery_key: "runner-b".to_owned(),
+                    backend: crate::RunnerBackendKind::UserSession,
+                    disposition: crate::DiscoveryDisposition::ObservedOnly,
+                    refusal: None,
+                    identity: crate::DiscoveredRunnerIdentity {
+                        registration_scope: Some(scope_b.clone()),
+                        runner_id: Some(22),
+                        expected_runner_name: Some("fixture-runner-b".to_owned()),
+                        runner_home: home_b.clone(),
+                        work_root: Some(home_b.join("_work")),
+                        execution_identity_ref: Some(identity_b.clone()),
+                    },
+                    service: None,
+                    session: Some(crate::DiscoveredSessionBinding {
+                        current_user_owned: true,
+                        listener_present: obs_b_procs.listener_present,
+                        worker_present: obs_b_procs.worker_present,
+                    }),
+                    observed_lifecycle: DiscoveredLifecycle::Listening,
+                    same_scope_collision: false,
+                    capabilities: crate::DiscoveryCapabilities {
+                        service_control_contract: false,
+                        user_session_control_contract: true,
+                        enrollment_eligible: true,
+                    },
+                    process_evidence_complete: obs_b_procs.evidence_complete,
+                },
+                crate::DiscoveredRunner {
+                    local_discovery_key: "runner-b-same-scope".to_owned(),
+                    backend: crate::RunnerBackendKind::UserSession,
+                    disposition: crate::DiscoveryDisposition::ObservedOnly,
+                    refusal: None,
+                    identity: crate::DiscoveredRunnerIdentity {
+                        registration_scope: Some(scope_a.clone()),
+                        runner_id: Some(23),
+                        expected_runner_name: Some("fixture-runner-collision".to_owned()),
+                        runner_home: root.join("session-collision"),
+                        work_root: Some(root.join("session-collision").join("_work")),
+                        execution_identity_ref: Some(identity_b),
+                    },
+                    service: None,
+                    session: Some(crate::DiscoveredSessionBinding {
+                        current_user_owned: true,
+                        listener_present: true,
+                        worker_present: false,
+                    }),
+                    observed_lifecycle: DiscoveredLifecycle::Listening,
+                    same_scope_collision: true,
+                    capabilities: crate::DiscoveryCapabilities {
+                        service_control_contract: false,
+                        user_session_control_contract: true,
+                        enrollment_eligible: true,
+                    },
+                    process_evidence_complete: true,
+                },
+            ],
+        };
+        discovery.reconcile_process_observation_from_candidates();
+        assert_eq!(
+            discovery.process_observation,
+            crate::DiscoveryEnumerationStatus::Incomplete
+        );
+        core.set_runner_discovery(discovery);
+
+        // 3. Enroll refuses Runner A (incomplete) and succeeds for Runner B
+        //    (leaving managed_admission=false initially).
+        let reject_a = core
+            .handle_command(AgentCommand::RunnersEnroll {
+                local_runner_key: "runner-a-new".to_owned(),
+                prepare_only: false,
+            })
+            .unwrap();
+        assert!(matches!(
+            reject_a,
+            AgentResponse::Rejected { reason_code }
+            if reason_code.as_str() == "runners-process-evidence-incomplete"
+        ));
+
+        let enroll_b = core
+            .handle_command(AgentCommand::RunnersEnroll {
+                local_runner_key: "runner-b".to_owned(),
+                prepare_only: false,
+            })
+            .unwrap();
+        assert!(matches!(enroll_b, AgentResponse::Runners(ref r) if r.applied));
+        assert!(
+            !core
+                .runner_registry
+                .registry()
+                .get("runner-b")
+                .unwrap()
+                .managed_admission
+        );
+
+        // Also enroll the same-scope runner to verify configure-admission refuses collision.
+        let enroll_coll = core
+            .handle_command(AgentCommand::RunnersEnroll {
+                local_runner_key: "runner-b-same-scope".to_owned(),
+                prepare_only: false,
+            })
+            .unwrap();
+        assert!(matches!(enroll_coll, AgentResponse::Runners(ref r) if r.applied));
+
+        // 4. Live observations: Runner A UNKNOWN, Runner B complete Listening.
+        let mut obs_a_unknown = obs(
+            "runner-a",
+            DiscoveredLifecycle::Unknown,
+            false,
+            Some(false),
+            false,
+        );
+        obs_a_unknown.scm_state = Some(DiscoveredLifecycle::Listening);
+        obs_a_unknown.remote_busy = Some(false);
+        obs_a_unknown.reason_code = Some("runners-process-evidence-incomplete");
+
+        let mut obs_b_idle = obs(
+            "runner-b",
+            DiscoveredLifecycle::Listening,
+            false,
+            Some(false),
+            false,
+        );
+        obs_b_idle.scm_state = None;
+        obs_b_idle.remote_busy = Some(false);
+
+        let mut obs_coll_idle = obs(
+            "runner-b-same-scope",
+            DiscoveredLifecycle::Listening,
+            false,
+            Some(false),
+            false,
+        );
+        obs_coll_idle.scm_state = None;
+        obs_coll_idle.remote_busy = Some(false);
+        sandbox_backend.set_observations(vec![
+            obs_a_unknown.clone(),
+            obs_b_idle.clone(),
+            obs_coll_idle,
+        ]);
+
+        // F02 UTF-16LE 186-byte synthetic credential (matching cmdkey/GUI shape).
+        let mut ascii_93 = b"synthetic-rc5-pat-".to_vec();
+        while ascii_93.len() < 93 {
+            ascii_93.push(b'a' + (ascii_93.len() % 26) as u8);
+        }
+        let mut utf16_186 = Vec::with_capacity(186);
+        for &b in &ascii_93 {
+            utf16_186.push(b);
+            utf16_186.push(0);
+        }
+        let mut creds = crate::CredentialProviderAdapter::new(
+            crate::WINDOWS_CREDENTIAL_MANAGER_PROVIDER,
+            Utf16FakeStore { blob: utf16_186 },
+        );
+        let cred_ref_b = crate::CredentialReference::new(
+            crate::WINDOWS_CREDENTIAL_MANAGER_PROVIDER,
+            "fixture-cred-b-utf16",
+        )
+        .unwrap();
+
+        // Same-scope collision is refused even with valid UTF-16LE credential.
+        let coll_resp = core
+            .configure_admission_with(
+                "runner-b-same-scope",
+                true,
+                Some(cred_ref_b.clone()),
+                false,
+                &mut creds,
+                &mut OkId,
+                &mut OkMeta,
+            )
+            .unwrap();
+        assert!(matches!(
+            coll_resp,
+            AgentResponse::Rejected { reason_code }
+            if reason_code.as_str() == "runners-same-scope-collision"
+        ));
+
+        // Runner B self-incomplete evidence is refused.
+        let mut obs_b_unknown = obs_b_idle.clone();
+        obs_b_unknown.listener_state = Some(DiscoveredLifecycle::Unknown);
+        obs_b_unknown.reason_code = Some("runners-process-evidence-incomplete");
+        sandbox_backend.set_observations(vec![obs_a_unknown.clone(), obs_b_unknown]);
+        let self_inc = core
+            .configure_admission_with(
+                "runner-b",
+                true,
+                Some(cred_ref_b.clone()),
+                false,
+                &mut creds,
+                &mut OkId,
+                &mut OkMeta,
+            )
+            .unwrap();
+        assert!(matches!(
+            self_inc,
+            AgentResponse::Rejected { reason_code }
+            if reason_code.as_str() == "runners-process-evidence-incomplete"
+        ));
+
+        // Runner B complete evidence + UTF-16LE credential -> configure-admission SUCCEEDS!
+        sandbox_backend.set_observations(vec![obs_a_unknown.clone(), obs_b_idle.clone()]);
+        let cfg_b = core
+            .configure_admission_with(
+                "runner-b",
+                true,
+                Some(cred_ref_b),
+                false,
+                &mut creds,
+                &mut OkId,
+                &mut OkMeta,
+            )
+            .unwrap();
+        assert!(matches!(cfg_b, AgentResponse::Runners(ref r) if r.applied));
+        assert!(
+            core.runner_registry
+                .registry()
+                .get("runner-b")
+                .unwrap()
+                .managed_admission
+        );
+
+        // 5. Auto/ForceCi advertise -> places runnermesh-admit on Runner B (id 22) ONLY;
+        //    Runner A (id 21) receives ZERO admission writes; global stays Unknown.
+        core.handle_command(AgentCommand::SetMode {
+            mode: UserMode::ForceCi,
+        })
+        .unwrap();
+        let snap_admit = core.observe_decide_reconcile().unwrap();
+        let advertised = sandbox_backend.advertised_selectors();
+        assert!(!advertised.is_empty());
+        assert!(
+            advertised.iter().all(|item| item == &(scope_b.clone(), 22)),
+            "only Runner B (id 22) may receive admission advertise writes: {advertised:?}"
+        );
+        assert_eq!(
+            snap_admit.admission_control.lifecycle,
+            AdmissionLifecycleState::Unknown,
+            "Global admission_control must not claim complete while Runner A is UNKNOWN"
+        );
+
+        // 6. Runner B becomes Busy (Worker present), then Work mode withdraws
+        //    selector on B while preserving Worker, then natural drain.
+        let mut obs_b_busy = obs_b_idle.clone();
+        obs_b_busy.listener_state = Some(DiscoveredLifecycle::Busy);
+        obs_b_busy.worker_present = true;
+        obs_b_busy.selector_present = Some(true);
+        obs_b_busy.remote_busy = Some(true);
+        sandbox_backend.set_observations(vec![obs_a_unknown.clone(), obs_b_busy]);
+        core.handle_command(AgentCommand::SetMode {
+            mode: UserMode::Work,
+        })
+        .unwrap();
+        let snap_busy_withdraw = core.observe_decide_reconcile().unwrap();
+        let withdrawn = sandbox_backend.withdrawn_selectors();
+        assert!(!withdrawn.is_empty());
+        assert!(
+            withdrawn.iter().all(|item| item == &(scope_b.clone(), 22)),
+            "only Runner B (id 22) may receive admission withdraw writes: {withdrawn:?}"
+        );
+        assert!(snap_busy_withdraw.admission_control.active_bound_worker);
+        assert_ne!(
+            snap_busy_withdraw.admission_control.lifecycle,
+            AdmissionLifecycleState::Drained
+        );
+
+        // Worker exits naturally on Runner B; Runner B is idle/drained with selector absent,
+        // yet global admission_control MUST STILL NOT report Drained because Runner A is UNKNOWN.
+        let mut obs_b_drained = obs_b_idle;
+        obs_b_drained.selector_present = Some(false);
+        obs_b_drained.worker_present = false;
+        obs_b_drained.remote_busy = Some(false);
+        sandbox_backend.set_observations(vec![obs_a_unknown, obs_b_drained]);
+        let snap_after_b_drain = core.observe_decide_reconcile().unwrap();
+        assert!(!snap_after_b_drain.admission_control.active_bound_worker);
+        assert_eq!(
+            snap_after_b_drain.admission_control.lifecycle,
+            AdmissionLifecycleState::Unknown,
+            "Runner A UNKNOWN must continue blocking false global Drained"
+        );
+        assert_eq!(snap_after_b_drain.achieved_node_state, None);
+        assert!(
+            !sandbox_backend
+                .withdrawn_selectors()
+                .iter()
+                .any(|(_, id)| *id == 21),
+            "Runner A must receive zero admission mutations"
+        );
+
         let _ = fs::remove_dir_all(root);
     }
 }
