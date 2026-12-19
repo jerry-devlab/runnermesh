@@ -204,6 +204,22 @@ pub trait AdmissionControlBackend {
     fn withdraw_capacity(&mut self) -> Result<RemoteAdmissionObservation, AdmissionBackendError>;
 }
 
+impl<T: ?Sized + AdmissionControlBackend> AdmissionControlBackend for Box<T> {
+    fn observe_admission_selector(
+        &mut self,
+    ) -> Result<RemoteAdmissionObservation, AdmissionBackendError> {
+        (**self).observe_admission_selector()
+    }
+
+    fn advertise_capacity(&mut self) -> Result<RemoteAdmissionObservation, AdmissionBackendError> {
+        (**self).advertise_capacity()
+    }
+
+    fn withdraw_capacity(&mut self) -> Result<RemoteAdmissionObservation, AdmissionBackendError> {
+        (**self).withdraw_capacity()
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RetryPolicy {
     pub max_attempts: u8,
@@ -566,7 +582,7 @@ impl fmt::Display for AdmissionBackendError {
 
 impl std::error::Error for AdmissionBackendError {}
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum RegistrationScope {
     Organization { organization: String },
@@ -574,13 +590,31 @@ pub enum RegistrationScope {
 }
 
 impl RegistrationScope {
-    fn validate(&self) -> bool {
+    pub fn validate(&self) -> bool {
         match self {
             Self::Organization { organization } => valid_path_component(organization),
             Self::Repository { owner, repository } => {
                 valid_path_component(owner) && valid_path_component(repository)
             }
         }
+    }
+
+    /// Canonical lowercase scope key for collision checks (matches discovery).
+    pub fn canonical_key(&self) -> String {
+        match self {
+            Self::Organization { organization } => {
+                format!("org:{}", organization.to_ascii_lowercase())
+            }
+            Self::Repository { owner, repository } => format!(
+                "repo:{}/{}",
+                owner.to_ascii_lowercase(),
+                repository.to_ascii_lowercase()
+            ),
+        }
+    }
+
+    pub fn same_scope_as(&self, other: &Self) -> bool {
+        self.canonical_key() == other.canonical_key()
     }
 
     fn runners_path(&self) -> String {
@@ -1088,6 +1122,20 @@ fn valid_reference_component(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':'))
+        && !looks_like_secret_token(value)
+}
+
+/// Reject GitHub PAT-shaped / bearer-shaped strings used as opaque key names.
+pub fn looks_like_secret_token(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    lower.starts_with("ghp_")
+        || lower.starts_with("github_pat_")
+        || lower.starts_with("gho_")
+        || lower.starts_with("ghu_")
+        || lower.starts_with("ghs_")
+        || lower.starts_with("ghr_")
+        || lower.contains("bearer ")
+        || value.bytes().any(|byte| byte.is_ascii_whitespace())
 }
 
 fn reason(value: &'static str) -> ReasonCode {
@@ -1849,5 +1897,22 @@ mod tests {
         assert_eq!(json["lifecycle"], "WITHDRAWAL_BLOCKED");
         assert_eq!(json["selector"], "PRESENT");
         assert!(!snapshot.achieved_drained());
+    }
+
+    #[test]
+    fn credential_reference_rejects_pat_shaped_keys() {
+        let ghp_example = ["ghp", "example_key"].join("_");
+        let github_pat_example = ["github", "pat", "example_key"].join("_");
+        assert!(looks_like_secret_token(&ghp_example));
+        assert!(looks_like_secret_token(&github_pat_example));
+        assert!(looks_like_secret_token("gho_example_key"));
+        assert!(looks_like_secret_token("Bearer abc"));
+        assert!(CredentialReference::new("windows-credential-manager", &ghp_example).is_err());
+        assert!(
+            CredentialReference::new("windows-credential-manager", &github_pat_example).is_err()
+        );
+        assert!(
+            CredentialReference::new("windows-credential-manager", "runnermesh-admission").is_ok()
+        );
     }
 }

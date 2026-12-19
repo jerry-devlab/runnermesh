@@ -486,14 +486,30 @@ pub struct DoctorReport {
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum AgentCommand {
     GetSnapshot,
+    GetOwnerAuthorizationSnapshot,
     RunDoctor,
-    SetMode { mode: UserMode },
-    SetZen { zen: ZenOverride },
-    SetProbeEnabled { probe_id: ProbeId, enabled: bool },
-    SetUiPreferences { ui_preferences: UiPreferences },
-    SetStartOnLoginPreference { enabled: bool },
-    SetAutoIdleThreshold { seconds: u64 },
-    SetUpdateChecksEnabled { enabled: bool },
+    SetMode {
+        mode: UserMode,
+    },
+    SetZen {
+        zen: ZenOverride,
+    },
+    SetProbeEnabled {
+        probe_id: ProbeId,
+        enabled: bool,
+    },
+    SetUiPreferences {
+        ui_preferences: UiPreferences,
+    },
+    SetStartOnLoginPreference {
+        enabled: bool,
+    },
+    SetAutoIdleThreshold {
+        seconds: u64,
+    },
+    SetUpdateChecksEnabled {
+        enabled: bool,
+    },
     CheckForUpdates,
     OpenConfig,
     OpenDataDirectory,
@@ -501,6 +517,95 @@ pub enum AgentCommand {
     ExitAfterDrain,
     GetRunnerStatus,
     GetVersion,
+    RunnersList,
+    RunnersDiscover,
+    RunnersDiscoverAt {
+        runner_home: std::path::PathBuf,
+    },
+    GetRunnerInventory {
+        directory: bool,
+    },
+    GetInventoryStatuses {
+        directory: bool,
+    },
+    GetRegisteredServiceStatuses,
+    RetryInventorySource {
+        source: crate::InventorySource,
+    },
+    RunnersLocations {
+        local_runner_key: String,
+    },
+    RunnersInspect {
+        local_runner_key: String,
+    },
+    RunnersEnroll {
+        local_runner_key: String,
+        prepare_only: bool,
+    },
+    RunnersEnrollDisabled {
+        local_runner_key: String,
+        prepare_only: bool,
+    },
+    RunnersEnable {
+        local_runner_key: String,
+        prepare_only: bool,
+    },
+    RunnersDisable {
+        local_runner_key: String,
+        when_idle: bool,
+        prepare_only: bool,
+    },
+    RunnersDisableAll {
+        when_idle: bool,
+        prepare_only: bool,
+    },
+    RunnersEnableAll {
+        prepare_only: bool,
+    },
+    RunnersReconcile {
+        local_runner_key: String,
+        prepare_only: bool,
+    },
+    RunnersForget {
+        local_runner_key: String,
+        prepare_only: bool,
+    },
+    /// Attach or detach managed `runnermesh-admit` admission on an enrolled runner.
+    /// Ordinary enroll never sets managed admission; this command is explicit.
+    RunnersConfigureAdmission {
+        local_runner_key: String,
+        managed_admission: bool,
+        /// Opaque credential reference only — never secret plaintext.
+        credential_ref: Option<crate::CredentialReference>,
+        prepare_only: bool,
+    },
+    RunnersStatus {
+        local_runner_key: Option<String>,
+    },
+    AuthorizeOwnerMutation {
+        request: crate::windows_scm_executor::TrustedOwnerAuthorizationRequest,
+    },
+}
+
+/// Typed report of an applied or rejected Owner authorization request.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct OwnerAuthorizationReport {
+    pub authorized: bool,
+    pub transaction_id: String,
+    pub service_name: String,
+    pub expires_at_epoch_seconds: u64,
+    pub reason_code: Option<ReasonCode>,
+}
+
+/// Explicit same-user inspection. Paths are kept out of the ordinary runner
+/// status and discovery reports, and no credentials are returned.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct RunnerLocations {
+    pub runner_name: Option<String>,
+    pub runner_home: std::path::PathBuf,
+    pub work_root: Option<std::path::PathBuf>,
+    pub entrypoint: Option<std::path::PathBuf>,
+    pub service_name: Option<String>,
 }
 
 /// Typed response from the Agent. Errors use stable machine reason codes so
@@ -512,6 +617,11 @@ pub enum AgentResponse {
     Doctor(DoctorReport),
     Accepted { snapshot: AgentSnapshot },
     Rejected { reason_code: ReasonCode },
+    Runners(crate::RunnerCommandReport),
+    RunnerLocations(RunnerLocations),
+    RunnerInventory(crate::RunnerInventory),
+    InventoryStatuses(Vec<crate::InventoryStatus>),
+    OwnerAuthorization(OwnerAuthorizationReport),
 }
 
 #[cfg(test)]
