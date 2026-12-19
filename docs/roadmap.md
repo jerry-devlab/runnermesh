@@ -2,7 +2,7 @@
 
 > **Planning roadmap, not a claim that future features are implemented.** For the detailed version-by-version implementation checklist, dependencies, estimates, and Cursor/AGY handoff, use [the end-to-end delivery plan](../goals/RM-END-TO-END-DELIVERY-PLAN.md). Current v0.1 execution truth remains in [the execution ledger](../goals/RM-V0_1-EXECUTION-STATUS.md) and [accepted Roadmap v3](../goals/RM-V0_1-ROADMAP.md).
 
-Planning update: **2026-11-08**. This update adds the Owner-requested [Local Runner Manager](../goals/RM-LOCAL-RUNNER-MANAGER-001.md) as the first post-v0.1 feature; it does **not** amend the frozen [v0.1 design](v0.1-design-freeze.md) or approve real host mutation. The detailed design proposal is [ADR 0005](adr/0005-local-multi-runner-lifecycle.md).
+Planning update: **2026-12-19 (Main-Line Consolidation)**. Historical dual-track development has ended: `feat/lrm-productization` (`0.2.0-rc.5` baseline) has been consolidated onto `main` as the single product track. Standalone `v0.1.0` release publication is retired while preserving all v0.1 safety contracts (`runnermesh-admit`, two-phase withdrawal, non-destructive Worker handling, immutable versioned installs) and historical H1 qualification evidence. The detailed multi-runner design is [ADR 0005](adr/0005-local-multi-runner-lifecycle.md).
 
 ## Why these stages
 
@@ -15,42 +15,33 @@ RunnerMesh contributes workstation capacity to GitHub Actions while giving prior
 
 Never use the word `FULL`, `DRAINED`, `THROTTLED`, or `Stopped` as a substitute for the exact achieved evidence specified by the active version. Managed admission requires a qualified exact GitHub selector; generic-label jobs are outside the v0.1 label-withdrawal guarantee.
 
-## P0 and v0.1 — Single Windows workstation, one exact Runner
+## P0 and v0.1 — Single Windows workstation foundation (Retired as standalone release)
 
-**Status: pre-v0.1 / release hardening.**
+**Status: SUPERSEDED as a standalone release; contracts and evidence preserved on `main`.**
 
 Accepted source includes the Agent Core, Named Pipe IPC, CLI, native Tray and CN/EN/theme preferences, probes and Auto Lite, exact-runner observation, dynamic native-label admission and two-phase withdrawal, H1 real qualification, and G12-G15 autostart/immutable-install/update/rollback/packaging foundations. The original G11 design was superseded by ADR 0004; the exact reserved selector is `runnermesh-admit`.
 
-The [execution ledger](../goals/RM-V0_1-EXECUTION-STATUS.md) records G15R requalification after the BOM compatibility fix and successful restoration from the prior H2 attempt. A new H2 cutover is waiting for Owner authorization.
-
-Remaining authoritative sequence (F3-F5, not a reopened architecture effort):
-
-- [x] Requalify one immutable integrated G15R RC and bind its exact HEAD/checksum/provenance.
-- [ ] Perform an explicitly Owner-authorized H2 real cutover and independently prove restoration when needed.
-- [ ] Complete at least 24 hours of normal workstation dogfood.
-- [ ] Complete G17 RC/release closeout; publish `v0.1.0` at an explicit H3 Owner gate.
-- [ ] Stop the existing v0.1 Master Goal after publication; post-v0.1 work requires a new scoped implementation Goal.
-
-No multi-runner service management, general Windows Service helper, real Job Object resource enforcement, generic broker, or full GUI is included in v0.1.
+Standalone `v0.1.0` publication and the historical 160h dual-track train are retired. All v0.1 safety invariants remain authoritative on consolidated `main`.
 
 ## v0.2 — Local Runner Manager + Windows resource policy
 
-### v0.2-A — RM-LOCAL-RUNNER-MANAGER-001 (highest-priority new user value)
+### v0.2-A — Local Runner Manager & Windows Desktop (`0.2.0-rc.5` consolidated on `main`)
 
-A single workstation may contain multiple registered official GitHub self-hosted runners. LRM gives the owner per-Runner enabled/disabled state, safe drain and stop, and persistent startup policy. The [v0.2.0-rc.2 pre-release](https://github.com/jerry-devlab/runnermesh/releases/tag/v0.2.0-rc.2) records the scope qualified on its candidate. The [Windows desktop roadmap](lrm-windows-desktop.md) tracks the backend-first route to an integrated desktop candidate. The following items describe the intended LRM scope.
+**Status: Implemented & CI-verified (`0.2.0-rc.5` source baseline); live workstation activation & Tx-2 admission closeout pending.**
 
-- [ ] Exact read-only inventory and explicit enrollment for service-backed and owned user-session runners; no opportunistic adoption of foreign instances.
-- [ ] Versioned local registry and per-runner desired/observed/achieved state without changing the v0.1 release contract.
-- [ ] Per-instance CLI/Tray toggles, `disable all` with per-item receipts, CN/EN state and Doctor explanations.
-- [ ] Exact Windows Service and user-session lifecycle adapters with strict identity/work-root checks and bounded, reversible privileged operations.
-- [ ] Job-safe withdrawal for qualified managed selectors; legacy generic-label workflow limitation visibly blocked or resolved through separately authorized migration.
-- [ ] v0.1 label-ownership compatibility: same-scope collisions must fail closed until a reviewed per-runner selector namespace/migration decision is accepted.
-- [ ] Persist disablement across restart, regardless of Auto/Force-CI/Zen exit; do not unregister or kill an active Worker.
-- [ ] Synthetic multi-runner tests, selected real Owner-gated qualification, restoration and dogfood.
+A single workstation may contain multiple registered official GitHub self-hosted runners. LRM gives the owner per-Runner enrollment, read-only discovery, isolated per-runner observation, managed admission configuration (`configure-admission` with opaque Windows Credential Manager key names and UTF-16LE compatibility), honest multi-runner drain, paired Svelte/Tauri Windows Desktop + single-tray packaging, and immutable upgrade/rollback.
 
-Prepare source and sandbox changes in an isolated LRM worktree and focused Draft PR while v0.1 closes out. Follow the [desktop train](../goals/RM-LRM-WINDOWS-DESKTOP.md) and the existing LRM merge and Owner gates.
+- [x] Exact read-only inventory and explicit enrollment for service-backed and owned user-session runners; no opportunistic adoption of foreign instances.
+- [x] Versioned local registry and per-runner desired/observed/achieved state preserving v0.1 safety contracts.
+- [x] Paired Windows Desktop + CLI controls, CN/EN localization, and unified single-tray ownership.
+- [x] Isolated per-runner mixed-identity observation and Windows UTF-16LE credential compatibility (`0.2.0-rc.5`, PR #79).
+- [x] Immutable versioned packaging, safe activation deferral, and rollback verification (`0.2.0-rc.2` -> `0.2.0-rc.5` isolated tests).
+- [ ] Live workstation activation of `0.2.0-rc.5` (or successor RC) and live Tx-2 admission closeout on a standard-user session runner.
+- [ ] **Deferred (D1)**: Reversible cross-controller Runner handoff (preserved on branch `feat/lrm-d1-runner-handoff` / `src/runner_handoff.rs` for future re-scoping against `main`).
 
-### v0.2-B — Native Windows resource coexistence
+Qualification note: `v0.2.0-rc.2` remains the latest public GitHub pre-release. `0.2.0-rc.4` underwent live workstation testing that surfaced mixed-identity observation and UTF-16LE credential defects fixed in `0.2.0-rc.5`. `0.2.0-rc.5` passed hosted CI and isolated upgrade/rollback verification, with live workstation activation and Tx-2 qualification still pending.
+
+### v0.2-B — Native Windows resource coexistence (Active next milestone on `main`)
 
 - [ ] Exact owned Worker process-tree binding and Windows Job Object capability model.
 - [ ] Bounded CPU/memory native policy profiles, EcoQoS where supported, foreground-friendly control.

@@ -1,0 +1,322 @@
+{
+  "description": "Sanitized Agent IPC response samples for RM-LRM-SCAN-EVIDENCE-001. No private host paths, runner IDs, or credentials.",
+  "legacy_client_inventory_subset": {
+    "type": "runner-inventory",
+    "payload": {
+      "schema_version": 1,
+      "scanned_at_unix_ms": 1700000000000,
+      "service_enumeration": "ok",
+      "session_enumeration": "ok",
+      "process_observation": "incomplete",
+      "cache_write_failed": false,
+      "entries": [
+        {
+          "candidate": {
+            "local_discovery_key": "fixture-service-a",
+            "backend_kind": "windows-service",
+            "disposition": "OBSERVED_ONLY",
+            "refusal_reason": null,
+            "enrollment_eligible": false,
+            "same_scope_collision": false
+          },
+          "locations": {
+            "runner_name": "fixture-runner-a",
+            "runner_home": "C:\\fixture\\runners\\a",
+            "work_root": null,
+            "entrypoint": null,
+            "service_name": "runnermesh.fixture.service-a"
+          },
+          "last_seen_unix_ms": 1700000000000,
+          "stale": false
+        }
+      ]
+    }
+  },
+  "completed_full_scan": {
+    "type": "runner-inventory",
+    "payload": {
+      "schema_version": 1,
+      "scanned_at_unix_ms": 1700000001000,
+      "service_enumeration": "ok",
+      "session_enumeration": "ok",
+      "process_observation": "ok",
+      "cache_write_failed": false,
+      "full_scan_statuses": {
+        "services": "ok",
+        "sessions": "ok",
+        "processes": "ok"
+      },
+      "full_scan_process_evidence": {
+        "candidates": 2,
+        "verified": 2,
+        "reason_counts": {}
+      },
+      "retried_sources": {},
+      "retry_results": {},
+      "entries": [
+        {
+          "candidate": {
+            "local_discovery_key": "fixture-service-a",
+            "backend_kind": "windows-service",
+            "disposition": "OBSERVED_ONLY",
+            "refusal_reason": null,
+            "enrollment_eligible": true,
+            "same_scope_collision": false
+          },
+          "locations": {
+            "runner_name": "fixture-runner-a",
+            "runner_home": "C:\\fixture\\runners\\a",
+            "work_root": null,
+            "entrypoint": "C:\\fixture\\runners\\a\\bin\\RunnerService.exe",
+            "service_name": "runnermesh.fixture.service-a"
+          },
+          "last_seen_unix_ms": 1700000001000,
+          "stale": false
+        },
+        {
+          "candidate": {
+            "local_discovery_key": "fixture-session-b",
+            "backend_kind": "user-session",
+            "disposition": "OBSERVED_ONLY",
+            "refusal_reason": null,
+            "enrollment_eligible": true,
+            "same_scope_collision": false
+          },
+          "locations": {
+            "runner_name": "fixture-runner-b",
+            "runner_home": "C:\\fixture\\runners\\b",
+            "work_root": null,
+            "entrypoint": null,
+            "service_name": null
+          },
+          "last_seen_unix_ms": 1700000001000,
+          "stale": false
+        }
+      ]
+    }
+  },
+  "partial_one_of_three_verified": {
+    "type": "runner-inventory",
+    "payload": {
+      "schema_version": 1,
+      "scanned_at_unix_ms": 1700000002000,
+      "service_enumeration": "ok",
+      "session_enumeration": "ok",
+      "process_observation": "incomplete",
+      "cache_write_failed": false,
+      "full_scan_statuses": {
+        "services": "ok",
+        "sessions": "ok",
+        "processes": "incomplete"
+      },
+      "full_scan_process_evidence": {
+        "candidates": 3,
+        "verified": 1,
+        "reason_counts": {
+          "process-state-unverified": 1,
+          "observation-permission-insufficient": 1
+        }
+      },
+      "retried_sources": {
+        "processes": 1700000002500
+      },
+      "retry_results": {
+        "processes": {
+          "status": "incomplete",
+          "process_evidence": {
+            "candidates": 3,
+            "verified": 1,
+            "reason_counts": {
+              "process-state-unverified": 1,
+              "observation-permission-insufficient": 1
+            }
+          }
+        }
+      },
+      "entries": [
+        {
+          "candidate": {
+            "local_discovery_key": "fixture-verified",
+            "backend_kind": "windows-service",
+            "disposition": "OBSERVED_ONLY",
+            "refusal_reason": null,
+            "enrollment_eligible": false,
+            "same_scope_collision": false
+          },
+          "locations": {
+            "runner_name": "fixture-verified",
+            "runner_home": "C:\\fixture\\runners\\verified",
+            "work_root": null,
+            "entrypoint": null,
+            "service_name": "runnermesh.fixture.service-verified"
+          },
+          "last_seen_unix_ms": 1700000002000,
+          "stale": false
+        },
+        {
+          "candidate": {
+            "local_discovery_key": "fixture-unverified",
+            "backend_kind": "windows-service",
+            "disposition": "OBSERVED_ONLY",
+            "refusal_reason": null,
+            "enrollment_eligible": false,
+            "same_scope_collision": false
+          },
+          "locations": {
+            "runner_name": "fixture-unverified",
+            "runner_home": "C:\\fixture\\runners\\unverified",
+            "work_root": null,
+            "entrypoint": null,
+            "service_name": "runnermesh.fixture.service-unverified"
+          },
+          "last_seen_unix_ms": 1700000002000,
+          "stale": false
+        },
+        {
+          "candidate": {
+            "local_discovery_key": "fixture-stale",
+            "backend_kind": "user-session",
+            "disposition": "OBSERVED_ONLY",
+            "refusal_reason": null,
+            "enrollment_eligible": false,
+            "same_scope_collision": false
+          },
+          "locations": {
+            "runner_name": "fixture-stale",
+            "runner_home": "C:\\fixture\\runners\\stale",
+            "work_root": null,
+            "entrypoint": null,
+            "service_name": null
+          },
+          "last_seen_unix_ms": 1699999900000,
+          "stale": true
+        }
+      ]
+    }
+  },
+  "unavailable_process_observation": {
+    "type": "runner-inventory",
+    "payload": {
+      "schema_version": 1,
+      "scanned_at_unix_ms": 1700000003000,
+      "service_enumeration": "ok",
+      "session_enumeration": "unavailable",
+      "process_observation": "unavailable",
+      "cache_write_failed": false,
+      "full_scan_statuses": {
+        "services": "ok",
+        "sessions": "unavailable",
+        "processes": "unavailable"
+      },
+      "full_scan_process_evidence": {
+        "candidates": 0,
+        "verified": 0,
+        "reason_counts": {}
+      },
+      "retried_sources": {},
+      "retry_results": {},
+      "entries": []
+    }
+  },
+  "stale_entries_after_incomplete_rescan": {
+    "type": "runner-inventory",
+    "payload": {
+      "schema_version": 1,
+      "scanned_at_unix_ms": 1700000004000,
+      "service_enumeration": "incomplete",
+      "session_enumeration": "ok",
+      "process_observation": "ok",
+      "cache_write_failed": true,
+      "full_scan_statuses": {
+        "services": "incomplete",
+        "sessions": "ok",
+        "processes": "ok"
+      },
+      "retried_sources": {
+        "services": 1700000003500
+      },
+      "retry_results": {
+        "services": {
+          "status": "ok",
+          "process_evidence": null
+        }
+      },
+      "entries": [
+        {
+          "candidate": {
+            "local_discovery_key": "fixture-current",
+            "backend_kind": "windows-service",
+            "disposition": "OBSERVED_ONLY",
+            "refusal_reason": null,
+            "enrollment_eligible": false,
+            "same_scope_collision": false
+          },
+          "locations": {
+            "runner_name": "fixture-current",
+            "runner_home": "C:\\fixture\\runners\\current",
+            "work_root": null,
+            "entrypoint": null,
+            "service_name": "runnermesh.fixture.service-current"
+          },
+          "last_seen_unix_ms": 1700000004000,
+          "stale": false
+        },
+        {
+          "candidate": {
+            "local_discovery_key": "fixture-carried",
+            "backend_kind": "windows-service",
+            "disposition": "OBSERVED_ONLY",
+            "refusal_reason": null,
+            "enrollment_eligible": false,
+            "same_scope_collision": false
+          },
+          "locations": {
+            "runner_name": "fixture-carried",
+            "runner_home": "C:\\fixture\\runners\\carried",
+            "work_root": null,
+            "entrypoint": null,
+            "service_name": "runnermesh.fixture.service-carried"
+          },
+          "last_seen_unix_ms": 1699999800000,
+          "stale": true
+        }
+      ]
+    }
+  },
+  "inventory_statuses_mixed_visibility": {
+    "type": "inventory-statuses",
+    "payload": [
+      {
+        "key": "fixture-verified",
+        "lifecycle": "listening",
+        "checked_at_unix_ms": 1700000002600,
+        "reason": null,
+        "service_state": "running",
+        "resources": [
+          {
+            "role": "LISTENER",
+            "pid": 4242,
+            "working_set_bytes": 1048576,
+            "cpu_basis_points": null
+          }
+        ]
+      },
+      {
+        "key": "fixture-unverified",
+        "lifecycle": "unknown",
+        "checked_at_unix_ms": 1700000002600,
+        "reason": "process-state-unverified",
+        "service_state": null,
+        "resources": []
+      },
+      {
+        "key": "fixture-stale",
+        "lifecycle": "unknown",
+        "checked_at_unix_ms": 1700000002600,
+        "reason": "process-state-unverified",
+        "service_state": null,
+        "resources": []
+      }
+    ]
+  }
+}

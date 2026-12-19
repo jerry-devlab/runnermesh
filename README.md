@@ -4,23 +4,33 @@
 
 English · [简体中文](README.zh-CN.md)
 
-[Download the Windows pre-release](https://github.com/jerry-devlab/runnermesh/releases/tag/v0.2.0-rc.2) · [Quick start](#quick-start) · [Project roadmap](docs/roadmap.md) · [MIT License](LICENSE)
+[Pre-release downloads](https://github.com/jerry-devlab/runnermesh/releases/tag/v0.2.0-rc.2) · [Quick start](#quick-start) · [Project roadmap](docs/roadmap.md) · [Execution ledger](goals/RM-V0_1-EXECUTION-STATUS.md) · [MIT License](LICENSE)
 
-RunnerMesh manages when an official GitHub Actions self-hosted runner can accept work. The Windows Agent owns the policy, and the Tray and CLI read status and send requests through a local Named Pipe. GitHub Actions continues to schedule jobs and store their logs and artifacts.
+RunnerMesh manages when official GitHub Actions self-hosted runners on a Windows workstation can accept work. The local Windows Agent owns policy and admission decisions; the Desktop app, Tray, and CLI observe `AgentSnapshot` and send typed commands over a local Named Pipe. GitHub Actions continues to schedule jobs and store logs and artifacts.
 
-## What you can use today
+## Current status (single consolidated `main`)
 
-| Track | Availability |
-| --- | --- |
-| Local Runner Manager (LRM) | [v0.2.0-rc.2](https://github.com/jerry-devlab/runnermesh/releases/tag/v0.2.0-rc.2) is a Windows x64 pre-release with a ZIP, a same-build package helper, and SHA-256 checksums. It supports local management of multiple registered runners with independently scoped control. |
-| v0.1 single-workstation baseline | The release candidate is in field qualification. Stable publication follows the authorized cutover, ordinary-use observation, and release closeout. See the [v0.1 release operations](docs/v0.1-release-operations.md). |
+RunnerMesh has consolidated its Local Runner Manager (LRM) product line onto `main` as the single active development track. Standalone `v0.1` release pursuit is retired, while all v0.1 safety contracts (`runnermesh-admit`, two-phase withdrawal, non-destructive Worker preservation, immutable versioned installs) and historical H1 qualification evidence are preserved.
+
+| Capability / Version | Status | Notes |
+| --- | --- | --- |
+| Core Agent, CLI, Named Pipe IPC, Activity Probes & Auto Lite | **Implemented & CI-tested** | Preserved v0.1 foundation with H1 live admission qualification evidence |
+| Local Runner Manager (LRM) multi-runner discovery, registry, per-runner observation & managed admission (`0.2.0-rc.5` baseline on `main`) | **Implemented & CI-tested** | Includes isolated mixed-identity observation, honest multi-runner drain, and Windows UTF-16LE credential compatibility; live workstation activation and live Tx-2 admission closeout remain **pending** |
+| Paired Windows Desktop (Svelte + Tauri) & unified single-tray packaging (`0.2.0-rc.5`) | **Implemented & CI-tested** | Packaged with `runnermesh-package.exe` (`Install.cmd` / `Uninstall.cmd` / `Launch-Desktop.cmd`); isolated upgrade/rollback verified; live workstation activation **pending** |
+| Public GitHub Pre-release (`v0.2.0-rc.2`) | **Published pre-release** | Historical LRM pre-release without Desktop UI; superseded in source by `0.2.0-rc.5` on `main` |
+| Cross-controller Runner handoff (D1) | **Deferred** | Preserved on branch `feat/lrm-d1-runner-handoff` for future re-scoping; excluded from `0.2.0-rc.5` |
+| Windows native resource control (v0.2-B: Job Objects, CPU rate, priority, EcoQoS, memory monitoring) | **Planned (next milestone)** | To be built directly on consolidated `main` |
+| Rich auto policy (v0.3), distributed Mesh (v0.4+), Linux backend (v0.8) | **Planned** | See [product roadmap](docs/roadmap.md) |
 
 ## Quick start
 
-Use a Windows x64 workstation and its intended interactive user account. For CI workloads, use the official GitHub Actions self-hosted runner and make PowerShell 7 (`pwsh`) available to its execution identity. The instructions below are for a first LRM pre-release install.
+Use a Windows 10/11 x64 workstation in an ordinary standard-user session (no permanent elevation required) with one or more already-configured official GitHub Actions self-hosted runners.
 
-1. Download `runnermesh-0.2.0-rc.2-windows-x64.zip`, `runnermesh-package.exe`, and `SHA256SUMS` from the same [pre-release page](https://github.com/jerry-devlab/runnermesh/releases/tag/v0.2.0-rc.2).
-2. Open PowerShell in the download directory. Verify both files before running the helper, then check the archive and its provenance.
+- **From source (`main` / `0.2.0-rc.5` paired Desktop preview)**: see [`packaging/windows/README-FIRST-USE.md`](packaging/windows/README-FIRST-USE.md) for the paired Agent + Desktop + CLI package layout (`Install.cmd`, `Uninstall.cmd`, `Launch-Desktop.cmd`, WebView2 prerequisite, and rollback procedure).
+- **Latest published GitHub pre-release (`v0.2.0-rc.2`, Agent + Tray + CLI only)**:
+
+1. Download `runnermesh-0.2.0-rc.2-windows-x64.zip`, `runnermesh-package.exe`, and `SHA256SUMS` from the [v0.2.0-rc.2 pre-release page](https://github.com/jerry-devlab/runnermesh/releases/tag/v0.2.0-rc.2).
+2. In PowerShell, verify `SHA256SUMS` for both files and run `& $helper verify $archive`:
 
 ```powershell
 $zipName = 'runnermesh-0.2.0-rc.2-windows-x64.zip'
@@ -41,7 +51,7 @@ $helper = (Resolve-Path -LiteralPath $helperName).Path
 if ($LASTEXITCODE -ne 0) { throw 'Package verification failed' }
 ```
 
-3. In the same session, install for the current user, enable login startup, and open the installed Agent for the first run. For an existing installation, review the [activation and recovery model](docs/windows-workstation.md#autostart-and-recovery) first.
+3. Install into `%LOCALAPPDATA%\RunnerMesh`, enable current-user login startup, and start the installed Agent. For an existing installation, review the [activation and recovery model](docs/windows-workstation.md#autostart-and-recovery) first.
 
 ```powershell
 $root = Join-Path $env:LOCALAPPDATA 'RunnerMesh'
@@ -54,23 +64,23 @@ if ($LASTEXITCODE -ne 0) { throw 'Autostart setup failed' }
 Start-Process -FilePath (Join-Path $root 'bin\runnermesh-agent.exe')
 ```
 
-4. Once the Tray appears, confirm the active build using the installed CLI. You should see version `0.2.0-rc.2` and commit `2593e25c8c9c624eade5a70324d79d0d47f6f1b2`.
+4. Confirm the active build using the installed CLI:
 
 ```powershell
 $cli = Join-Path $root 'versions\0.2.0-rc.2\runnermesh.exe'
 & $cli status --json
 ```
 
-Installation starts the Agent and Tray. Runner control requires a separately configured, authorized runner. Use the [Windows workstation guide](docs/windows-workstation.md) and [GitHub integration guide](docs/github-integration.md) for the operating model. For removal, request `stop-after-drain` through the verified package helper, wait for the Agent to exit, and use the helper's `uninstall <install-root>` command to remove the owned installation.
+Runner control requires separately configured, authorized runners. Never paste PAT values into RunnerMesh config or UI; managed admission stores only an opaque Windows Credential Manager target name. See the [Windows workstation guide](docs/windows-workstation.md) and [GitHub integration guide](docs/github-integration.md).
 
 ## How RunnerMesh works
 
 - **Human first.** Foreground work has priority. Manual policy overrides automatic sensing, and Zen provides a human-exclusive override. When safety evidence is uncertain, admission refuses new CI work.
-- **Graceful drain.** RunnerMesh withdraws new capacity while active work finishes. `DRAINED` requires the selector to be absent and no exact bound Worker to be active. Constrained-state vocabulary such as `THROTTLED` is reserved for later resource enforcement.
+- **Graceful drain.** RunnerMesh withdraws new capacity while active work finishes naturally. `DRAINED` requires the selector to be absent and no exact bound Worker to be active. RunnerMesh never force-kills active `Runner.Worker` processes.
 - **GitHub Actions native.** Jobs use ordinary workflows. GitHub owns queueing, assignment, the official runner protocol, logs, checks, and artifacts.
-- **Local, scoped control.** One Agent controls each user profile, and each execution identity owns its active work root. The official runner connects outbound. Persistent workstations are for explicitly trusted workloads, while public or untrusted contributions can use GitHub-hosted CI.
+- **Local, scoped control.** One Agent controls each user profile, and each execution identity owns its active work root. Cross-identity Windows Service runners that cannot be safely mutated from a standard-user session fail closed or degrade to observation.
 
-Jobs intended for RunnerMesh-managed capacity use the canonical reserved selector in addition to normal self-hosted platform labels.
+Jobs intended for RunnerMesh-managed capacity include the canonical reserved selector alongside normal self-hosted platform labels:
 
 ```yaml
 runs-on:
@@ -80,15 +90,23 @@ runs-on:
   - runnermesh-admit
 ```
 
-RunnerMesh adds or removes `runnermesh-admit` only on its exact bound runner. Admission withdrawal applies to jobs requesting that selector. See the [architecture](docs/architecture.md), [GitHub integration](docs/github-integration.md), and [threat model](docs/threat-model.md).
+RunnerMesh adds or removes `runnermesh-admit` only on its exact bound runner. See the [architecture](docs/architecture.md), [GitHub integration](docs/github-integration.md), and [threat model](docs/threat-model.md).
 
 ## Development and roadmap
 
-The public [product roadmap](docs/roadmap.md) describes the scope of each version. The [v0.1 execution ledger](goals/RM-V0_1-EXECUTION-STATUS.md) records the stable baseline track.
+The public [product roadmap](docs/roadmap.md) tracks upcoming milestones (starting with v0.2-B Windows native resource control on `main`). The [execution ledger](goals/RM-V0_1-EXECUTION-STATUS.md) records historical v0.1 evidence and consolidated LRM qualification state.
 
 ```powershell
 cargo check
 cargo test
+```
+
+For the Windows Desktop frontend (`desktop/`):
+
+```powershell
+Set-Location desktop
+npm ci
+npm run build
 ```
 
 GitHub-hosted CI validates public contributions. See [CONTRIBUTING.md](CONTRIBUTING.md) for the development workflow.
