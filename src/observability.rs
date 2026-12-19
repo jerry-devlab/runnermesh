@@ -433,8 +433,13 @@ pub fn detect_sleep_resume_jump(
 /// Pure helper that extracts a lowercase executable basename from a full path without
 /// leaking directory components.
 pub fn extract_executable_basename(path: &Path) -> Option<String> {
-    let name = path.file_name()?.to_str()?.trim();
-    if name.is_empty() || name.len() > MAX_RULE_FIELD_LEN {
+    let raw = path.to_str()?.trim();
+    let name = raw
+        .rsplit(['\\', '/'])
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    if name.len() > MAX_RULE_FIELD_LEN {
         return None;
     }
     Some(name.to_ascii_lowercase())

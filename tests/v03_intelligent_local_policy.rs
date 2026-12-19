@@ -23,16 +23,17 @@ use runnermesh::{
     AutoPolicySimulationInput, BackgroundAdmissionCoordinator, BatteryPolicyConfig,
     BuildProvenance, ConfigStore, CredentialReference, DesiredAdmissionState,
     EffectiveActivityContext, EnrollmentState, FileConfigStore, ForegroundAppEvidence,
-    HardSafetyState, HighPerformanceTarget, IpcClient, IpcEndpoint, IpcRequest, IpcResponseBody,
-    IpcServer, MemoryConfigStore, MemoryRegistryStore, MultiRunnerAdmissionCoordinator,
-    ObservationValidity, OpaqueIdentityReference, PowerContextSummary, PowerEvidence,
-    PowerSourceState, PressureEvidence, ProbeHealth, ProbeId, ProbeRuntimeState, ProbeSnapshot,
-    ReasonCode, RegistrationScope, RegistryBackendBinding, RegistryStore, ResourceEnforcementState,
-    ResourcePolicyProfileKey, RunnerRecord, RunnerRegistry, SessionContextSummary, SessionEvidence,
-    SteamEvidence, UserInputEvidence, UserMode, WorkstationEvidence, WorkstationSessionState,
-    ZenOverride, NODE_SNAPSHOT_SCHEMA_VERSION, WINDOWS_CREDENTIAL_MANAGER_PROVIDER,
-    WINDOWS_SID_SHA256_IDENTITY_PROVIDER,
+    HardSafetyState, HighPerformanceTarget, MemoryConfigStore, MemoryRegistryStore,
+    MultiRunnerAdmissionCoordinator, ObservationValidity, OpaqueIdentityReference,
+    PowerContextSummary, PowerEvidence, PowerSourceState, PressureEvidence, ProbeHealth, ProbeId,
+    ProbeRuntimeState, ProbeSnapshot, RegistrationScope, RegistryBackendBinding, RegistryStore,
+    ResourceEnforcementState, ResourcePolicyProfileKey, RunnerRecord, RunnerRegistry,
+    SessionContextSummary, SessionEvidence, SteamEvidence, UserInputEvidence, UserMode,
+    WorkstationEvidence, WorkstationSessionState, ZenOverride, NODE_SNAPSHOT_SCHEMA_VERSION,
+    WINDOWS_CREDENTIAL_MANAGER_PROVIDER, WINDOWS_SID_SHA256_IDENTITY_PROVIDER,
 };
+#[cfg(windows)]
+use runnermesh::{IpcClient, IpcEndpoint, IpcRequest, IpcResponseBody, IpcServer, ReasonCode};
 
 struct DynamicObserver {
     obs: Arc<Mutex<AgentObservation>>,
@@ -463,12 +464,7 @@ fn background_admission_coordinator_keeps_local_ipc_responsive_and_rejects_stale
         }
     }
 
-    // 2. While GitHub Advertise is stuck in flight, local Agent IPC stays fast (<100ms).
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let endpoint = IpcEndpoint::for_test_scope(format!("v03-nonblock-{nonce}"));
+    // 2. While GitHub Advertise is stuck in flight, local Agent handling & Windows Named Pipe IPC stay fast (<100ms).
     let obs = Arc::new(Mutex::new(base_observation(fresh_idle_evidence(
         20_000, 360,
     ))));
@@ -481,31 +477,54 @@ fn background_admission_coordinator_keeps_local_ipc_responsive_and_rejects_stale
         )
         .unwrap(),
     ));
-    let core_for_server = Arc::clone(&core);
-    let server = IpcServer::bind(endpoint.clone()).unwrap();
-    let stop_server = Arc::new(AtomicBool::new(false));
-    let stop_for_thread = Arc::clone(&stop_server);
-    let server_handle = std::thread::spawn(move || {
-        while !stop_for_thread.load(Ordering::SeqCst) {
-            let _ = server.serve_once(|command| {
-                let mut guard = core_for_server.lock().unwrap();
-                guard
-                    .handle_command(command)
-                    .map_err(|_| ReasonCode::new("agent-internal-error").unwrap())
-            });
-        }
-    });
+    #[cfg(windows)]
+    {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let endpoint = IpcEndpoint::for_test_scope(format!("v03-nonblock-{nonce}"));
+        let core_for_server = Arc::clone(&core);
+        let server = IpcServer::bind(endpoint.clone()).unwrap();
+        let stop_server = Arc::new(AtomicBool::new(false));
+        let stop_for_thread = Arc::clone(&stop_server);
+        let server_handle = std::thread::spawn(move || {
+            while !stop_for_thread.load(Ordering::SeqCst) {
+                let _ = server.serve_once(|command| {
+                    let mut guard = core_for_server.lock().unwrap();
+                    guard
+                        .handle_command(command)
+                        .map_err(|_| ReasonCode::new("agent-internal-error").unwrap())
+                });
+            }
+        });
 
-    let client = IpcClient::new(endpoint.clone(), Duration::from_secs(2));
-    let ipc_start = Instant::now();
-    let reply = client
-        .call(IpcRequest::new(AgentCommand::GetSnapshot))
-        .unwrap();
-    assert!(
-        ipc_start.elapsed() < Duration::from_millis(250),
-        "local IPC must not stall while slow GitHub I/O runs"
-    );
-    assert!(matches!(reply.body, IpcResponseBody::Success(_)));
+        let client = IpcClient::new(endpoint.clone(), Duration::from_secs(2));
+        let ipc_start = Instant::now();
+        let reply = client
+            .call(IpcRequest::new(AgentCommand::GetSnapshot))
+            .unwrap();
+        assert!(
+            ipc_start.elapsed() < Duration::from_millis(250),
+            "local IPC must not stall while slow GitHub I/O runs"
+        );
+        assert!(matches!(reply.body, IpcResponseBody::Success(_)));
+
+        stop_server.store(true, Ordering::SeqCst);
+        let _ = client.call(IpcRequest::new(AgentCommand::GetSnapshot));
+        let _ = server_handle.join();
+    }
+    #[cfg(not(windows))]
+    {
+        let local_start = Instant::now();
+        let resp = core
+            .lock()
+            .unwrap()
+            .handle_command(AgentCommand::GetSnapshot)
+            .unwrap();
+        assert!(local_start.elapsed() < Duration::from_millis(100));
+        assert!(matches!(resp, AgentResponse::Snapshot(_)));
+    }
 
     // 3. Submit a newer Withdraw (rev 2) BEFORE the slow Advertise (rev 1) returns.
     let _ = bg.withdraw_selector(&scope, 42).unwrap();
@@ -557,10 +576,6 @@ fn background_admission_coordinator_keeps_local_ipc_responsive_and_rejects_stale
         );
         std::thread::sleep(Duration::from_millis(20));
     }
-
-    stop_server.store(true, Ordering::SeqCst);
-    let _ = client.call(IpcRequest::new(AgentCommand::GetSnapshot));
-    let _ = server_handle.join();
 }
 
 #[test]
@@ -642,24 +657,36 @@ fn node_snapshot_ipc_command_and_mixed_identity_privacy_boundaries() {
     core.observe_decide_reconcile().unwrap();
     let snap = core.snapshot();
 
-    // Runner A (Windows Service) MUST remain ObserveOnly without polluting Runner B.
+    // Runner A (Windows Service) MUST remain ObserveOnly on Windows (Unsupported on non-Windows) without polluting Runner B.
     let runner_a_res = snap
         .runner_resource_controls
         .iter()
         .find(|r| r.local_runner_key == "runner-a-svc")
         .expect("runner A status present");
+    #[cfg(windows)]
     assert_eq!(
         runner_a_res.effective_state,
         ResourceEnforcementState::ObserveOnly
+    );
+    #[cfg(not(windows))]
+    assert_eq!(
+        runner_a_res.effective_state,
+        ResourceEnforcementState::Unsupported
     );
     let runner_b_res = snap
         .runner_resource_controls
         .iter()
         .find(|r| r.local_runner_key == "runner-b-user")
         .expect("runner B status present");
+    #[cfg(windows)]
     assert_ne!(
         runner_b_res.effective_state,
         ResourceEnforcementState::ObserveOnly
+    );
+    #[cfg(not(windows))]
+    assert_eq!(
+        runner_b_res.effective_state,
+        ResourceEnforcementState::Unsupported
     );
 
     // GetNodeSnapshot command returns versioned sanitized DTO with zero private host/path/credential leaks.
@@ -705,11 +732,21 @@ fn node_snapshot_ipc_command_and_mixed_identity_privacy_boundaries() {
         panic!("expected Accepted when disabling resource control");
     };
     assert!(!snapshot.resource_policy.enabled);
+    #[cfg(windows)]
     assert!(snapshot
         .runner_resource_controls
         .iter()
         .filter(|r| r.local_runner_key == "runner-b-user")
         .all(|r| r.effective_state == ResourceEnforcementState::Disabled));
+    #[cfg(not(windows))]
+    assert!(snapshot
+        .runner_resource_controls
+        .iter()
+        .filter(|r| r.local_runner_key == "runner-b-user")
+        .all(|r| matches!(
+            r.effective_state,
+            ResourceEnforcementState::Disabled | ResourceEnforcementState::Unsupported
+        )));
     // Battery policy validation via SetAutoPolicy rejects out-of-range low_battery_threshold_percent.
     let bad_batt = AutoPolicyConfig {
         battery_policy: BatteryPolicyConfig {
