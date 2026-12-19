@@ -1,5 +1,7 @@
 # RunnerMesh end-to-end product delivery plan (v0.1 -> v1.0)
 
+> Historical portfolio reference. Standalone v0.1 publication is retired. For the current approved v0.3–v0.5 scope, sequence, estimates and source authority, use [the active delivery plan](RM-V03-V05-DELIVERY-PLAN.md) and [v0.3 Goal](RM-V03-INTELLIGENT-LOCAL-POLICY-001.md). Later-version concepts remain reference planning; the old sequence below must not restart historical Owner transactions.
+
 - Status: **PLANNED portfolio roadmap and implementation checklist**, not an execution receipt or grant of production authority
 - Planning baseline: 2026-11-08, authoritative `main` `6a6543162b519f213549fc1f57aaadc19acdc36c`
 - Scope: single-host v0.1 closeout; [Local Runner Manager](RM-LOCAL-RUNNER-MANAGER-001.md); Windows resource policy; rich admission; first multi-node Mesh; dynamic capacity; qualification; isolated execution; Linux; outbound broker/scale sets; v1.0 GA

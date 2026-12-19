@@ -1,8 +1,8 @@
 # RunnerMesh product roadmap — v0.1 through v1.0
 
-> **Planning roadmap, not a claim that future features are implemented.** For the detailed version-by-version implementation checklist, dependencies, estimates, and Cursor/AGY handoff, use [the end-to-end delivery plan](../goals/RM-END-TO-END-DELIVERY-PLAN.md). Current v0.1 execution truth remains in [the execution ledger](../goals/RM-V0_1-EXECUTION-STATUS.md) and [accepted Roadmap v3](../goals/RM-V0_1-ROADMAP.md).
+> **Planning roadmap, not a claim that future features are implemented.** The Owner-approved [v0.3–v0.5 delivery plan](../goals/RM-V03-V05-DELIVERY-PLAN.md) and [next v0.3 Goal](../goals/RM-V03-INTELLIGENT-LOCAL-POLICY-001.md) govern the next source-development sequence. The [execution ledger](../goals/RM-V0_1-EXECUTION-STATUS.md) preserves accepted evidence; the [historical portfolio plan](../goals/RM-END-TO-END-DELIVERY-PLAN.md) remains a reference for later versions and historical work.
 
-Planning update: **2026-12-19 (Main-Line Consolidation)**. Historical dual-track development has ended: `feat/lrm-productization` (`0.2.0-rc.5` baseline) has been consolidated onto `main` as the single product track. Standalone `v0.1.0` release publication is retired while preserving all v0.1 safety contracts (`runnermesh-admit`, two-phase withdrawal, non-destructive Worker handling, immutable versioned installs) and historical H1 qualification evidence. The detailed multi-runner design is [ADR 0005](adr/0005-local-multi-runner-lifecycle.md).
+Planning update: **2026-12-19 (rc.7 closeout and intelligent-node / headless Mesh roadmap)**. Historical dual-track development has ended: `feat/lrm-productization` (`0.2.0-rc.5` baseline) has been consolidated onto `main` as the single product track. Standalone `v0.1.0` release publication is retired while preserving all v0.1 safety contracts (`runnermesh-admit`, two-phase withdrawal, non-destructive Worker handling, immutable versioned installs) and historical H1 qualification evidence. The detailed multi-runner design is [ADR 0005](adr/0005-local-multi-runner-lifecycle.md).
 
 ## Why these stages
 
@@ -27,7 +27,7 @@ Standalone `v0.1.0` publication and the historical 160h dual-track train are ret
 
 ### v0.2-A — Local Runner Manager & Windows Desktop (`0.2.0-rc.5` consolidated on `main`)
 
-**Status: Implemented & CI-verified (`0.2.0-rc.5` source baseline); live workstation activation & Tx-2 admission closeout pending.**
+**Status: Implemented & CI-verified (rc.5 foundation, rc.7 consolidated candidate).** Owner-supplied rc.7 receipt reports successful scoped user-session Runner enrollment, managed label routing and withdrawal, natural completion and restoration; this is not a complete global drain or fleet qualification.
 
 A single workstation may contain multiple registered official GitHub self-hosted runners. LRM gives the owner per-Runner enrollment, read-only discovery, isolated per-runner observation, managed admission configuration (`configure-admission` with opaque Windows Credential Manager key names and UTF-16LE compatibility), honest multi-runner drain, paired Svelte/Tauri Windows Desktop + single-tray packaging, and immutable upgrade/rollback.
 
@@ -36,10 +36,10 @@ A single workstation may contain multiple registered official GitHub self-hosted
 - [x] Paired Windows Desktop + CLI controls, CN/EN localization, and unified single-tray ownership.
 - [x] Isolated per-runner mixed-identity observation and Windows UTF-16LE credential compatibility (`0.2.0-rc.5`, PR #79).
 - [x] Immutable versioned packaging, safe activation deferral, and rollback verification (`0.2.0-rc.2` -> `0.2.0-rc.5` isolated tests).
-- [ ] Live workstation activation of `0.2.0-rc.5` (or successor RC) and live Tx-2 admission closeout on a standard-user session runner.
+- [x] Successor `0.2.0-rc.7` live activation and scoped user-session Runner admission/routing/withdrawal/natural completion, as reported by the Owner. No claim of universal live qualification.
 - [ ] **Deferred (D1)**: Reversible cross-controller Runner handoff (preserved on branch `feat/lrm-d1-runner-handoff` / `src/runner_handoff.rs` for future re-scoping against `main`).
 
-Qualification note: `v0.2.0-rc.2` remains the latest public GitHub pre-release. `0.2.0-rc.4` underwent live workstation testing that surfaced mixed-identity observation and UTF-16LE credential defects fixed in `0.2.0-rc.5`. `0.2.0-rc.5` passed hosted CI and isolated upgrade/rollback verification, with live workstation activation and Tx-2 qualification still pending.
+Qualification note: `v0.2.0-rc.2` remains the latest public GitHub pre-release. `0.2.0-rc.4` underwent live workstation testing that surfaced mixed-identity observation and UTF-16LE credential defects fixed in `0.2.0-rc.5`. `0.2.0-rc.5` passed hosted CI and isolated upgrade/rollback verification; that candidate was superseded by rc.7. The subsequent rc.7 live evidence is scoped as above; an inaccessible external service can still hold global drain Unknown.
 
 ### v0.2-B — Native Windows resource coexistence (`0.2.0-rc.7` hardened on `main`; supersedes `0.2.0-rc.6` candidate)
 
@@ -48,31 +48,44 @@ See [ADR 0007](adr/0007-windows-native-resource-control.md) and [resource-policy
 - [x] Exact owned Worker process-tree binding, PID-reuse verification, and Windows Job Object capability probing without elevation.
 - [x] Configurable per-mode CPU hard-cap (Job Objects), process priority, EcoQoS where supported, and working-set memory monitoring with soft budget feedback (zero hard-memory OOM kills on active CI builds).
 - [x] Agent restart survival (no `KILL_ON_JOB_CLOSE`), explicit `OBSERVE_ONLY` degradation for external Windows Service runners, Desktop Resource Policy UI over Named Pipe IPC, and isolated CPU-workload measurement proof.
-- [ ] One scoped Owner-authorized live workstation activation + real-Runner workload observation.
+- [x] Owner-reported scoped live `rc.4 -> rc.7` activation, single tray/IPC, restored autostart, default observe-only, actual Work 50% Job cap and natural completion after admission withdrawal. Gaming live kernel readback and active-Worker removal/restoration not captured in that single window; isolated tests support those mechanisms but live capture remains UNPROVEN. No repeat merely to complete the historical receipt.
 
-`THROTTLED` receives an enforced meaning only when a backend actually proves it. v0.2-A can be demonstrated and Owner-dogfooded as an isolated feature candidate, but publish a stable v0.2 release only after the explicitly chosen v0.2 release gate has accepted its intended scope.
+`THROTTLED` receives an enforced meaning only when a backend actually proves it. v0.2-A/B are completed as a source-development stage with documented live limits; future real cutover or publication requires a fresh Owner gate. The rc.7 source baseline is accepted (PR #82, main `2b1e3d62d88b09cad70cd717f363df5c5de333d0`, hosted CI 50498803322). No new qualification or release occurred in this planning update.
 
-## v0.3 — Rich automatic admission
+## v0.3 — Intelligent local policy (next authorized source Goal)
 
-- [ ] Normalized activity/foreground, GPU, battery/AC and other relevant latency evidence where supported.
-- [ ] Confidence/freshness, hysteresis and cooldown to prevent policy flapping.
-- [ ] Deterministic Unknown/Unavailable/Suspended semantics and mode/Zen/per-runner precedence tests.
-- [ ] Profile explanations, manual overrides, and normal-use workstation dogfood.
+Target `0.3.0-rc.1`; [executable Goal](../goals/RM-V03-INTELLIGENT-LOCAL-POLICY-001.md).
 
-## v0.4 — First distributed Mesh
+- [ ] Normalize foreground, user activity, Steam/custom games, power, session lock/resume, freshness and uncertainty; optional GPU/pressure where supported.
+- [ ] Deterministic activity/context policy, fast protection and slow re-admission, hysteresis and cooldown, explicit manual/Zen/hard-safety/per-Runner precedence.
+- [ ] Keep desired/observed admission separate from resource targets/kernel readback; opt-in enhanced Auto and resource control; protect old config.
+- [ ] Desktop automatic settings, simulation and explanation, bounded event history and responsive IPC independent of slow GitHub I/O.
+- [ ] Typed local snapshot seam, regression/isolated proof and exact-head verified candidate, no Hub network or live deployment under this source Goal.
 
-- [ ] Multi-node opted-in inventory, trustworthy node identity/presence and capability declaration.
-- [ ] Outbound-first node connectivity; separate Node identity from local Runner instance identity.
-- [ ] Shared eligible capacity with hard requirements, soft preferences, safe fallback and expiration of stale observations.
-- [ ] Node disconnect/reconnect/sleep/restart/identity-drift recovery.
-- [ ] Real two-node trusted GitHub-native workflow qualification; never replace GitHub's scheduler.
+## v0.4 — First Mesh, pure headless Hub (planned)
 
-## v0.5 — Dynamic capacity
+Accepted architecture: [ADR 0008](adr/0008-headless-mesh-monorepo.md).
+Same repository, separate Node/Hub artifacts, shared portable protocol, a
+single GUI in existing Desktop (Local/Mesh views). No Web Console.
 
-- [ ] Versioned supply declarations, bounded contribution budgets and policy-driven dynamic changes.
-- [ ] Demand/capability hints without hijacking GitHub job routing.
-- [ ] Recoverable reconciliation under concurrent changes, lease expiry and node loss.
-- [ ] Conservative testing of busy/idle/drain/foreground transitions and rate/capacity caps.
+### v0.4-A — Mesh observation
+
+- [ ] Headless Rust Hub + SQLite, HTTP API, independent node identity and authenticated opt-in Agent snapshot/presence, reconnect and history.
+- [ ] Read-only Desktop Mesh view and CLI, management-only client, stale/offline/unknown and actual capability semantics.
+- [ ] Linux Hub package, simulated independent nodes, compatibility/security and restore evidence. Agent independent of Hub.
+
+### v0.4-B — Mesh remote management
+
+- [ ] Per-node and manager authority, explicit local consent, bounded typed commands with ID/expiry/revision and execution receipts; no secrets/shell/forced Workers.
+- [ ] Unified Desktop/CLI remote mode, resource and safe admission/drain requests with actual observed outcome; local authority and hard safety win.
+- [ ] Verify command retries/expiry/concurrent local changes; independent trust review; prepare deployment-manager-compatible headless service and separately authorized deployment / multi-node qualification. No public ingress changes by default.
+
+## v0.5 — Dynamic capacity coordination (future design)
+
+- [ ] Versioned supply/capability declarations, eligible capacity, bounded budgets and policy-driven preferences based on actual v0.4 use.
+- [ ] Pure multi-node simulation, stale/partition and lease expiry, pressure and anti-flap controls before any authorized real coordination.
+- [ ] Demand/capability hints without hijacking GitHub routing; active-job preservation; node-level and global safety invariants.
+- [ ] Separate qualification, no task migration or D1 scope expansion without explicit decision.
 
 ## v0.6 — Machine qualification
 
@@ -116,6 +129,6 @@ See [ADR 0007](adr/0007-windows-native-resource-control.md) and [resource-policy
 
 ## Engineering governance and estimates
 
-Use [AGENTS.md](../AGENTS.md), [QUALITY_GATES](../dev_governance_files/QUALITY_GATES.md), and [full delivery plan](../goals/RM-END-TO-END-DELIVERY-PLAN.md). One active Implementer owns each branch; Cursor may write, AGY reviews a settled candidate read-only; no simultaneous two-writer edits. Real service, runner registration, label/secret, production install/autostart, and release actions require explicit prepared Owner gates. Risk-selected tests and one settled candidate hosted CI replace routine repeated full-suite audits.
+Use [AGENTS.md](../AGENTS.md), [QUALITY_GATES](../dev_governance_files/QUALITY_GATES.md), and the [active delivery plan](../goals/RM-V03-V05-DELIVERY-PLAN.md). One active Implementer (including AGY when explicitly assigned) owns each branch; independent reviewers are read-only; no simultaneous two-writer edits. Real service, runner registration, label/secret, production install/autostart, and release actions require explicit prepared Owner gates. Risk-selected tests and one settled candidate hosted CI replace routine repeated full-suite audits.
 
-The indicative **total** for v0.1 remaining -> v1.0 is **473–891 active engineering hours** plus real dogfood elapsed time and Owner waits; the immediate v0.1 + Local Runner Manager corridor is **93–180 active hours**. Estimates are not acceptance evidence and should be recalibrated after the first live local-runner pilot.
+Current indicative active estimates: v0.3 6–10 h (12 h cap), v0.4-A 6–10 h, v0.4-B 4–8 h; v0.5 re-estimated after daily use. The earlier portfolio estimates are historical, not an active budget. Estimates exclude elapsed dogfood and Owner waits and are not acceptance evidence.

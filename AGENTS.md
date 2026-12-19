@@ -2,7 +2,7 @@
 
 RunnerMesh uses evidence-first, risk-based development governance inspired by the proven focused-Goal/Fast-Lane pattern. `dev_governance_files/QUALITY_GATES.md` is authoritative for gate selection; `FAST_LANE.md` is the compact execution reference; `AUTONOMOUS_TRAINS.md` governs long unattended runs.
 
-The authoritative remaining v0.1 sequence is `goals/RM-V0_1-ROADMAP.md`. Every agent must read `goals/RM-V0_1-EXECUTION-STATUS.md` before planning work.
+The authoritative active product sequence is [the v0.3–v0.5 delivery plan](goals/RM-V03-V05-DELIVERY-PLAN.md), with [the v0.3 Goal](goals/RM-V03-INTELLIGENT-LOCAL-POLICY-001.md) next. Every agent must read `goals/RM-V0_1-EXECUTION-STATUS.md` before planning work. Historical v0.1 roadmaps are preserved evidence, not instructions to restart a retired release track. The headless Mesh architecture is [ADR 0008](docs/adr/0008-headless-mesh-monorepo.md); no Hub development in v0.3.
 
 ## 1. Writer model
 
@@ -133,7 +133,7 @@ prototype or historical code exists.
 
 ## 8. Frontend and localization boundaries
 
-CLI, Tray, and any future TUI consume the same `AgentSnapshot` and issue typed `AgentCommand`s. UI code never owns runner or policy state.
+CLI, Tray, and Desktop consume the same `AgentSnapshot` and issue typed `AgentCommand`s for local control. Future Mesh views use the typed Hub protocol with explicit remote scope and local Agent authority. UI code never owns runner or policy state. Hub is headless (no second GUI).
 
 Localization affects presentation only. Never localize JSON keys, stable enum values, reason codes, config keys, IPC command IDs, or stable menu/action IDs. Never implement behavior by comparing visible strings.
 

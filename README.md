@@ -15,18 +15,19 @@ RunnerMesh has consolidated its Local Runner Manager (LRM) product line onto `ma
 | Capability / Version | Status | Notes |
 | --- | --- | --- |
 | Core Agent, CLI, Named Pipe IPC, Activity Probes & Auto Lite | **Implemented & CI-tested** | Preserved v0.1 foundation with H1 live admission qualification evidence |
-| Local Runner Manager (LRM) multi-runner discovery, registry, per-runner observation & managed admission (`0.2.0-rc.5` baseline on `main`) | **Implemented & CI-tested** | Includes isolated mixed-identity observation, honest multi-runner drain, and Windows UTF-16LE credential compatibility; live workstation activation and live Tx-2 admission closeout remain **pending** |
-| Paired Windows Desktop (Svelte + Tauri) & unified single-tray packaging (`0.2.0-rc.5`) | **Implemented & CI-tested** | Packaged with `runnermesh-package.exe` (`Install.cmd` / `Uninstall.cmd` / `Launch-Desktop.cmd`); isolated upgrade/rollback verified; live workstation activation **pending** |
-| Public GitHub Pre-release (`v0.2.0-rc.2`) | **Published pre-release** | Historical LRM pre-release without Desktop UI; superseded in source by `0.2.0-rc.5` on `main` |
+| Local Runner Manager (LRM) multi-runner discovery, registry, per-runner observation & managed admission (rc.5 foundation, rc.7 on `main`) | **Implemented & CI-tested** | Includes isolated mixed-identity observation, honest multi-runner drain, and Windows UTF-16LE credential compatibility; Owner-reported rc.7 scoped live enrollment, route, withdrawal and natural completion; global drain remains fail-closed when observation is incomplete |
+| Paired Windows Desktop (Svelte + Tauri) & unified single-tray packaging (`0.2.0-rc.7`) | **Implemented & CI-tested** | Packaged with `runnermesh-package.exe` (`Install.cmd` / `Uninstall.cmd` / `Launch-Desktop.cmd`); isolated upgrade/rollback verified; Owner-reported rc.7 live activation, autostart and single tray/IPC passed |
+| Public GitHub Pre-release (`v0.2.0-rc.2`) | **Published pre-release** | Historical LRM pre-release without Desktop UI; superseded in source by `0.2.0-rc.7` on `main` |
 | Cross-controller Runner handoff (D1) | **Deferred** | Preserved on branch `feat/lrm-d1-runner-handoff` for future re-scoping; excluded from `0.2.0-rc.5` |
-| Windows native resource control (v0.2-B: Job Objects, CPU rate, priority, EcoQoS, memory monitoring — `0.2.0-rc.7` on `main`, hardening `0.2.0-rc.6`) | **Implemented & isolated-measured** | Real CPU hard-cap measurement, mode switching, cap release, observe-only opt-in default, strictly read-only disabled state, honest child-failure degradation, child-tree inheritance, nested Job, PID-reuse refusal, Agent-restart survival, and Desktop Resource Policy UI verified in isolated tests; live real-Runner workstation dogfood **pending** |
-| Rich auto policy (v0.3), distributed Mesh (v0.4+), Linux backend (v0.8) | **Planned** | See [product roadmap](docs/roadmap.md) |
+| Windows native resource control (v0.2-B: Job Objects, CPU rate, priority, EcoQoS, memory monitoring — `0.2.0-rc.7` on `main`, hardening `0.2.0-rc.6`) | **Implemented & isolated-measured** | Real CPU hard-cap measurement, mode switching, cap release, observe-only opt-in default, strictly read-only disabled state, honest child-failure degradation, child-tree inheritance, nested Job, PID-reuse refusal, Agent-restart survival, and Desktop Resource Policy UI verified in isolated tests; Owner-reported live Work 50% Job readback and natural completion; live Gaming readback and active-disable restoration capture remain **unproven** |
+| Intelligent local policy (v0.3) | **Next source Goal** | [v0.3 Goal](goals/RM-V03-INTELLIGENT-LOCAL-POLICY-001.md) |
+| Headless Mesh Hub + existing Desktop/CLI (v0.4-A/B), capacity coordination (v0.5) | **Planned** | Same repository; no Web Console. [Delivery plan](goals/RM-V03-V05-DELIVERY-PLAN.md) |
 
 ## Quick start
 
 Use a Windows 10/11 x64 workstation in an ordinary standard-user session (no permanent elevation required) with one or more already-configured official GitHub Actions self-hosted runners.
 
-- **From source (`main` / `0.2.0-rc.5` paired Desktop preview)**: see [`packaging/windows/README-FIRST-USE.md`](packaging/windows/README-FIRST-USE.md) for the paired Agent + Desktop + CLI package layout (`Install.cmd`, `Uninstall.cmd`, `Launch-Desktop.cmd`, WebView2 prerequisite, and rollback procedure).
+- **From source (`main` / `0.2.0-rc.7` paired Desktop preview)**: see [`packaging/windows/README-FIRST-USE.md`](packaging/windows/README-FIRST-USE.md) for the paired Agent + Desktop + CLI package layout (`Install.cmd`, `Uninstall.cmd`, `Launch-Desktop.cmd`, WebView2 prerequisite, and rollback procedure).
 - **Latest published GitHub pre-release (`v0.2.0-rc.2`, Agent + Tray + CLI only)**:
 
 1. Download `runnermesh-0.2.0-rc.2-windows-x64.zip`, `runnermesh-package.exe`, and `SHA256SUMS` from the [v0.2.0-rc.2 pre-release page](https://github.com/jerry-devlab/runnermesh/releases/tag/v0.2.0-rc.2).

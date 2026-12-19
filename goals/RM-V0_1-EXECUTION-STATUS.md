@@ -7,7 +7,7 @@ records public repository state only. Do not place private host paths,
 usernames, runner IDs, private workflow IDs, credentials, or private topology
 here.
 
-Last roadmap reset: 2026-12-19 (Main-Line Consolidation onto LRM `0.2.0-rc.5`).
+Last roadmap reset: 2026-12-19 (rc.7 accepted; next source Goal v0.3). The historical v0.1 sequence is retired. Use [active delivery plan](RM-V03-V05-DELIVERY-PLAN.md) for new work; this ledger remains the durable privacy-safe status layer.
 
 ## State vocabulary
 
@@ -48,7 +48,10 @@ Evidence-scope flags are not top-level result dispositions:
 | Main-line LRM consolidation (`0.2.0-rc.5` baseline) | ACCEPTED | `361300a48d31f95c086d4c667096f03b312ad13d` (PR #80 merged to `main`; post-merge CI `50486339283` PASS) | #77-#80 | Zero-conflict merge preserving all v0.1 docs/evidence and full `0.2.0-rc.5` runtime/Desktop/packaging capabilities; historical superseded/deferred PRs closed without deleting branches | none |
 | D1 cross-controller Runner handoff | SUPERSEDED | preserved branch `feat/lrm-d1-runner-handoff` (`75ab429`) | #72 (closed/deferred) | Deferred independent work (`src/runner_handoff.rs`); intentionally excluded from `0.2.0-rc.5` / `0.2.0-rc.6` / `0.2.0-rc.7` and main consolidation | Future explicit re-scoping against `main` |
 | v0.2-B Windows native resource control (`0.2.0-rc.6`) | ACCEPTED | `d43c2234678ce77abc8dfe06a224645b6895cdb2` (PR #81 merged to `main`; post-merge CI `50491384292` PASS) | #81 | ADR 0007 + `WindowsResourceController`, Desktop Resource Policy UI, isolated CPU workload measurements PASS, verified `0.2.0-rc.6` RC bundle preserved untouched | Superseded as live candidate by `0.2.0-rc.7` hardening |
-| v0.2-B Resource control closeout hardening (`0.2.0-rc.7`) | PREPARING | `fix/v02b-resource-control-rc7-closeout` on `main` | pending PR | Hardens `src/resource_control.rs`: observe-only default on fresh/legacy config upgrade, strictly read-only disabled state restoring only controller-mutated attributes (including non-Job degraded paths), and truthful child Job/attribute failure reporting (`PARTIALLY_ENFORCED`) | Hosted CI Gate PASS, merge to `main`, verified `0.2.0-rc.7` RC bundle; live activation & Runner B verification remain Owner-gated |
+| v0.2-B Resource control closeout hardening (`0.2.0-rc.7`) | ACCEPTED | `2b1e3d62d88b09cad70cd717f363df5c5de333d0` (post-merge CI 50498803322 PASS) | #82 | Observe-only default, selective restoration, truthful descendant failures; hosted candidate accepted | v0.3 source work |
+| rc.7 scoped live closeout | ACCEPTED | rc.7 exact candidate; Owner-supplied private receipt, not re-executed by planning PR | #82 source | Owner reports live activation/autostart/IPC, managed per-Runner route/withdraw/natural completion, Work 50% Job readback and restore; live Gaming kernel and active-disable restoration capture UNPROVEN, global drain fail-closed | Document limits; no repeated historic live test required for source Goal |
+| RM-V03-INTELLIGENT-LOCAL-POLICY-001 | TODO | containing roadmap PR merge is starting base | roadmap PR | Owner approved bounded source train; no implementation or production mutation yet | [v0.3 Goal](RM-V03-INTELLIGENT-LOCAL-POLICY-001.md) |
+| v0.4-A/B and v0.5 | TODO | planned only | roadmap PR | [ADR 0008](../docs/adr/0008-headless-mesh-monorepo.md): monorepo, headless Hub, Desktop/CLI; no remote implementation | After v0.3 and new scoped Goal authority |
 | G01-G10 + G06R + G10R | ACCEPTED | historical accepted main | #1-#13 | frozen domain/runtime/product foundation | none |
 | Windows no-tasklist hotfix | ACCEPTED | `b6dfdf92dae4e9ba20a2a4abc4e6ee26a356ab1b` | #18 | native ToolHelp process snapshot; console-flash regression closed | none |
 | Roadmap v2 | SUPERSEDED | `2621548d685fde4a9910b675192de39ee791649f` | #19 | retained historical reset; Roadmap v3 governs remaining execution | Roadmap v3 |
@@ -181,8 +184,17 @@ LRM_RC5_SOURCE_COMMIT=8b26eb077acff680f899686fd46aa0d3bfdb5ba5
 LRM_RC5_MERGE_COMMIT=6c12b1eb577a3f14c50bdeed4e4d22b903a7fb1f
 LRM_RC5_CI_GATE=PASS
 LRM_RC5_ISOLATED_UPGRADE_ROLLBACK=PASS
-LRM_RC5_LIVE_ACTIVATION=PENDING
-LRM_RC5_LIVE_TX2=PENDING
+LRM_RC5_LIVE_ACTIVATION=SUPERSEDED_BY_RC7
+LRM_RC5_LIVE_TX2=SUPERSEDED_BY_RC7
+RC7_SOURCE=ACCEPTED
+RC7_MAIN=2b1e3d62d88b09cad70cd717f363df5c5de333d0
+RC7_MAIN_CI=PASS_50498803322
+RC7_LIVE_SCOPE=OWNER_REPORTED_PARTIAL_PASS
+RC7_LIVE_GAMING_READBACK=UNPROVEN
+RC7_LIVE_ACTIVE_DISABLE_RESTORE=UNPROVEN
+GLOBAL_DRAIN_EXIT=NOT_MET_FAIL_CLOSED
+NEXT_SOURCE_GOAL=RM-V03-INTELLIGENT-LOCAL-POLICY-001
+HUB_ARCHITECTURE=HEADLESS_MONOREPO_PLANNED
 D1_CROSS_CONTROLLER_HANDOFF=DEFERRED
 PUBLIC_PRE_RELEASE=v0.2.0-rc.2
 ```
