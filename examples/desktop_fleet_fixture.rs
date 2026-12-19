@@ -140,6 +140,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         active_resource_profile: runnermesh::ResourcePolicyProfileKey::Idle,
         active_resource_reason_code: None,
         runner_resource_controls: Vec::new(),
+        auto_policy: runnermesh::AutoPolicyConfig::default(),
+        auto_policy_status: runnermesh::AutoPolicyStatus::default(),
+        policy_history: Vec::new(),
+        admission_sync_statuses: Vec::new(),
     };
     let server = IpcServer::bind(IpcEndpoint::for_test_scope(format!(
         "rm-ui-fixture-{scope}"

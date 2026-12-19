@@ -37,6 +37,7 @@ function samplePolicy(): ResourcePolicyConfig {
     force_ci: { cpu_max_percent: null, priority_class: 'normal', eco_qos: false, memory_soft_budget_mib: null },
     work: { cpu_max_percent: 50, priority_class: 'below-normal', eco_qos: false, memory_soft_budget_mib: 4096 },
     gaming: { cpu_max_percent: 20, priority_class: 'idle', eco_qos: true, memory_soft_budget_mib: 2048 },
+    battery: { cpu_max_percent: 30, priority_class: 'below-normal', eco_qos: true, memory_soft_budget_mib: null },
     zen: { cpu_max_percent: 25, priority_class: 'idle', eco_qos: true, memory_soft_budget_mib: null },
     maintenance: { cpu_max_percent: 30, priority_class: 'below-normal', eco_qos: true, memory_soft_budget_mib: null },
   }
@@ -66,6 +67,10 @@ assert(validateResourcePolicy(badCpu)?.includes('5%'), 'CPU cap < 5% must be rej
 const badMem = cloneResourcePolicy(ok)
 badMem.gaming.memory_soft_budget_mib = 16
 assert(validateResourcePolicy(badMem)?.includes('64 MiB'), 'memory soft budget < 64 MiB must be rejected')
+
+const badBattery = cloneResourcePolicy(ok)
+badBattery.battery.cpu_max_percent = 101
+assert(validateResourcePolicy(badBattery)?.includes('5%'), 'battery CPU cap > 100% must be rejected')
 
 assert(formatCpuCap(null) === '不限制', 'null CPU cap displays unrestricted')
 assert(formatCpuCap(100) === '不限制', '100% CPU cap displays unrestricted')

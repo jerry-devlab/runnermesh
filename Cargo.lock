@@ -553,7 +553,7 @@ dependencies = [
 
 [[package]]
 name = "runnermesh"
-version = "0.2.0-rc.7"
+version = "0.3.0-rc.1"
 dependencies = [
  "embed-resource",
  "hmac",

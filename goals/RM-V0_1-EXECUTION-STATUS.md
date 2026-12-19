@@ -50,7 +50,7 @@ Evidence-scope flags are not top-level result dispositions:
 | v0.2-B Windows native resource control (`0.2.0-rc.6`) | ACCEPTED | `d43c2234678ce77abc8dfe06a224645b6895cdb2` (PR #81 merged to `main`; post-merge CI `50491384292` PASS) | #81 | ADR 0007 + `WindowsResourceController`, Desktop Resource Policy UI, isolated CPU workload measurements PASS, verified `0.2.0-rc.6` RC bundle preserved untouched | Superseded as live candidate by `0.2.0-rc.7` hardening |
 | v0.2-B Resource control closeout hardening (`0.2.0-rc.7`) | ACCEPTED | `2b1e3d62d88b09cad70cd717f363df5c5de333d0` (post-merge CI 50498803322 PASS) | #82 | Observe-only default, selective restoration, truthful descendant failures; hosted candidate accepted | v0.3 source work |
 | rc.7 scoped live closeout | ACCEPTED | rc.7 exact candidate; Owner-supplied private receipt, not re-executed by planning PR | #82 source | Owner reports live activation/autostart/IPC, managed per-Runner route/withdraw/natural completion, Work 50% Job readback and restore; live Gaming kernel and active-disable restoration capture UNPROVEN, global drain fail-closed | Document limits; no repeated historic live test required for source Goal |
-| RM-V03-INTELLIGENT-LOCAL-POLICY-001 | TODO | containing roadmap PR merge is starting base | roadmap PR | Owner approved bounded source train; no implementation or production mutation yet | [v0.3 Goal](RM-V03-INTELLIGENT-LOCAL-POLICY-001.md) |
+| RM-V03-INTELLIGENT-LOCAL-POLICY-001 (`0.3.0-rc.1`) | PREPARED | containing `0.3.0-rc.1` PR merge on `main` | containing implementation PR | P0 enhanced read-only observation, opt-in `IntelligentAutoEngine`, `Battery` profile, Desktop Auto Policy & dry-run page, non-blocking revision-aware admission coordinator, sanitized `NodeSnapshot` v1 DTO, and `rc.7` config migration; P1 pressure/GPU deferred (`pressure-probe-deferred-p1`); source/CI/isolated verified only (`PRODUCTION_MUTATION=false`); historical rc.7 live Gaming/active-disable remain `UNPROVEN` | Separate Owner authorization for `0.3.0-rc.1` live activation/dogfood; v0.4-A not started |
 | v0.4-A/B and v0.5 | TODO | planned only | roadmap PR | [ADR 0008](../docs/adr/0008-headless-mesh-monorepo.md): monorepo, headless Hub, Desktop/CLI; no remote implementation | After v0.3 and new scoped Goal authority |
 | G01-G10 + G06R + G10R | ACCEPTED | historical accepted main | #1-#13 | frozen domain/runtime/product foundation | none |
 | Windows no-tasklist hotfix | ACCEPTED | `b6dfdf92dae4e9ba20a2a4abc4e6ee26a356ab1b` | #18 | native ToolHelp process snapshot; console-flash regression closed | none |
@@ -193,7 +193,11 @@ RC7_LIVE_SCOPE=OWNER_REPORTED_PARTIAL_PASS
 RC7_LIVE_GAMING_READBACK=UNPROVEN
 RC7_LIVE_ACTIVE_DISABLE_RESTORE=UNPROVEN
 GLOBAL_DRAIN_EXIT=NOT_MET_FAIL_CLOSED
-NEXT_SOURCE_GOAL=RM-V03-INTELLIGENT-LOCAL-POLICY-001
+NEXT_SOURCE_GOAL=V04_A_PENDING_OWNER_REVIEW_OF_0_3_0_RC1
+V03_TARGET_CANDIDATE=0.3.0-rc.1
+V03_P0_SOURCE_STATE=PREPARED_IN_PR
+V03_P1_PRESSURE_GPU=DEFERRED
+V03_LIVE_ACTIVATION=PENDING_OWNER_GATE
 HUB_ARCHITECTURE=HEADLESS_MONOREPO_PLANNED
 D1_CROSS_CONTROLLER_HANDOFF=DEFERRED
 PUBLIC_PRE_RELEASE=v0.2.0-rc.2

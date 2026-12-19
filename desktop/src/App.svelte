@@ -3,6 +3,7 @@
   import { listen } from '@tauri-apps/api/event'
   import TitleBar from './TitleBar.svelte'
   import Overview from './Overview.svelte'
+  import AutoPolicyPanel from './AutoPolicyPanel.svelte'
   import ResourcePolicyPanel from './ResourcePolicyPanel.svelte'
   import { cachedInventory, call, hostMetrics, isSandbox, takeTrayNavigation, traySnapshot } from './bridge'
   import type { Action, Candidate, Doctor, FleetBucket, HostMetrics, Inventory, InventorySource, InventoryStatus, Locations, ResourceSample, Runner, Snapshot, TraySnapshot, UiPreferences } from './bridge'
@@ -13,6 +14,7 @@
     { name: 'overview', label: '概览', icon: 'M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z' },
     { name: 'runners', label: '本机 Runner', icon: 'M3 4h18v16H3z M3 9h18 M9 9v11' },
     { name: 'discover', label: '发现与接管', icon: 'M8 4H4v4m12-4h4v4M4 16v4h4m12-4v4h-4M7 12h10' },
+    { name: 'auto-policy', label: '自动策略', icon: 'M12 3l2.2 4.5 5 .7-3.6 3.5.9 5-4.5-2.4-4.5 2.4.9-5-3.6-3.5 5-.7z' },
     { name: 'policy', label: '资源策略', icon: 'M4 7h16M4 12h16M4 17h16M8 5v4m8 1v4m-6 1v4' },
     { name: 'activity', label: '操作轨迹', icon: 'M2 12h5l3-7 4 14 3-7h5' },
     { name: 'connection', label: '连接与诊断', icon: 'M9 12h6m-6-4H7a4 4 0 0 0 0 8h2m6-8h2a4 4 0 0 1 0 8h-2' },
@@ -616,6 +618,11 @@
         health={snapshot ? format(snapshot.health) : undefined}
         onRunners={openRunners} onScan={openScan} onPolicy={() => go('policy')} onConnection={() => go('connection')}
         reasonText={(code) => observationReasons[code] ?? code}/>
+    {:else if page === 'auto-policy'}
+      <header class="heading"><div><h1>{snapshot?.effective_ui_preferences.locale === 'en-US' ? 'Intelligent Auto Policy' : '智能自动策略'}</h1><p>{snapshot?.effective_ui_preferences.locale === 'en-US' ? 'Configure opt-in v0.3 Enhanced Auto rules, battery boundaries, app rules, and local dry-run simulation.' : '配置 v0.3 增强自动策略、空闲/冷却防抖、电池保护、非 Steam 应用规则与本地模拟。'}</p></div></header>
+      {#if snapshot}
+        <AutoPolicyPanel {snapshot} records={rows} {connected} {busy} onRun={run} />
+      {/if}
     {:else if page === 'policy'}
       <header class="heading"><div><h1>资源策略</h1><p>由 Agent 统一管理工作站模式、Zen、探针以及 Windows 原生资源控制。</p></div></header>
       {#if snapshot}
@@ -633,7 +640,7 @@
       <div class="split"><section class="card"><header class="card-head"><h2>Agent 连接</h2></header><div class="detail"><p>{connected ? '本机命名管道已连接' : '等待 Agent 连接'}</p>{#if snapshot}<dl class="facts">{#each snapshot.links as link}<div><dt>{link.kind}</dt><dd>{link.state}{link.reason_code ? ` · ${link.reason_code}` : ''}</dd></div>{/each}</dl>{/if}</div></section><section class="card"><header class="card-head"><h2>诊断结果</h2></header><div class="detail">{#if doctor}<dl class="facts">{#each doctor.checks as check}<div><dt>{check.id}</dt><dd>{check.status}{check.reason_code ? ` · ${check.reason_code}` : ''}</dd></div>{/each}</dl>{:else}<p class="muted">运行诊断以读取结果。</p>{/if}</div></section></div>
     {:else}
       <header class="heading"><div><h1>设置与外观</h1><p>通过 Agent 更新本机偏好。</p></div></header>
-      {#if snapshot}<div class="split"><section class="card"><header class="card-head"><h2>外观</h2></header><div class="detail settings"><label>主题<select value={snapshot.ui_preferences.theme} disabled={!connected || busy} onchange={(event) => changePreference('theme', event.currentTarget.value as UiPreferences['theme'])}><option value="system">跟随系统</option><option value="light">明亮</option><option value="dark">石墨</option></select></label><label class="check"><input type="checkbox" checked={snapshot.ui_preferences.menu_hints_enabled} disabled={!connected || busy} onchange={(event) => changePreference('menu_hints_enabled', event.currentTarget.checked)} />托盘菜单提示</label></div></section><section class="card"><header class="card-head"><h2>维护</h2></header><div class="detail settings"><label class="check"><input type="checkbox" checked={snapshot.start_on_login_preference} disabled={!connected || busy} onchange={(event) => run({ action: 'start-on-login', enabled: event.currentTarget.checked }, '登录启动偏好', 'accepted')} />记住登录启动偏好<small>仅保存偏好，不等于已核验的启动项注册</small></label><label class="check"><input type="checkbox" checked={snapshot.update_checks_enabled} disabled={!connected || busy} onchange={(event) => run({ action: 'update-checks', enabled: event.currentTarget.checked }, '更新检查偏好', 'accepted')} />记住自动更新检查偏好<small>检查动作尚未接入本版 Agent</small></label><p class="muted">配置、数据目录、日志与立即检查更新入口已收起，待 Agent 提供可核验本地目标后再开放。</p></div></section></div>{/if}
+      {#if snapshot}<div class="split"><section class="card"><header class="card-head"><h2>外观</h2></header><div class="detail settings"><label>主题<select value={snapshot.ui_preferences.theme} disabled={!connected || busy} onchange={(event) => changePreference('theme', event.currentTarget.value as UiPreferences['theme'])}><option value="system">跟随系统</option><option value="light">明亮</option><option value="dark">石墨</option></select></label><label>语言<select value={snapshot.ui_preferences.language} disabled={!connected || busy} onchange={(event) => changePreference('language', event.currentTarget.value as UiPreferences['language'])}><option value="system">跟随系统</option><option value="zh-CN">简体中文 (zh-CN)</option><option value="en-US">English (en-US)</option></select></label><label class="check"><input type="checkbox" checked={snapshot.ui_preferences.menu_hints_enabled} disabled={!connected || busy} onchange={(event) => changePreference('menu_hints_enabled', event.currentTarget.checked)} />托盘菜单提示</label></div></section><section class="card"><header class="card-head"><h2>维护</h2></header><div class="detail settings"><label class="check"><input type="checkbox" checked={snapshot.start_on_login_preference} disabled={!connected || busy} onchange={(event) => run({ action: 'start-on-login', enabled: event.currentTarget.checked }, '登录启动偏好', 'accepted')} />记住登录启动偏好<small>仅保存偏好，不等于已核验的启动项注册</small></label><label class="check"><input type="checkbox" checked={snapshot.update_checks_enabled} disabled={!connected || busy} onchange={(event) => run({ action: 'update-checks', enabled: event.currentTarget.checked }, '更新检查偏好', 'accepted')} />记住自动更新检查偏好<small>检查动作尚未接入本版 Agent</small></label><p class="muted">配置、数据目录、日志与立即检查更新入口已收起，待 Agent 提供可核验本地目标后再开放。</p></div></section></div>{/if}
     {/if}
     {#if !connected && connectionProblem}<p class="notice" role="alert">{connectionProblem}</p>{:else if problem}<p class="notice" role="alert">{problem}</p>{:else if feed}<p class="notice" role="status">{feed}</p>{/if}
   </main>

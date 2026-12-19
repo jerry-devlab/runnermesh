@@ -4,6 +4,8 @@ mod admission;
 mod agent;
 #[cfg(windows)]
 pub mod agent_runtime;
+mod async_admission;
+mod auto_policy;
 mod cli;
 mod credential;
 #[cfg(any(windows, test))]
@@ -17,6 +19,8 @@ mod installation;
 mod ipc;
 mod lrm_integration;
 mod model;
+mod node_snapshot;
+mod observability;
 mod package;
 mod policy;
 mod probe;
@@ -84,6 +88,20 @@ pub use agent_runtime::{
     finish_agent_session, handle_agent_entrypoint_result, AgentRunError, EntrypointExit,
     InstalledAgentRuntimeSession,
 };
+pub use async_admission::{
+    AdmissionSyncState, BackgroundAdmissionCoordinator, DesiredSelectorIntent,
+    RunnerAdmissionSyncStatus,
+};
+pub use auto_policy::{
+    simulate_auto_policy, AutoEngineMode, AutoPolicyConfig, AutoPolicySimulationInput,
+    AutoPolicySimulationResult, AutoPolicyStatus, BatteryPolicyConfig, EffectiveActivityContext,
+    HighPerformanceTarget, IntelligentAutoEngine, PolicyDecisionEvent, PolicyEvaluation,
+    PowerContextSummary, SessionContextSummary, MAX_EVIDENCE_STALE_SECONDS,
+    MAX_GAME_EXIT_COOLDOWN_SECONDS, MAX_IDLE_ADMISSION_SECONDS, MAX_LOW_BATTERY_PERCENT,
+    MAX_POLICY_HISTORY_EVENTS, MAX_PROTECT_DEBOUNCE_SECONDS, MAX_RESUME_REVERIFY_SECONDS,
+    MIN_EVIDENCE_STALE_SECONDS, MIN_GAME_EXIT_COOLDOWN_SECONDS, MIN_IDLE_ADMISSION_SECONDS,
+    MIN_LOW_BATTERY_PERCENT, MIN_PROTECT_DEBOUNCE_SECONDS, MIN_RESUME_REVERIFY_SECONDS,
+};
 pub use cli::{execute_cli, parse_cli, AgentTransport, CliCommand, CliError, LocalAgentTransport};
 #[cfg(windows)]
 pub(crate) use credential::WindowsCredentialManagerProvider;
@@ -139,6 +157,18 @@ pub use lrm_integration::{
     LrmSyntheticMatrixRow, LRM_OWNER_PREP_SCHEMA_VERSION, LRM_SYNTHETIC_MATRIX_ID,
 };
 pub use model::{NodeState, ParseUserModeError, UserMode};
+pub use node_snapshot::{
+    NodeActivitySummary, NodeHostSummary, NodePolicySummary, NodeRunnerSummary, NodeSnapshot,
+    NODE_SNAPSHOT_SCHEMA_VERSION,
+};
+pub use observability::{
+    detect_sleep_resume_jump, evaluate_app_rules, extract_executable_basename, validate_app_rules,
+    AppMatchScope, AppRule, AppRuleCategory, AppRuleMatchEvidence, ForegroundAppEvidence,
+    ObservationValidity, PowerEvidence, PowerSourceState, PressureEvidence, SessionEvidence,
+    SteamEvidence, UserInputEvidence, WindowsWorkstationObserver, WorkstationEvidence,
+    WorkstationEvidenceSource, WorkstationSessionState, DEFAULT_RESUME_JUMP_MS, MAX_APP_RULES,
+    MAX_RULE_FIELD_LEN,
+};
 pub use package::{
     PackageDoctor, PackageDoctorReport, PackageError, PackageInput, PackageManifest,
     PackageProvenance, PackageReceipt, PackageVerifier, ProductizationCheck,

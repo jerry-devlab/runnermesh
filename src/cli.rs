@@ -381,7 +381,9 @@ fn request_snapshot(
         | AgentResponse::RunnerLocations(_)
         | AgentResponse::RunnerInventory(_)
         | AgentResponse::InventoryStatuses(_)
-        | AgentResponse::OwnerAuthorization(_) => Err(CliError::UnexpectedResponse(
+        | AgentResponse::OwnerAuthorization(_)
+        | AgentResponse::AutoPolicySimulation(_)
+        | AgentResponse::NodeSnapshot(_) => Err(CliError::UnexpectedResponse(
             "a doctor/runners/owner-auth response for a snapshot command",
         )),
     }
@@ -400,7 +402,9 @@ fn request_runners(
         | AgentResponse::RunnerLocations(_)
         | AgentResponse::RunnerInventory(_)
         | AgentResponse::InventoryStatuses(_)
-        | AgentResponse::OwnerAuthorization(_) => Err(CliError::UnexpectedResponse(
+        | AgentResponse::OwnerAuthorization(_)
+        | AgentResponse::AutoPolicySimulation(_)
+        | AgentResponse::NodeSnapshot(_) => Err(CliError::UnexpectedResponse(
             "a non-runners response for a runners command",
         )),
     }
@@ -417,7 +421,9 @@ fn request_doctor(transport: &impl AgentTransport) -> Result<DoctorReport, CliEr
         | AgentResponse::RunnerLocations(_)
         | AgentResponse::RunnerInventory(_)
         | AgentResponse::InventoryStatuses(_)
-        | AgentResponse::OwnerAuthorization(_) => Err(CliError::UnexpectedResponse(
+        | AgentResponse::OwnerAuthorization(_)
+        | AgentResponse::AutoPolicySimulation(_)
+        | AgentResponse::NodeSnapshot(_) => Err(CliError::UnexpectedResponse(
             "a snapshot/runners/owner-auth response for a doctor command",
         )),
     }
@@ -1017,6 +1023,10 @@ mod tests {
             active_resource_profile: crate::ResourcePolicyProfileKey::Work,
             active_resource_reason_code: None,
             runner_resource_controls: Vec::new(),
+            auto_policy: crate::AutoPolicyConfig::default(),
+            auto_policy_status: crate::AutoPolicyStatus::default(),
+            policy_history: Vec::new(),
+            admission_sync_statuses: Vec::new(),
         }
     }
 

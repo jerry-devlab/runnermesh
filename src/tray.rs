@@ -315,7 +315,9 @@ impl<T: AgentTransport> NativeTrayEventLoop<T> {
             AgentResponse::OwnerAuthorization(_)
             | AgentResponse::RunnerLocations(_)
             | AgentResponse::RunnerInventory(_)
-            | AgentResponse::InventoryStatuses(_) => Ok(TrayActionResult::NoOp),
+            | AgentResponse::InventoryStatuses(_)
+            | AgentResponse::AutoPolicySimulation(_)
+            | AgentResponse::NodeSnapshot(_) => Ok(TrayActionResult::NoOp),
         }
     }
 
@@ -1288,6 +1290,10 @@ mod tests {
             active_resource_profile: crate::ResourcePolicyProfileKey::Work,
             active_resource_reason_code: None,
             runner_resource_controls: Vec::new(),
+            auto_policy: crate::AutoPolicyConfig::default(),
+            auto_policy_status: crate::AutoPolicyStatus::default(),
+            policy_history: Vec::new(),
+            admission_sync_statuses: Vec::new(),
         }
     }
 

@@ -2131,6 +2131,7 @@ fn pump_windows_messages() {
 
 pub struct RuntimeObserver {
     pub(crate) host: WindowsHostSource,
+    pub(crate) workstation: crate::WindowsWorkstationObserver,
     pub(crate) user_activity: UserActivityProbe<WindowsUserActivitySource>,
     pub(crate) steam: crate::SteamGameProbe<WindowsSteamAppIdSource>,
     pub(crate) process_list: ProcessListProbe<WindowsProcessSource>,
@@ -2144,6 +2145,7 @@ impl RuntimeObserver {
     pub fn new(runner_home: Option<PathBuf>, process_probe_names: Vec<String>) -> Self {
         Self {
             host: WindowsHostSource::default(),
+            workstation: crate::WindowsWorkstationObserver::new(),
             user_activity: UserActivityProbe::new(WindowsUserActivitySource, 300),
             steam: crate::SteamGameProbe::new(WindowsSteamAppIdSource),
             process_list: ProcessListProbe::new(WindowsProcessSource, process_probe_names),
@@ -2161,6 +2163,7 @@ impl RuntimeObserver {
     ) -> Self {
         Self {
             host: WindowsHostSource::default(),
+            workstation: crate::WindowsWorkstationObserver::new(),
             user_activity: UserActivityProbe::new(WindowsUserActivitySource, 300),
             steam: crate::SteamGameProbe::new(WindowsSteamAppIdSource),
             process_list: ProcessListProbe::new(WindowsProcessSource, process_probe_names),
@@ -2225,6 +2228,9 @@ impl AgentObserver for RuntimeObserver {
                 self.process_list.observe(),
             ],
             system_preferences: crate::windows_preferences::observe_system_preferences()?,
+            workstation_evidence: Some(crate::WorkstationEvidenceSource::collect(
+                &mut self.workstation,
+            )),
         })
     }
 }
@@ -2486,6 +2492,10 @@ mod tests {
             active_resource_profile: crate::ResourcePolicyProfileKey::Work,
             active_resource_reason_code: None,
             runner_resource_controls: Vec::new(),
+            auto_policy: crate::AutoPolicyConfig::default(),
+            auto_policy_status: crate::AutoPolicyStatus::default(),
+            policy_history: Vec::new(),
+            admission_sync_statuses: Vec::new(),
         };
         assert!(is_exit_after_drain_ready(&make(
             AdmissionLifecycleState::Drained,

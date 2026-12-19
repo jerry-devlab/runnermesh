@@ -457,6 +457,18 @@ pub struct AgentSnapshot {
     /// Per-runner target vs kernel-verified effective resource control statuses.
     #[serde(default)]
     pub runner_resource_controls: Vec<crate::RunnerResourceControlStatus>,
+    /// Persisted v0.3 Intelligent Auto policy configuration (opt-in; defaults to legacy Auto Lite).
+    #[serde(default)]
+    pub auto_policy: crate::AutoPolicyConfig,
+    /// Current normalized effective activity, power, session, and freshness status.
+    #[serde(default)]
+    pub auto_policy_status: crate::AutoPolicyStatus,
+    /// Bounded redacted recent policy transition events (max 100 entries).
+    #[serde(default)]
+    pub policy_history: Vec<crate::PolicyDecisionEvent>,
+    /// Non-blocking remote admission selector synchronization statuses.
+    #[serde(default)]
+    pub admission_sync_statuses: Vec<crate::RunnerAdmissionSyncStatus>,
 }
 
 /// A machine-readable doctor check result.
@@ -533,6 +545,18 @@ pub enum AgentCommand {
     ResetResourcePolicyDefaults,
     /// Re-probe host capabilities and force fresh kernel readback across enrolled runners.
     ReverifyResourceControl,
+    /// Persist and apply updated v0.3 Intelligent Auto policy configuration.
+    SetAutoPolicy {
+        policy: crate::AutoPolicyConfig,
+    },
+    /// Reset v0.3 Intelligent Auto policy configuration back to safe defaults (Auto Lite).
+    ResetAutoPolicyDefaults,
+    /// Pure read-only local dry-run simulation of Auto policy rules (zero side effects).
+    SimulateAutoPolicy {
+        input: crate::AutoPolicySimulationInput,
+    },
+    /// Returns a portable, redacted `NodeSnapshot` DTO boundary for future v0.4 Hub export.
+    GetNodeSnapshot,
     CheckForUpdates,
     OpenConfig,
     OpenDataDirectory,
@@ -645,6 +669,8 @@ pub enum AgentResponse {
     RunnerInventory(crate::RunnerInventory),
     InventoryStatuses(Vec<crate::InventoryStatus>),
     OwnerAuthorization(OwnerAuthorizationReport),
+    AutoPolicySimulation(crate::AutoPolicySimulationResult),
+    NodeSnapshot(crate::NodeSnapshot),
 }
 
 #[cfg(test)]
@@ -883,6 +909,10 @@ mod tests {
             active_resource_profile: crate::ResourcePolicyProfileKey::Work,
             active_resource_reason_code: None,
             runner_resource_controls: Vec::new(),
+            auto_policy: crate::AutoPolicyConfig::default(),
+            auto_policy_status: crate::AutoPolicyStatus::default(),
+            policy_history: Vec::new(),
+            admission_sync_statuses: Vec::new(),
         }
     }
 

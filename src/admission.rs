@@ -1361,6 +1361,7 @@ mod tests {
             links: Vec::new(),
             probes: Vec::new(),
             system_preferences: crate::SystemPreferences::default(),
+            workstation_evidence: None,
         };
 
         let snapshot = reconciler.reconcile(&decision, &observation).unwrap();
@@ -1393,6 +1394,7 @@ mod tests {
             links: Vec::new(),
             probes: Vec::new(),
             system_preferences: crate::SystemPreferences::default(),
+            workstation_evidence: None,
         };
 
         let snapshot = reconciler.reconcile(&decision, &observation).unwrap();

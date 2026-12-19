@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core'
 
 export type ResourcePriorityClass = 'normal' | 'below-normal' | 'idle'
-export type ResourcePolicyProfileKey = 'idle' | 'force-ci' | 'work' | 'gaming' | 'zen' | 'maintenance'
+export type ResourcePolicyProfileKey = 'idle' | 'force-ci' | 'work' | 'gaming' | 'battery' | 'zen' | 'maintenance'
 export type ModeResourcePolicy = {
   cpu_max_percent: number | null
   priority_class: ResourcePriorityClass
@@ -14,6 +14,7 @@ export type ResourcePolicyConfig = {
   force_ci: ModeResourcePolicy
   work: ModeResourcePolicy
   gaming: ModeResourcePolicy
+  battery: ModeResourcePolicy
   zen: ModeResourcePolicy
   maintenance: ModeResourcePolicy
 }
@@ -60,6 +61,151 @@ export type RunnerResourceControlStatus = {
   last_verified_unix_ms: number
 }
 
+export type AutoEngineMode = 'auto-lite' | 'enhanced-auto'
+export type EffectiveActivityContext = 'IDLE' | 'PRODUCTIVE' | 'GAMING' | 'HIGH_PERFORMANCE' | 'UNKNOWN'
+export type PowerContextSummary = 'AC' | 'BATTERY' | 'LOW_BATTERY' | 'UNKNOWN' | 'UNAVAILABLE'
+export type SessionContextSummary = 'UNLOCKED' | 'LOCKED' | 'RESUMING' | 'INACTIVE' | 'UNKNOWN' | 'UNAVAILABLE'
+export type HighPerformanceTarget = 'gaming' | 'work'
+export type AppRuleCategory = 'gaming' | 'productive' | 'high-performance'
+export type AppMatchScope = 'foreground-only' | 'any-running'
+export type HardSafetyState = 'CLEAR' | 'UNSAFE' | 'UNKNOWN'
+export type PowerSourceState = 'AC' | 'BATTERY' | 'UNKNOWN' | 'UNAVAILABLE'
+export type WorkstationSessionState = 'UNLOCKED' | 'LOCKED' | 'INACTIVE' | 'UNKNOWN' | 'UNAVAILABLE'
+
+export type AppRule = {
+  id: string
+  executable_name: string
+  category: AppRuleCategory
+  match_scope: AppMatchScope
+  enabled: boolean
+}
+
+export type BatteryPolicyConfig = {
+  block_admission_on_battery: boolean
+  low_battery_threshold_percent: number
+  throttle_active_work_on_battery: boolean
+  allow_manual_force_ci_override: boolean
+}
+
+export type AutoPolicyConfig = {
+  enhanced_enabled: boolean
+  protect_debounce_seconds: number
+  idle_admission_seconds: number
+  game_exit_cooldown_seconds: number
+  resume_reverify_seconds: number
+  evidence_stale_after_seconds: number
+  battery_policy: BatteryPolicyConfig
+  high_performance_maps_to: HighPerformanceTarget
+  app_rules: AppRule[]
+}
+
+export type AutoPolicyStatus = {
+  engine_mode: AutoEngineMode
+  effective_activity: EffectiveActivityContext
+  power_context: PowerContextSummary
+  battery_percent: number | null
+  session_context: SessionContextSummary
+  evidence_fresh: boolean
+  matched_rule_id: string | null
+  cooldown_remaining_seconds: number | null
+  debounce_remaining_seconds: number | null
+  reason_code: string | null
+}
+
+export type PolicyDecisionEvent = {
+  timestamp_unix_ms: number
+  user_mode: string
+  engine_mode: AutoEngineMode
+  effective_activity: EffectiveActivityContext
+  power_context: PowerContextSummary
+  desired_node_state: string
+  allow_new_work: boolean
+  active_resource_profile: ResourcePolicyProfileKey
+  reason_code: string
+}
+
+export type AdmissionSyncState = 'UNKNOWN' | 'PENDING' | 'APPLIED' | 'FAILED' | 'STALE'
+export type DesiredSelectorIntent = 'observe-only' | 'advertise' | 'withdraw'
+export type RunnerAdmissionSyncStatus = {
+  runner_id: number
+  desired_revision: number
+  applied_revision: number
+  desired_intent: DesiredSelectorIntent
+  sync_state: AdmissionSyncState
+  selector_present: boolean | null
+  runner_busy: boolean | null
+  last_observed_unix_ms: number
+  reason_code: string | null
+}
+
+export type AutoPolicySimulationInput = {
+  user_mode: string
+  zen: string
+  hard_safety: HardSafetyState
+  idle_seconds: number | null
+  foreground_executable: string | null
+  running_executables: string[]
+  steam_app_active: boolean | null
+  power_source: PowerSourceState
+  battery_percent: number | null
+  session_state: WorkstationSessionState
+  recently_resumed: boolean
+  evidence_stale: boolean
+  draft_auto_policy: AutoPolicyConfig | null
+}
+
+export type AutoPolicySimulationResult = {
+  dry_run: boolean
+  admission: {
+    allow_new_work: boolean
+    desired_node_state: string
+    reason_code: string
+    drain_requested: boolean
+  }
+  active_resource_profile: ResourcePolicyProfileKey
+  active_resource_reason_code: string
+  status: AutoPolicyStatus
+}
+
+export type NodeSnapshot = {
+  schema_version: number
+  agent_version: string
+  agent_commit: string
+  observed_at_unix_ms: number
+  health: string
+  health_reason_code: string | null
+  host: { os: string; arch: string; logical_cpu_count: number; windows_build: number | null }
+  activity: {
+    engine_mode: AutoEngineMode
+    effective_activity: EffectiveActivityContext
+    power_context: PowerContextSummary
+    battery_percent: number | null
+    session_context: SessionContextSummary
+    evidence_fresh: boolean
+  }
+  policy: {
+    user_mode: string
+    zen: string
+    desired_node_state: string
+    achieved_node_state: string | null
+    allow_new_work: boolean
+    active_resource_profile: ResourcePolicyProfileKey
+    resource_control_enabled: boolean
+    reason_code: string
+  }
+  runners: {
+    runner_id: number
+    backend_kind: string
+    desired_enabled: boolean
+    managed_admission: boolean
+    admission_sync_state: AdmissionSyncState
+    selector_present: boolean | null
+    resource_effective_state: ResourceEnforcementState | null
+    effective_cpu_max_percent: number | null
+    reason_code: string | null
+  }[]
+}
+
 export type UiPreferences = { theme: 'system' | 'light' | 'dark'; language: 'system' | 'zh-CN' | 'en-US'; menu_hints_enabled: boolean }
 export type Snapshot = {
   build: { version: string; commit: string }
@@ -69,7 +215,7 @@ export type Snapshot = {
   runner_phase: string
   desired_node_state: string
   achieved_node_state: string | null
-  admission: { allow_new_work: boolean }
+  admission: { allow_new_work: boolean; desired_node_state?: string; reason_code?: string; drain_requested?: boolean }
   links: { kind: string; state: string; reason_code: string | null }[]
   probes: { id: string; enabled: boolean; runtime_state: string; health: string; reason_code: string | null }[]
   ui_preferences: UiPreferences
@@ -82,6 +228,10 @@ export type Snapshot = {
   active_resource_profile?: ResourcePolicyProfileKey
   active_resource_reason_code?: string | null
   runner_resource_controls?: RunnerResourceControlStatus[]
+  auto_policy?: AutoPolicyConfig
+  auto_policy_status?: AutoPolicyStatus
+  policy_history?: PolicyDecisionEvent[]
+  admission_sync_statuses?: RunnerAdmissionSyncStatus[]
 }
 
 export type ResourceSample = {
@@ -179,7 +329,17 @@ export type InventoryStatus = {
 
 export type Doctor = { checks: { id: string; status: string; reason_code: string | null }[] }
 export type HostMetrics = { cpu_percent: number | null; memory_available_bytes: number | null; memory_total_bytes: number | null }
-type Replies = { snapshot: Snapshot; runners: Report; 'runner-locations': Locations; 'runner-inventory': Inventory; 'inventory-statuses': InventoryStatus[]; doctor: Doctor; accepted: { snapshot: Snapshot } }
+type Replies = {
+  snapshot: Snapshot
+  runners: Report
+  'runner-locations': Locations
+  'runner-inventory': Inventory
+  'inventory-statuses': InventoryStatus[]
+  doctor: Doctor
+  accepted: { snapshot: Snapshot }
+  'auto-policy-simulation': AutoPolicySimulationResult
+  'node-snapshot': NodeSnapshot
+}
 type Reply = { [Key in keyof Replies]: { type: Key; payload: Replies[Key] } }[keyof Replies] | { type: 'rejected'; payload: { reason_code: string } }
 
 export type Action =
@@ -206,6 +366,9 @@ export type Action =
   | { action: 'idle-threshold'; seconds: number }
   | { action: 'set-resource-policy'; policy: ResourcePolicyConfig }
   | { action: 'reset-resource-policy' | 'reverify-resource-control' }
+  | { action: 'set-auto-policy'; policy: AutoPolicyConfig }
+  | { action: 'reset-auto-policy' | 'node-snapshot' }
+  | { action: 'simulate-auto-policy'; input: AutoPolicySimulationInput }
 
 export async function call<Key extends keyof Replies>(action: Action, expected: Key): Promise<Replies[Key]> {
   const reply = await invoke<Reply>('agent', { action })

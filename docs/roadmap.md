@@ -52,15 +52,15 @@ See [ADR 0007](adr/0007-windows-native-resource-control.md) and [resource-policy
 
 `THROTTLED` receives an enforced meaning only when a backend actually proves it. v0.2-A/B are completed as a source-development stage with documented live limits; future real cutover or publication requires a fresh Owner gate. The rc.7 source baseline is accepted (PR #82, main `2b1e3d62d88b09cad70cd717f363df5c5de333d0`, hosted CI 50498803322). No new qualification or release occurred in this planning update.
 
-## v0.3 — Intelligent local policy (next authorized source Goal)
+## v0.3 — Intelligent local policy (`0.3.0-rc.1` source candidate on `main`)
 
-Target `0.3.0-rc.1`; [executable Goal](../goals/RM-V03-INTELLIGENT-LOCAL-POLICY-001.md).
+Target `0.3.0-rc.1`; [executable Goal](../goals/RM-V03-INTELLIGENT-LOCAL-POLICY-001.md). **Status: P0 implemented & CI/isolated-tested; P1 pressure/GPU deferred; live workstation activation/dogfood pending separate Owner gate.**
 
-- [ ] Normalize foreground, user activity, Steam/custom games, power, session lock/resume, freshness and uncertainty; optional GPU/pressure where supported.
-- [ ] Deterministic activity/context policy, fast protection and slow re-admission, hysteresis and cooldown, explicit manual/Zen/hard-safety/per-Runner precedence.
-- [ ] Keep desired/observed admission separate from resource targets/kernel readback; opt-in enhanced Auto and resource control; protect old config.
-- [ ] Desktop automatic settings, simulation and explanation, bounded event history and responsive IPC independent of slow GitHub I/O.
-- [ ] Typed local snapshot seam, regression/isolated proof and exact-head verified candidate, no Hub network or live deployment under this source Goal.
+- [x] Normalize foreground same-user basename, user activity/idle with wrap safety, Steam `RunningAppID` / exact non-Steam custom app rules, AC/battery power, session lock/resume freshness, and explicit uncertainty (`Unknown`/`Unavailable`/`Stale`/`Disabled`). P1 attribution-aware CPU/memory pressure and read-only GPU observation explicitly deferred (`pressure-probe-deferred-p1`).
+- [x] Deterministic stateful `IntelligentAutoEngine` with fast protection debounce, verified sustained idle admission, game-exit cooldown, resume re-verify window, and explicit HardSafety > Zen > manual > Auto precedence.
+- [x] Keep desired/observed admission separate from resource targets/kernel readback; opt-in Enhanced Auto (`enhanced_enabled: false` default) and opt-in resource control (`enabled: false` default) with `Battery` resource profile (`30%` BelowNormal + EcoQoS) and seamless `0.2.0-rc.7` config migration.
+- [x] Desktop Auto Policy page (CN/EN), dry-run simulation without live mutation, bounded redacted 100-event history, draft retention on rejection, and non-blocking revision-aware background GitHub admission coordinator keeping local IPC responsive during slow REST I/O.
+- [x] Typed sanitized local `NodeSnapshot` schema v1 DTO seam, regression/isolated proof, and exact-head verified `0.3.0-rc.1` candidate; zero Hub networking or live deployment under this source Goal.
 
 ## v0.4 — First Mesh, pure headless Hub (planned)
 

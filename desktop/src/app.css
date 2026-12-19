@@ -74,9 +74,9 @@ small, .muted { color: var(--muted); }
 .row-control { margin-inline-end: 6px; padding-inline: 5px; font-size: 11px; }
 .status { display: inline-block; width: fit-content; padding: 1px 5px; border-radius: 4px; color: var(--muted); background: var(--sidebar); font-size: 11px; white-space: nowrap; }
 .status::before { content: '•'; margin-inline-end: 3px; }
-.status[data-state='ENABLED'], .status[data-state='SUPPORTED'], .status[data-state='ENFORCED'] { color: var(--good); background: var(--good-soft); }
-.status[data-state='BUSY'], .status[data-state='UNRESTRICTED'] { color: var(--accent); background: var(--accent-soft); }
-.status:is([data-state='DRAINING'], [data-state='REFUSED'], [data-state='PARTIALLY_ENFORCED'], [data-state='DEGRADED'], [data-state='UNSUPPORTED']) { color: var(--warning); background: var(--warning-soft); }
+.status[data-state='ENABLED'], .status[data-state='SUPPORTED'], .status[data-state='ENFORCED'], .status[data-state='APPLIED'], .status[data-state='IDLE'], .status[data-state='AC'] { color: var(--good); background: var(--good-soft); }
+.status[data-state='BUSY'], .status[data-state='UNRESTRICTED'], .status[data-state='PRODUCTIVE'], .status[data-state='PENDING'] { color: var(--accent); background: var(--accent-soft); }
+.status:is([data-state='DRAINING'], [data-state='REFUSED'], [data-state='PARTIALLY_ENFORCED'], [data-state='DEGRADED'], [data-state='UNSUPPORTED'], [data-state='GAMING'], [data-state='HIGH_PERFORMANCE'], [data-state='BATTERY'], [data-state='LOW_BATTERY'], [data-state='FAILED'], [data-state='STALE']) { color: var(--warning); background: var(--warning-soft); }
 .detail { min-width: 0; border-top: 1px solid var(--rule); padding: 11px; overflow-wrap: anywhere; }
 .tags { margin-top: 4px; }
 .segments { display: inline-flex; flex-wrap: wrap; gap: 2px; margin-block: 10px 6px; padding: 2px; border: 1px solid var(--border); background: var(--bg); border-radius: 6px; }
@@ -130,3 +130,9 @@ dialog p { margin-block: 8px 12px; }
 .policy-runner-item { padding: 9px 11px; border: 1px solid var(--border); border-radius: 7px; background: var(--bg); }
 .policy-runner-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin-bottom: 6px; }
 .policy-runner-head .status { margin-inline-start: auto; }
+.subsection-title { margin-top: 10px; font-size: 13px; color: var(--muted); }
+.sim-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 7px; align-items: end; }
+.sim-grid label { display: grid; gap: 3px; font-size: 12px; color: var(--muted); }
+.sim-grid label select, .sim-grid label input { margin-inline-start: 0; width: 100%; }
+.rule-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.rule-row button { margin-inline-start: auto; }
