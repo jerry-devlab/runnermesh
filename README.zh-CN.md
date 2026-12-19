@@ -15,18 +15,19 @@ RunnerMesh 已结束历史双轨开发，将 Local Runner Manager（LRM）产品
 | 能力 / 版本 | 状态 | 说明 |
 | --- | --- | --- |
 | Agent 核心、CLI、命名管道 IPC、活动探针与保守 Auto Lite | **已实现并经 CI 测试** | 完整保留的 v0.1 基础契约及 H1 实机准入验证证据 |
-| Local Runner Manager（LRM）多 Runner 发现、注册表、单实例隔离观测与受管准入（`main` 当前 `0.2.0-rc.5` 基线） | **已实现并经 CI 测试** | 包含混合身份隔离观测、诚实多 Runner 排空与 Windows UTF-16LE 凭据兼容；真实工作站激活与 `rc.5` 实机准入闭环（Tx-2）**待实机验证** |
-| 配对 Windows Desktop（Svelte + Tauri）与单托盘打包体系（`0.2.0-rc.5`） | **已实现并经 CI 测试** | 提供 `runnermesh-package.exe` 与 `Install.cmd` / `Uninstall.cmd` / `Launch-Desktop.cmd`；已完成隔离升级/回滚验证；真实工作站激活**待实机验证** |
-| 公开 GitHub 预发布版（`v0.2.0-rc.2`） | **已公开发布预发布版** | 历史 LRM 预发布版（不含桌面端）；源码层面已被 `main` 上的 `0.2.0-rc.5` 替代 |
+| Local Runner Manager（LRM）多 Runner 发现、注册表、单实例隔离观测与受管准入（rc.5 基础，`main` 当前 rc.7） | **已实现并经 CI 测试** | 包含混合身份隔离观测、诚实多 Runner 排空与 Windows UTF-16LE 凭据兼容；Owner 回执确认 rc.7 有界实机纳管、准入路由、撤回、任务自然完成；观测不完整时全局排空仍 fail-closed |
+| 配对 Windows Desktop（Svelte + Tauri）与单托盘打包体系（`0.2.0-rc.7`） | **已实现并经 CI 测试** | 提供 `runnermesh-package.exe` 与 `Install.cmd` / `Uninstall.cmd` / `Launch-Desktop.cmd`；已完成隔离升级/回滚验证；Owner 回执确认 rc.7 实机激活、自启与单托盘/IPC 通过 |
+| 公开 GitHub 预发布版（`v0.2.0-rc.2`） | **已公开发布预发布版** | 历史 LRM 预发布版（不含桌面端）；源码层面已被 `main` 上的 `0.2.0-rc.7` 替代 |
 | 跨控制器 Runner 交接（D1） | **已延期** | 保留在分支 `feat/lrm-d1-runner-handoff` 供后续重新评估，不包含在 `0.2.0-rc.5` 中 |
-| Windows 原生资源控制（v0.2-B：Job Objects、CPU 限额、优先级、EcoQoS、内存监测 — `main` 当前 `0.2.0-rc.7` 候选，在 `0.2.0-rc.6` 基础上完成收口加固） | **已实现并经隔离实测验证** | 已完成 CPU 硬限额实测、模式切换、限额解除恢复、默认仅观察与关闭后不持续写入、子进程失败诚实降级、子进程继承、嵌套 Job、PID 复用拒绝、Agent 重启存活与桌面端资源策略页面；真实工作站与实机 Runner 日常观察**待实机验证** |
-| 增强自动策略（v0.3）、分布式 Mesh（v0.4+）、Linux 后端（v0.8） | **计划开发** | 参见[产品路线图](docs/roadmap.md) |
+| Windows 原生资源控制（v0.2-B：Job Objects、CPU 限额、优先级、EcoQoS、内存监测 — `main` 当前 `0.2.0-rc.7` 候选，在 `0.2.0-rc.6` 基础上完成收口加固） | **已实现并经隔离实测验证** | 已完成 CPU 硬限额实测、模式切换、限额解除恢复、默认仅观察与关闭后不持续写入、子进程失败诚实降级、子进程继承、嵌套 Job、PID 复用拒绝、Agent 重启存活与桌面端资源策略页面；Owner 回执确认实机 Work 50% Job 回读、准入撤回与任务自然完成；Gaming 活跃任务内核回读及活跃任务关闭恢复**尚未捕获实机证据** |
+| 智能本机策略（v0.3） | **下一源码 Goal** | [v0.3 开发清单](goals/RM-V03-INTELLIGENT-LOCAL-POLICY-001.md) |
+| 纯服务端 Hub + 现有 Desktop/CLI（v0.4-A/B）、容量协同（v0.5） | **计划开发** | 单仓库，无 Web Console；[后续开发计划](goals/RM-V03-V05-DELIVERY-PLAN.md) |
 
 ## 快速开始
 
 请在 Windows 10/11 x64 工作站的普通标准用户会话中使用（无需永久管理员权限），并提前配置好一个或多个官方 GitHub Actions 自托管 Runner。
 
-- **从 `main`（`0.2.0-rc.5` 配对桌面预览版）安装/升级**：参见 [`packaging/windows/README-FIRST-USE.md`](packaging/windows/README-FIRST-USE.md)，了解配对 Agent + Desktop + CLI 包结构、`Install.cmd` / `Uninstall.cmd` / `Launch-Desktop.cmd`、WebView2 前置条件及安全回滚流程。
+- **从 `main`（`0.2.0-rc.7` 配对桌面预览版）安装/升级**：参见 [`packaging/windows/README-FIRST-USE.md`](packaging/windows/README-FIRST-USE.md)，了解配对 Agent + Desktop + CLI 包结构、`Install.cmd` / `Uninstall.cmd` / `Launch-Desktop.cmd`、WebView2 前置条件及安全回滚流程。
 - **使用当前公开 GitHub 预发布版（`v0.2.0-rc.2`，仅 Agent + 托盘 + CLI）**：
 
 1. 从 [v0.2.0-rc.2 预发布页面](https://github.com/jerry-devlab/runnermesh/releases/tag/v0.2.0-rc.2)下载 `runnermesh-0.2.0-rc.2-windows-x64.zip`、`runnermesh-package.exe` 和 `SHA256SUMS`。
