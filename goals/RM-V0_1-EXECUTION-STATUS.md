@@ -7,7 +7,7 @@ records public repository state only. Do not place private host paths,
 usernames, runner IDs, private workflow IDs, credentials, or private topology
 here.
 
-Last roadmap reset: 2026-08-31 (Roadmap v3).
+Last roadmap reset: 2026-12-19 (Main-Line Consolidation onto LRM `0.2.0-rc.5`).
 
 ## State vocabulary
 
@@ -44,7 +44,10 @@ Evidence-scope flags are not top-level result dispositions:
 
 | Goal / phase | State | Accepted head / candidate | PR | Durable evidence / note | Next prerequisite |
 |---|---|---|---|---|---|
-| Final autonomous closeout Master Goal | PREPARING | fresh G15R RC on authoritative `fdd9fe6b90a4d1f79e6100c0646eb705c5f264ab` | #33, #37-#50; hosted Immutable RC run `42452639359` | BOM compatibility fix merged (#49); fresh immutable RC requalified in sandbox; H2 remains Owner-gated | Owner reviews H2 cutover plan and issues a new `AUTHORIZE_MASTER_H2_CUTOVER` token |
+| Standalone v0.1 release track (F3–F5 / H2–H3) | SUPERSEDED | historical `fdd9fe6b90a4d1f79e6100c0646eb705c5f264ab` / `ba2b961f55d676d5b948cd3541e1038579512fa0` | #33, #37-#50, #60, #76 | Standalone v0.1 publication retired by consolidation onto LRM `main`; all v0.1 safety contracts and H1/G12-G15 evidence remain preserved | none |
+| Main-line LRM consolidation (`0.2.0-rc.5` baseline) | PREPARING | `feat/lrm-productization` `6c12b1eb577a3f14c50bdeed4e4d22b903a7fb1f` (candidate `8b26eb077acff680f899686fd46aa0d3bfdb5ba5`) merged onto `main` | #77-#79 + consolidation PR | Zero-conflict merge preserving all v0.1 docs/evidence and full `0.2.0-rc.5` runtime/Desktop/packaging capabilities; `0.2.0-rc.4` live test findings vs `0.2.0-rc.5` CI/isolated-upgrade scope explicitly separated; live workstation activation and Tx-2 remain pending | CI Gate PASS and merge to protected `main`, then begin v0.2-B Windows resource control |
+| D1 cross-controller Runner handoff | SUPERSEDED | preserved branch `feat/lrm-d1-runner-handoff` (`75ab429`) | #72 (deferred) | Deferred independent work (`src/runner_handoff.rs`); intentionally excluded from `0.2.0-rc.5` and main consolidation | Future explicit re-scoping against `main` |
+| v0.2-B Windows native resource control | TODO | N/A | N/A | Job Objects, CPU rate control, process priority, EcoQoS, and memory monitoring for owned user-session Runner process trees | Main-line consolidation merged into `main` |
 | G01-G10 + G06R + G10R | ACCEPTED | historical accepted main | #1-#13 | frozen domain/runtime/product foundation | none |
 | Windows no-tasklist hotfix | ACCEPTED | `b6dfdf92dae4e9ba20a2a4abc4e6ee26a356ab1b` | #18 | native ToolHelp process snapshot; console-flash regression closed | none |
 | Roadmap v2 | SUPERSEDED | `2621548d685fde4a9910b675192de39ee791649f` | #19 | retained historical reset; Roadmap v3 governs remaining execution | Roadmap v3 |
@@ -66,10 +69,10 @@ Evidence-scope flags are not top-level result dispositions:
 | G14 update + rollback | ACCEPTED | `4ec66407486c78e0278c470ee6808850a7e01d78` | #33 | staged update, active-job deferral, second payload-digest binding, activation rollback, and recovered provenance source accepted | integrated G15R sandbox proof |
 | G15 packaging + doctor | ACCEPTED | `4ec66407486c78e0278c470ee6808850a7e01d78` | #33 | explicit-input package uses one verified byte stream for contents and SHA-256, exact full commit provenance, bounded archive safety, and isolated doctor source | integrated G15R sandbox proof |
 | G15R integrated pre-H2 RC | PASS | authoritative `fdd9fe6b90a4d1f79e6100c0646eb705c5f264ab` | #49 BOM fix on main; hosted Immutable RC `42452639359`; ledger PR for this row | hosted archive/operator SHA-256 verified; package verify/extract PASS; g15r-rc-smoke PASS on hosted extract; package/update/rollback/uninstall lib evidence PASS; BOM ancestor + `.runner` BOM fixture PASS; Cursor self-review only — not an independent security acceptance | H2 Owner Gate with new authorization token |
-| H2/G16-A real cutover | WAITING_FOR_OWNER | fresh G15R RC `fdd9fe6b90a4d1f79e6100c0646eb705c5f264ab` | N/A | prior attempt FAIL_POST_MUTATION with RESTORE PASS; production not mutated in this requalification | Owner approval of exact H2 cutover/rollback plan |
-| H2/G16-B sustained dogfood | TODO | N/A | N/A | minimum 24h ordinary-use window | successful cutover |
-| G17 RC closeout | TODO | N/A | N/A | exact candidate/evidence/docs/release closeout | sustained dogfood PASS |
-| H3/G18 v0.1.0 release | TODO | N/A | N/A | stable publication requires Owner authorization | G17 PASS |
+| H2/G16-A real cutover | SUPERSEDED | historical G15R RC `fdd9fe6b90a4d1f79e6100c0646eb705c5f264ab` | N/A | prior attempt FAIL_POST_MUTATION with RESTORE PASS; standalone v0.1 release superseded by LRM main consolidation | none |
+| H2/G16-B sustained dogfood | SUPERSEDED | N/A | N/A | superseded by LRM `0.2.0` live qualification & dogfood | LRM RC live activation & Tx-2 |
+| G17 RC closeout | SUPERSEDED | N/A | N/A | superseded by LRM `0.2.0` release closeout | LRM RC live qualification |
+| H3/G18 v0.1.0 release | SUPERSEDED | N/A | N/A | standalone `v0.1.0` publication retired; next public release target is `v0.2.0` line | Owner release authorization |
 
 ## Current public repository baseline
 
@@ -169,8 +172,18 @@ RELEASE_SECURITY_DEBT_BLOCKING=0
 H2_CUTOVER=WAITING_FOR_OWNER
 H2_RESTORE=PASS_PRIOR_ATTEMPT
 H2_RUNTIME_METADATA_BOM_DEFECT=FIXED_ON_MAIN_PR49
-H2_CUTOVER_AUTHORIZATION=REQUIRED_NEW_TOKEN
+H2_CUTOVER_AUTHORIZATION=SUPERSEDED_BY_LRM_CONSOLIDATION
 H2_CUTOVER_AUTHORIZED=false
+MAIN_CONSOLIDATION_LINE=LRM_0_2_0_RC5
+LRM_RC4_QUALIFICATION_SCOPE=LIVE_TESTED_DEFECTS_FIXED_IN_RC5
+LRM_RC5_SOURCE_COMMIT=8b26eb077acff680f899686fd46aa0d3bfdb5ba5
+LRM_RC5_MERGE_COMMIT=6c12b1eb577a3f14c50bdeed4e4d22b903a7fb1f
+LRM_RC5_CI_GATE=PASS
+LRM_RC5_ISOLATED_UPGRADE_ROLLBACK=PASS
+LRM_RC5_LIVE_ACTIVATION=PENDING
+LRM_RC5_LIVE_TX2=PENDING
+D1_CROSS_CONTROLLER_HANDOFF=DEFERRED
+PUBLIC_PRE_RELEASE=v0.2.0-rc.2
 ```
 
 Unknown identity, selector ownership, routing, workflow, credential, local

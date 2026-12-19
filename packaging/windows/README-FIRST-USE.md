@@ -59,9 +59,11 @@ The preview binaries in `0.2.0-rc.5` are **not code-signed**. Windows Defender S
 
 Close RunnerMesh Desktop from its tray menu, then run `Uninstall.cmd` (or `Uninstall.cmd "<install-root>"`). It requests a graceful Agent drain/exit (never force-killing Workers), removes only owned Startup entries, `desktop-tray.enabled`, and ledger-owned runtime slots, and preserves unrelated user files.
 
-### Known preview scope boundaries
+### Known preview scope & qualification status
 
-- Preview release for technical users; no automatic updater, no MSI/NSIS installer, no offline WebView2 bundling, no cross-controller Runner handoff, and no CPU/RAM enforcement limits.
+- **Implemented & CI-verified (`0.2.0-rc.5`)**: Paired Agent + Desktop + CLI package, single-tray ownership, isolated mixed-identity Runner observation, honest multi-runner drain, Windows UTF-16LE credential compatibility, and isolated upgrade/rollback.
+- **Not yet live-verified**: Live workstation activation and live Tx-2 admission closeout for `0.2.0-rc.5` remain pending Owner execution (`0.2.0-rc.4` live tests surfaced the observation/credential defects addressed in `0.2.0-rc.5`).
+- **Deferred / Planned**: No automatic updater, no MSI/NSIS installer, no offline WebView2 bundling, no cross-controller Runner handoff (D1 deferred), and Windows native CPU/RAM resource control is scheduled for the next milestone (`v0.2-B`).
 
 ---
 
@@ -131,9 +133,11 @@ Close RunnerMesh Desktop from its tray menu, then run `Uninstall.cmd` (or `Unins
 
 请先在托盘菜单中退出 RunnerMesh Desktop，然后运行 `Uninstall.cmd`（或 `Uninstall.cmd "<install-root>"`）。脚本会请求 Agent 平滑排空退出（绝不强杀 Worker），仅移除受控开机启动项、`desktop-tray.enabled` 和台账记录的运行时文件，并保留无关用户文件。
 
-### 预览版范围边界
+### 预览版范围边界与验证状态
 
-- 本版本为面向技术用户的预览版；不包含自动更新器、MSI/NSIS 安装包、离线 WebView2 捆绑、跨控制器交接（D1 延后）以及 CPU/RAM 硬性限额。
+- **已实现并经 CI / 隔离验证（`0.2.0-rc.5`）**：配对 Agent + Desktop + CLI 安装包、单托盘接管、混合身份单 Runner 隔离观测、诚实多 Runner 排空、Windows UTF-16LE 凭据兼容，以及隔离升级/回滚验证。
+- **尚未完成实机闭环**：`0.2.0-rc.5` 尚未完成真实工作站激活与实机 Tx-2 准入闭环（此前 `0.2.0-rc.4` 实机验证暴露的观测与凭据缺陷已在 `0.2.0-rc.5` 源码中修复）。
+- **延期 / 计划中**：暂不包含自动更新器、MSI/NSIS 安装包、离线 WebView2 捆绑、跨控制器交接（D1 延后）；Windows 原生 CPU/内存资源控制为下一阶段（`v0.2-B`）开发目标。
 
 ### 受管准入（预览）
 

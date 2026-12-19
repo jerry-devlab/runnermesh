@@ -4,23 +4,33 @@
 
 [English](README.md) · 简体中文
 
-[下载 Windows 预发布版](https://github.com/jerry-devlab/runnermesh/releases/tag/v0.2.0-rc.2) · [快速开始](#快速开始) · [产品路线图](docs/roadmap.md) · [MIT 许可证](LICENSE)
+[预发布下载](https://github.com/jerry-devlab/runnermesh/releases/tag/v0.2.0-rc.2) · [快速开始](#快速开始) · [产品路线图](docs/roadmap.md) · [执行台账](goals/RM-V0_1-EXECUTION-STATUS.md) · [MIT 许可证](LICENSE)
 
-RunnerMesh 管理官方 GitHub Actions 自托管 Runner 何时可以接收任务。Windows Agent 负责策略，系统托盘和 CLI 通过本地命名管道读取状态、发送请求。GitHub Actions 继续负责调度任务、保存日志和产物。
+RunnerMesh 管理 Windows 工作站上官方 GitHub Actions 自托管 Runner 何时可以接收任务。本地 Windows Agent 是唯一策略与准入权威；桌面端（Desktop）、系统托盘和 CLI 通过本地命名管道读取 `AgentSnapshot` 并发送类型化命令。GitHub Actions 继续负责任务调度、日志和产物存储。
 
-## 当前可用版本
+## 当前状态（已整合至单一 `main` 主线）
 
-| 轨道 | 可用状态 |
-| --- | --- |
-| Local Runner Manager（LRM） | [v0.2.0-rc.2](https://github.com/jerry-devlab/runnermesh/releases/tag/v0.2.0-rc.2) 是 Windows x64 预发布版，提供 ZIP、同源安装助手及 SHA-256 校验清单。可以管理多个已登记的本地 Runner，各实例按独立作用域控制。 |
-| v0.1 单工作站基线 | 候选包仍在现场验收阶段。稳定版将在授权切换、日常使用观察与发布收口后交付。参见 [v0.1 发布规程](docs/v0.1-release-operations.md)。 |
+RunnerMesh 已结束历史双轨开发，将 Local Runner Manager（LRM）产品线整合至 `main` 作为后续唯一产品主线。独立的 `v0.1` 发行路线已退役，同时完整保留 v0.1 安全契约（`runnermesh-admit`、两阶段撤回、不强杀活跃 Worker、不可变版本槽安装）及历史 H1 实机准入证据。
+
+| 能力 / 版本 | 状态 | 说明 |
+| --- | --- | --- |
+| Agent 核心、CLI、命名管道 IPC、活动探针与保守 Auto Lite | **已实现并经 CI 测试** | 完整保留的 v0.1 基础契约及 H1 实机准入验证证据 |
+| Local Runner Manager（LRM）多 Runner 发现、注册表、单实例隔离观测与受管准入（`main` 当前 `0.2.0-rc.5` 基线） | **已实现并经 CI 测试** | 包含混合身份隔离观测、诚实多 Runner 排空与 Windows UTF-16LE 凭据兼容；真实工作站激活与 `rc.5` 实机准入闭环（Tx-2）**待实机验证** |
+| 配对 Windows Desktop（Svelte + Tauri）与单托盘打包体系（`0.2.0-rc.5`） | **已实现并经 CI 测试** | 提供 `runnermesh-package.exe` 与 `Install.cmd` / `Uninstall.cmd` / `Launch-Desktop.cmd`；已完成隔离升级/回滚验证；真实工作站激活**待实机验证** |
+| 公开 GitHub 预发布版（`v0.2.0-rc.2`） | **已公开发布预发布版** | 历史 LRM 预发布版（不含桌面端）；源码层面已被 `main` 上的 `0.2.0-rc.5` 替代 |
+| 跨控制器 Runner 交接（D1） | **已延期** | 保留在分支 `feat/lrm-d1-runner-handoff` 供后续重新评估，不包含在 `0.2.0-rc.5` 中 |
+| Windows 原生资源控制（v0.2-B：Job Objects、CPU 限额、优先级、EcoQoS、内存监测） | **计划开发（下一里程碑）** | 将直接在整合后的 `main` 主线上实现 |
+| 增强自动策略（v0.3）、分布式 Mesh（v0.4+）、Linux 后端（v0.8） | **计划开发** | 参见[产品路线图](docs/roadmap.md) |
 
 ## 快速开始
 
-请在 Windows x64 工作站上使用准备运行 Agent 的交互式用户账户。运行 CI 任务还需要官方 GitHub Actions 自托管 Runner，并确保其执行账户可以运行 PowerShell 7（`pwsh`）。以下步骤适用于首次安装 LRM 预发布版。
+请在 Windows 10/11 x64 工作站的普通标准用户会话中使用（无需永久管理员权限），并提前配置好一个或多个官方 GitHub Actions 自托管 Runner。
 
-1. 从同一个[预发布页面](https://github.com/jerry-devlab/runnermesh/releases/tag/v0.2.0-rc.2)下载 `runnermesh-0.2.0-rc.2-windows-x64.zip`、`runnermesh-package.exe` 和 `SHA256SUMS`。
-2. 在下载目录打开 PowerShell。运行安装助手前先校验两个文件，再验证压缩包及其构建来源。
+- **从 `main`（`0.2.0-rc.5` 配对桌面预览版）安装/升级**：参见 [`packaging/windows/README-FIRST-USE.md`](packaging/windows/README-FIRST-USE.md)，了解配对 Agent + Desktop + CLI 包结构、`Install.cmd` / `Uninstall.cmd` / `Launch-Desktop.cmd`、WebView2 前置条件及安全回滚流程。
+- **使用当前公开 GitHub 预发布版（`v0.2.0-rc.2`，仅 Agent + 托盘 + CLI）**：
+
+1. 从 [v0.2.0-rc.2 预发布页面](https://github.com/jerry-devlab/runnermesh/releases/tag/v0.2.0-rc.2)下载 `runnermesh-0.2.0-rc.2-windows-x64.zip`、`runnermesh-package.exe` 和 `SHA256SUMS`。
+2. 在 PowerShell 中校验两个文件的 `SHA256SUMS` 并验证压缩包：
 
 ```powershell
 $zipName = 'runnermesh-0.2.0-rc.2-windows-x64.zip'
@@ -41,7 +51,7 @@ $helper = (Resolve-Path -LiteralPath $helperName).Path
 if ($LASTEXITCODE -ne 0) { throw 'Package verification failed' }
 ```
 
-3. 在同一个 PowerShell 会话中为当前用户安装、开启登录自启，并首次启动已安装的 Agent。如果已有安装，请先查看[激活与恢复说明](docs/windows-workstation.md#autostart-and-recovery)。
+3. 安装到 `%LOCALAPPDATA%\RunnerMesh`，启用当前用户登录自启并启动 Agent。如已有旧版安装，请先阅读[激活与恢复说明](docs/windows-workstation.md#autostart-and-recovery)。
 
 ```powershell
 $root = Join-Path $env:LOCALAPPDATA 'RunnerMesh'
@@ -54,23 +64,23 @@ if ($LASTEXITCODE -ne 0) { throw 'Autostart setup failed' }
 Start-Process -FilePath (Join-Path $root 'bin\runnermesh-agent.exe')
 ```
 
-4. 托盘图标出现后，用已安装的 CLI 核对运行版本。预期版本为 `0.2.0-rc.2`，构建提交为 `2593e25c8c9c624eade5a70324d79d0d47f6f1b2`。
+4. 使用已安装的 CLI 核对运行状态：
 
 ```powershell
 $cli = Join-Path $root 'versions\0.2.0-rc.2\runnermesh.exe'
 & $cli status --json
 ```
 
-安装完成后会启动 Agent 和托盘。只有另外配置并授权 Runner 后，Agent 才能控制该实例。有关运行方式，参见 [Windows 工作站指南](docs/windows-workstation.md) 和 [GitHub 集成指南](docs/github-integration.md)。卸载时，通过已校验的安装助手请求 `stop-after-drain`，等待 Agent 退出，再运行助手的 `uninstall <install-root>` 移除其拥有的安装。
+控制 Runner 需要额外配置并授权对应实例。切勿在配置文件或 UI 中直接粘贴 PAT；受管准入仅保存 Windows 凭据管理器中的不透明凭据键名。参见 [Windows 工作站指南](docs/windows-workstation.md) 和 [GitHub 集成指南](docs/github-integration.md)。
 
 ## RunnerMesh 如何工作
 
-- **使用者优先。** 前台工作优先。手动策略优先于自动感知，Zen 可让工作站专供当前用户。安全证据不确定时暂停接纳新的 CI 任务。
-- **排空后退出。** 撤回新任务容量时让正在运行的任务自然完成。只有选择器已撤回且没有相应的活动 Worker 时，才报告 `DRAINED`。`THROTTLED` 等受限状态留给后续资源控制。
-- **沿用 GitHub Actions。** 工作流继续用原生写法。队列、任务分配、官方 Runner 协议、日志、检查结果和产物均由 GitHub 管理。
-- **本地且限定权限。** 每个用户配置由一个 Agent 控制，每个执行身份独立拥有自己的活动工作目录。官方 Runner 主动向外连接。常驻工作站用于明确受信任的任务，公开或不受信任的贡献可使用 GitHub 托管 CI。
+- **使用者优先。** 前台工作优先。手动策略优先于自动感知，Zen 提供人工专属覆盖。安全证据不确定时暂停接纳新的 CI 任务。
+- **排空后退出。** 撤回新任务容量时让正在运行的任务自然完成。只有选择器已撤回且没有精确绑定的活跃 Worker 时才报告 `DRAINED`，绝不强杀活跃 `Runner.Worker`。
+- **沿用 GitHub Actions。** 工作流保持原生写法，队列、任务分配、官方 Runner 协议、日志、检查和产物均由 GitHub 管理。
+- **本地且限定权限。** 每个用户配置由一个 Agent 控制，每个执行身份独立拥有自己的活动工作目录。普通用户会话无法安全修改的跨身份 Windows Service Runner 会失败关闭或降级为仅监测。
 
-要使用 RunnerMesh 管理的算力，请在常规自托管平台标签之外加上保留选择器。
+要使用 RunnerMesh 管理的算力，请在常规自托管平台标签之外加上保留选择器：
 
 ```yaml
 runs-on:
@@ -80,15 +90,23 @@ runs-on:
   - runnermesh-admit
 ```
 
-RunnerMesh 只在已绑定的确切 Runner 上添加或移除 `runnermesh-admit`。撤回准入适用于请求该选择器的任务。参见[架构说明](docs/architecture.md)、[GitHub 集成指南](docs/github-integration.md)和[威胁模型](docs/threat-model.md)。
+RunnerMesh 只在已绑定的确切 Runner 上添加或移除 `runnermesh-admit`。参见[架构说明](docs/architecture.md)、[GitHub 集成指南](docs/github-integration.md)和[威胁模型](docs/threat-model.md)。
 
 ## 开发与路线图
 
-[产品路线图](docs/roadmap.md)说明各版本的范围。[v0.1 执行台账](goals/RM-V0_1-EXECUTION-STATUS.md)记录稳定版基线的进展。
+[产品路线图](docs/roadmap.md)说明后续版本规划（下一步为 `main` 上的 v0.2-B Windows 原生资源控制）。[执行台账](goals/RM-V0_1-EXECUTION-STATUS.md)记录历史 v0.1 证据与主线整合后的资格状态。
 
 ```powershell
 cargo check
 cargo test
+```
+
+构建 Windows Desktop 前端（`desktop/`）：
+
+```powershell
+Set-Location desktop
+npm ci
+npm run build
 ```
 
 公开贡献通过 GitHub 托管 CI 验证。开发流程见 [CONTRIBUTING.md](CONTRIBUTING.md)。
