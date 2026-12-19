@@ -19,7 +19,7 @@ RunnerMesh 已结束历史双轨开发，将 Local Runner Manager（LRM）产品
 | 配对 Windows Desktop（Svelte + Tauri）与单托盘打包体系（`0.2.0-rc.5`） | **已实现并经 CI 测试** | 提供 `runnermesh-package.exe` 与 `Install.cmd` / `Uninstall.cmd` / `Launch-Desktop.cmd`；已完成隔离升级/回滚验证；真实工作站激活**待实机验证** |
 | 公开 GitHub 预发布版（`v0.2.0-rc.2`） | **已公开发布预发布版** | 历史 LRM 预发布版（不含桌面端）；源码层面已被 `main` 上的 `0.2.0-rc.5` 替代 |
 | 跨控制器 Runner 交接（D1） | **已延期** | 保留在分支 `feat/lrm-d1-runner-handoff` 供后续重新评估，不包含在 `0.2.0-rc.5` 中 |
-| Windows 原生资源控制（v0.2-B：Job Objects、CPU 限额、优先级、EcoQoS、内存监测 — `main` 当前 `0.2.0-rc.6` 候选） | **已实现并经隔离实测验证** | 已完成 CPU 硬限额实测、模式切换、限额解除恢复、子进程继承、嵌套 Job、PID 复用拒绝、Agent 重启存活与桌面端资源策略页面；真实工作站与实机 Runner 日常观察**待实机验证** |
+| Windows 原生资源控制（v0.2-B：Job Objects、CPU 限额、优先级、EcoQoS、内存监测 — `main` 当前 `0.2.0-rc.7` 候选，在 `0.2.0-rc.6` 基础上完成收口加固） | **已实现并经隔离实测验证** | 已完成 CPU 硬限额实测、模式切换、限额解除恢复、默认仅观察与关闭后不持续写入、子进程失败诚实降级、子进程继承、嵌套 Job、PID 复用拒绝、Agent 重启存活与桌面端资源策略页面；真实工作站与实机 Runner 日常观察**待实机验证** |
 | 增强自动策略（v0.3）、分布式 Mesh（v0.4+）、Linux 后端（v0.8） | **计划开发** | 参见[产品路线图](docs/roadmap.md) |
 
 ## 快速开始

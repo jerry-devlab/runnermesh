@@ -130,7 +130,9 @@ pub struct ResourcePolicyConfig {
 impl Default for ResourcePolicyConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
+            // Default to observe-only on fresh installs and legacy config upgrades;
+            // active Windows resource throttling requires explicit user opt-in.
+            enabled: false,
             idle: ModeResourcePolicy::unrestricted(),
             force_ci: ModeResourcePolicy::unrestricted(),
             // Recommended foreground-friendly configurable starting presets (never rigid contracts;
@@ -441,6 +443,8 @@ pub struct WindowsResourceController {
     last_statuses: BTreeMap<String, RunnerResourceControlStatus>,
     #[cfg(windows)]
     bindings: BTreeMap<String, windows_impl::TrackedJobBinding>,
+    #[cfg(windows)]
+    mutations: BTreeMap<String, windows_impl::TrackedMutationState>,
 }
 
 impl WindowsResourceController {
@@ -717,22 +721,33 @@ impl WindowsResourceController {
         )
     }
 
-    /// Releases resource limits on one tracked target and closes its Job handle without
-    /// terminating any running process.
+    /// Releases resource limits on one tracked target, restoring only attributes mutated
+    /// by this controller (including degraded non-Job targets) and closing any Job handle
+    /// without terminating any running process.
     pub fn release_target(&mut self, target_key: &str) {
         #[cfg(windows)]
-        if let Some(binding) = self.bindings.remove(target_key) {
-            windows_impl::release_binding_cleanly(&binding);
+        {
+            let binding = self.bindings.remove(target_key);
+            let mutation = self.mutations.remove(target_key);
+            if let Some(binding) = binding {
+                windows_impl::release_job_binding_cleanly(&binding);
+            }
+            if let Some(mutation) = mutation {
+                windows_impl::restore_mutated_processes_cleanly(&mutation);
+            }
         }
         #[cfg(not(windows))]
         let _ = target_key;
     }
 
-    /// Releases all tracked Job Object handles cleanly without terminating any process.
+    /// Releases all tracked Job Object handles and controller-mutated attributes cleanly
+    /// without terminating any process.
     pub fn release_all(&mut self) {
         #[cfg(windows)]
         {
-            let keys: Vec<String> = self.bindings.keys().cloned().collect();
+            let mut keys: std::collections::BTreeSet<String> =
+                self.bindings.keys().cloned().collect();
+            keys.extend(self.mutations.keys().cloned());
             for key in keys {
                 self.release_target(&key);
             }
@@ -753,25 +768,114 @@ impl WindowsResourceController {
         controller_enabled: bool,
         now_unix_ms: u64,
     ) -> RunnerResourceControlStatus {
-        let effective_target = if controller_enabled {
-            policy.clone()
-        } else {
-            ModeResourcePolicy::unrestricted()
-        };
-
-        // Drop stale binding if PID or creation time changed (e.g. Worker exited & restarted or PID reused).
-        if let Some(existing) = self.bindings.get(target_key) {
-            if existing.root_pid != root_pid
+        // Drop stale binding / mutation records if root PID or creation time changed
+        // (e.g. Worker exited & restarted or PID reused).
+        let stale_binding = self.bindings.get(target_key).is_some_and(|existing| {
+            existing.root_pid != root_pid
                 || existing.creation_time_us != expected_creation_time_us
                 || !windows_impl::is_process_still_same_and_alive(
                     existing.root_pid,
                     existing.creation_time_us,
                 )
-            {
-                let old = self.bindings.remove(target_key).unwrap();
-                windows_impl::release_binding_cleanly(&old);
-            }
+        });
+        let stale_mutation = self.mutations.get(target_key).is_some_and(|existing| {
+            existing.root_pid != root_pid
+                || existing.root_creation_time_us != expected_creation_time_us
+                || !windows_impl::is_process_still_same_and_alive(
+                    existing.root_pid,
+                    existing.root_creation_time_us,
+                )
+        });
+        if stale_binding || stale_mutation {
+            self.release_target(target_key);
         }
+
+        // When the master controller toggle is disabled:
+        // 1) Release any prior Job Object or controller-mutated attributes (including degraded
+        //    non-Job targets) once, restoring ONLY attributes this controller previously changed.
+        // 2) Remain strictly read-only thereafter — never request write rights or write priority/EcoQoS.
+        if !controller_enabled {
+            self.release_target(target_key);
+            let read_handle =
+                match windows_impl::open_verified_read_only(root_pid, expected_creation_time_us) {
+                    Ok(handle) => Some(handle),
+                    Err(windows_impl::OpenProcessFailure::PidReuse) => {
+                        return RunnerResourceControlStatus {
+                            local_runner_key: target_key.to_owned(),
+                            backend_kind: backend_kind.to_owned(),
+                            target_profile: profile,
+                            target_policy: policy.clone(),
+                            effective_state: ResourceEnforcementState::Refused,
+                            effective_cpu_max_percent: None,
+                            effective_priority_class: None,
+                            effective_eco_qos: None,
+                            job_object_attached: false,
+                            tracked_worker_pid: Some(root_pid),
+                            tracked_process_count: 0,
+                            memory_working_set_bytes: None,
+                            memory_peak_working_set_bytes: None,
+                            memory_soft_budget_mib: policy.memory_soft_budget_mib,
+                            memory_soft_budget_exceeded: None,
+                            reason_code: Some(static_reason("resource-pid-reuse-detected")),
+                            last_verified_unix_ms: now_unix_ms,
+                        };
+                    }
+                    Err(windows_impl::OpenProcessFailure::Exited) => {
+                        return RunnerResourceControlStatus {
+                            local_runner_key: target_key.to_owned(),
+                            backend_kind: backend_kind.to_owned(),
+                            target_profile: profile,
+                            target_policy: policy.clone(),
+                            effective_state: ResourceEnforcementState::IdleNoWorker,
+                            effective_cpu_max_percent: None,
+                            effective_priority_class: None,
+                            effective_eco_qos: None,
+                            job_object_attached: false,
+                            tracked_worker_pid: None,
+                            tracked_process_count: 0,
+                            memory_working_set_bytes: None,
+                            memory_peak_working_set_bytes: None,
+                            memory_soft_budget_mib: policy.memory_soft_budget_mib,
+                            memory_soft_budget_exceeded: None,
+                            reason_code: Some(static_reason("resource-worker-exited")),
+                            last_verified_unix_ms: now_unix_ms,
+                        };
+                    }
+                    Err(windows_impl::OpenProcessFailure::AccessDenied) => None,
+                };
+            let mut pids = Vec::with_capacity(1 + descendants.len());
+            pids.push(root_pid);
+            pids.extend(descendants.iter().map(|(pid, _)| *pid));
+            let (mem_ws, mem_peak) = windows_impl::sum_tree_memory_bytes(&pids);
+            return RunnerResourceControlStatus {
+                local_runner_key: target_key.to_owned(),
+                backend_kind: backend_kind.to_owned(),
+                target_profile: profile,
+                target_policy: policy.clone(),
+                effective_state: ResourceEnforcementState::Disabled,
+                effective_cpu_max_percent: None,
+                effective_priority_class: read_handle
+                    .as_ref()
+                    .and_then(|h| windows_impl::query_priority_class(h.raw())),
+                effective_eco_qos: read_handle
+                    .as_ref()
+                    .and_then(|h| windows_impl::query_eco_qos(h.raw())),
+                job_object_attached: false,
+                tracked_worker_pid: Some(root_pid),
+                tracked_process_count: pids.len() as u32,
+                memory_working_set_bytes: mem_ws,
+                memory_peak_working_set_bytes: mem_peak,
+                memory_soft_budget_mib: policy.memory_soft_budget_mib,
+                memory_soft_budget_exceeded: match (mem_ws, policy.memory_soft_budget_mib) {
+                    (Some(bytes), Some(mib)) => Some(bytes > mib.saturating_mul(1024 * 1024)),
+                    _ => None,
+                },
+                reason_code: Some(static_reason("resource-control-disabled")),
+                last_verified_unix_ms: now_unix_ms,
+            };
+        }
+
+        let effective_target = policy.clone();
 
         // Open root process and strictly verify creation_time_us to prevent PID-reuse races.
         let opened = match windows_impl::open_verified_process(root_pid, expected_creation_time_us)
@@ -844,64 +948,10 @@ impl WindowsResourceController {
             }
         };
 
-        // When the master controller toggle is disabled, cleanly release any held Job Object
-        // (restoring Normal priority / EcoQoS off) and verify readback.
-        if !controller_enabled {
-            self.release_target(target_key);
-            if opened.can_set_info {
-                let _ = windows_impl::apply_priority_class(
-                    opened.handle.raw(),
-                    ResourcePriorityClass::Normal,
-                );
-                if windows_impl::query_eco_qos(opened.handle.raw()) == Some(true) {
-                    let _ = windows_impl::apply_eco_qos(opened.handle.raw(), false);
-                }
-                for &(child_pid, child_ct) in descendants {
-                    if let Ok(child_open) = windows_impl::open_verified_process(child_pid, child_ct)
-                    {
-                        if child_open.can_set_info {
-                            let _ = windows_impl::apply_priority_class(
-                                child_open.handle.raw(),
-                                ResourcePriorityClass::Normal,
-                            );
-                            if windows_impl::query_eco_qos(child_open.handle.raw()) == Some(true) {
-                                let _ = windows_impl::apply_eco_qos(child_open.handle.raw(), false);
-                            }
-                        }
-                    }
-                }
-            }
-            let mut pids = Vec::with_capacity(1 + descendants.len());
-            pids.push(root_pid);
-            pids.extend(descendants.iter().map(|(pid, _)| *pid));
-            let (mem_ws, mem_peak) = windows_impl::sum_tree_memory_bytes(&pids);
-            return RunnerResourceControlStatus {
-                local_runner_key: target_key.to_owned(),
-                backend_kind: backend_kind.to_owned(),
-                target_profile: profile,
-                target_policy: policy.clone(),
-                effective_state: ResourceEnforcementState::Disabled,
-                effective_cpu_max_percent: None,
-                effective_priority_class: windows_impl::query_priority_class(opened.handle.raw()),
-                effective_eco_qos: windows_impl::query_eco_qos(opened.handle.raw()),
-                job_object_attached: false,
-                tracked_worker_pid: Some(root_pid),
-                tracked_process_count: pids.len() as u32,
-                memory_working_set_bytes: mem_ws,
-                memory_peak_working_set_bytes: mem_peak,
-                memory_soft_budget_mib: policy.memory_soft_budget_mib,
-                memory_soft_budget_exceeded: match (mem_ws, policy.memory_soft_budget_mib) {
-                    (Some(bytes), Some(mib)) => Some(bytes > mib.saturating_mul(1024 * 1024)),
-                    _ => None,
-                },
-                reason_code: Some(static_reason("resource-control-disabled")),
-                last_verified_unix_ms: now_unix_ms,
-            };
-        }
-
         // Attach or reuse Job Object if we have job-assignment rights and either want a CPU cap
         // or already hold a Job binding that needs updating/clearing.
         let mut job_assign_denied = false;
+        let mut child_job_assign_failed = false;
         let mut cpu_rate_failed = false;
         let wants_cpu_cap = effective_target.normalized_cpu_cap().is_some();
 
@@ -918,25 +968,42 @@ impl WindowsResourceController {
                             },
                         );
                     }
-                    Err(windows_impl::JobAssignError::AccessDenied) => {
-                        job_assign_denied = true;
-                    }
-                    Err(windows_impl::JobAssignError::Failed) => {
+                    Err(windows_impl::JobAssignError::AccessDenied)
+                    | Err(windows_impl::JobAssignError::Failed) => {
                         job_assign_denied = true;
                     }
                 }
             }
             // Also attach any verified already-running descendants into the Job Object (idempotent).
+            // Never ignore live child attachment failures when a CPU cap is active.
             if let Some(binding) = self.bindings.get(target_key) {
                 for &(child_pid, child_ct) in descendants {
-                    if let Ok(child_open) = windows_impl::open_verified_process(child_pid, child_ct)
-                    {
-                        if child_open.can_assign_job {
-                            let _ = windows_impl::assign_process_if_not_in_job(
-                                binding.job.raw(),
+                    match windows_impl::open_verified_process(child_pid, child_ct) {
+                        Ok(child_open) => {
+                            if child_open.can_assign_job {
+                                if windows_impl::assign_process_if_not_in_job(
+                                    binding.job.raw(),
+                                    child_open.handle.raw(),
+                                )
+                                .is_err()
+                                    && windows_impl::is_process_still_same_and_alive(
+                                        child_pid, child_ct,
+                                    )
+                                {
+                                    child_job_assign_failed = true;
+                                }
+                            } else if !windows_impl::is_process_in_job(
                                 child_open.handle.raw(),
-                            );
+                                binding.job.raw(),
+                            ) {
+                                child_job_assign_failed = true;
+                            }
                         }
+                        Err(windows_impl::OpenProcessFailure::AccessDenied) => {
+                            child_job_assign_failed = true;
+                        }
+                        Err(windows_impl::OpenProcessFailure::Exited)
+                        | Err(windows_impl::OpenProcessFailure::PidReuse) => {}
                     }
                 }
             }
@@ -962,70 +1029,91 @@ impl WindowsResourceController {
         };
 
         // Apply priority class & EcoQoS to root, verified ToolHelp descendants, and any
-        // orphaned Job-member grandchildren (verified via IsProcessInJob), then read back root.
-        let mut priority_failed = false;
-        let mut eco_qos_failed = false;
-        let prior_eco_qos = windows_impl::query_eco_qos(opened.handle.raw());
-        if opened.can_set_info {
-            if windows_impl::apply_priority_class(
-                opened.handle.raw(),
-                effective_target.priority_class,
-            )
-            .is_err()
-            {
-                priority_failed = true;
+        // orphaned Job-member grandchildren (verified via IsProcessInJob), tracking only
+        // attributes this controller actually mutates so degraded/non-Job paths restore cleanly.
+        let mut mutation_state = self.mutations.remove(target_key).unwrap_or_else(|| {
+            windows_impl::TrackedMutationState {
+                root_pid,
+                root_creation_time_us: expected_creation_time_us,
+                processes: BTreeMap::new(),
             }
-            if (effective_target.eco_qos || prior_eco_qos == Some(true))
-                && windows_impl::apply_eco_qos(opened.handle.raw(), effective_target.eco_qos)
-                    .is_err()
-            {
-                eco_qos_failed = true;
-            }
-            let mut applied_pids = std::collections::HashSet::new();
-            applied_pids.insert(root_pid);
-            for &(child_pid, child_ct) in descendants {
-                if applied_pids.insert(child_pid) {
-                    if let Ok(child_open) = windows_impl::open_verified_process(child_pid, child_ct)
-                    {
-                        if child_open.can_set_info {
-                            let _ = windows_impl::apply_priority_class(
-                                child_open.handle.raw(),
-                                effective_target.priority_class,
-                            );
-                            if effective_target.eco_qos
-                                || windows_impl::query_eco_qos(child_open.handle.raw())
-                                    == Some(true)
-                            {
-                                let _ = windows_impl::apply_eco_qos(
-                                    child_open.handle.raw(),
-                                    effective_target.eco_qos,
-                                );
-                            }
+        });
+
+        let root_attr = windows_impl::apply_and_verify_process_attributes(
+            root_pid,
+            expected_creation_time_us,
+            opened.handle.raw(),
+            opened.can_set_info,
+            effective_target.priority_class,
+            effective_target.eco_qos,
+            &mut mutation_state.processes,
+        );
+        let priority_failed = !root_attr.priority_ok;
+        let eco_qos_failed = !root_attr.eco_ok;
+        let mut child_attribute_failed = false;
+
+        let mut applied_pids = std::collections::HashSet::new();
+        applied_pids.insert(root_pid);
+        for &(child_pid, child_ct) in descendants {
+            if applied_pids.insert(child_pid) {
+                match windows_impl::open_verified_process(child_pid, child_ct) {
+                    Ok(child_open) => {
+                        let outcome = windows_impl::apply_and_verify_process_attributes(
+                            child_pid,
+                            child_ct,
+                            child_open.handle.raw(),
+                            child_open.can_set_info,
+                            effective_target.priority_class,
+                            effective_target.eco_qos,
+                            &mut mutation_state.processes,
+                        );
+                        if (!outcome.priority_ok || !outcome.eco_ok)
+                            && windows_impl::is_process_still_same_and_alive(child_pid, child_ct)
+                        {
+                            child_attribute_failed = true;
                         }
                     }
+                    Err(windows_impl::OpenProcessFailure::AccessDenied) => {
+                        if !effective_target.is_unrestricted()
+                            || mutation_state.processes.contains_key(&child_pid)
+                        {
+                            child_attribute_failed = true;
+                        }
+                    }
+                    Err(windows_impl::OpenProcessFailure::Exited)
+                    | Err(windows_impl::OpenProcessFailure::PidReuse) => {}
                 }
             }
-            if let Some(binding) = self.bindings.get(target_key) {
-                if let Ok(job_pids) = windows_impl::query_job_process_ids(binding.job.raw()) {
+        }
+        if let Some(binding) = self.bindings.get(target_key) {
+            match windows_impl::query_job_process_ids(binding.job.raw()) {
+                Ok(job_pids) => {
                     for job_pid in job_pids {
                         if applied_pids.insert(job_pid) {
-                            windows_impl::apply_priority_and_eco_to_job_member(
+                            match windows_impl::apply_priority_and_eco_to_job_member(
                                 binding.job.raw(),
                                 job_pid,
                                 effective_target.priority_class,
                                 effective_target.eco_qos,
-                            );
+                                &mut mutation_state.processes,
+                            ) {
+                                windows_impl::JobMemberApplyOutcome::Applied
+                                | windows_impl::JobMemberApplyOutcome::NotInJobOrExited => {}
+                                windows_impl::JobMemberApplyOutcome::Failed => {
+                                    child_attribute_failed = true;
+                                }
+                            }
                         }
                     }
                 }
+                Err(()) => {
+                    child_attribute_failed = true;
+                }
             }
-        } else {
-            if effective_target.priority_class != ResourcePriorityClass::Normal {
-                priority_failed = true;
-            }
-            if effective_target.eco_qos {
-                eco_qos_failed = true;
-            }
+        }
+
+        if !mutation_state.processes.is_empty() {
+            self.mutations.insert(target_key.to_owned(), mutation_state);
         }
 
         let effective_priority_class = windows_impl::query_priority_class(opened.handle.raw());
@@ -1056,85 +1144,41 @@ impl WindowsResourceController {
                 _ => None,
             };
 
-        // Determine truthful effective state & reason code from kernel readback.
-        let (effective_state, reason_code) = if effective_target.is_unrestricted() {
-            let cpu_clear = !cpu_rate_failed && effective_cpu_max_percent.is_none();
-            let prio_clear =
-                !priority_failed && effective_priority_class == Some(ResourcePriorityClass::Normal);
-            let eco_clear = !eco_qos_failed && effective_eco_qos != Some(true);
-            if cpu_clear && prio_clear && eco_clear {
-                (
-                    ResourceEnforcementState::Unrestricted,
-                    Some(static_reason("resource-policy-unrestricted")),
-                )
-            } else {
-                (
-                    ResourceEnforcementState::PartiallyEnforced,
-                    Some(static_reason("resource-partial-enforcement")),
-                )
+        let cpu_ok = match effective_target.normalized_cpu_cap() {
+            Some(expected) => {
+                !job_assign_denied
+                    && !cpu_rate_failed
+                    && effective_cpu_max_percent == Some(expected)
             }
-        } else {
-            let cpu_ok = match effective_target.normalized_cpu_cap() {
-                Some(expected) => {
-                    !job_assign_denied
-                        && !cpu_rate_failed
-                        && effective_cpu_max_percent == Some(expected)
-                }
-                None => !cpu_rate_failed && effective_cpu_max_percent.is_none(),
-            };
-            let priority_ok = !priority_failed
-                && effective_priority_class == Some(effective_target.priority_class);
-            let eco_ok = if effective_target.eco_qos {
-                !eco_qos_failed && effective_eco_qos == Some(true)
-            } else {
-                !eco_qos_failed && effective_eco_qos != Some(true)
-            };
-
-            if cpu_ok && priority_ok && eco_ok {
-                let reason = if memory_soft_budget_exceeded == Some(true) {
-                    "resource-enforced-memory-budget-exceeded"
-                } else {
-                    "resource-policy-enforced"
-                };
-                (
-                    ResourceEnforcementState::Enforced,
-                    Some(static_reason(reason)),
-                )
-            } else if !opened.can_set_info && !opened.can_assign_job {
-                (
-                    ResourceEnforcementState::ObserveOnly,
-                    Some(static_reason("resource-access-denied-observe-only")),
-                )
-            } else if job_assign_denied {
-                let any_enforced = (effective_target.priority_class
-                    != ResourcePriorityClass::Normal
-                    && priority_ok)
-                    || (effective_target.eco_qos && eco_ok);
-                (
-                    if any_enforced {
-                        ResourceEnforcementState::PartiallyEnforced
-                    } else {
-                        ResourceEnforcementState::ObserveOnly
-                    },
-                    Some(static_reason("resource-job-object-assign-denied")),
-                )
-            } else if cpu_rate_failed {
-                (
-                    ResourceEnforcementState::PartiallyEnforced,
-                    Some(static_reason("resource-cpu-rate-apply-failed")),
-                )
-            } else if eco_qos_failed {
-                (
-                    ResourceEnforcementState::PartiallyEnforced,
-                    Some(static_reason("resource-eco-qos-unsupported-or-denied")),
-                )
-            } else {
-                (
-                    ResourceEnforcementState::PartiallyEnforced,
-                    Some(static_reason("resource-partial-enforcement")),
-                )
-            }
+            None => !cpu_rate_failed && effective_cpu_max_percent.is_none(),
         };
+        let priority_ok =
+            !priority_failed && effective_priority_class == Some(effective_target.priority_class);
+        let eco_ok = if effective_target.eco_qos {
+            !eco_qos_failed && effective_eco_qos == Some(true)
+        } else {
+            !eco_qos_failed && effective_eco_qos != Some(true)
+        };
+
+        // Determine truthful effective state & reason code from kernel readback across the tree.
+        let (effective_state, reason_code) =
+            classify_enforcement_outcome(EnforcementOutcomeInputs {
+                unrestricted_target: effective_target.is_unrestricted(),
+                root_can_set_info: opened.can_set_info,
+                root_can_assign_job: opened.can_assign_job,
+                job_assign_denied,
+                cpu_rate_failed,
+                cpu_ok,
+                priority_ok,
+                eco_ok,
+                eco_qos_failed,
+                child_job_assign_failed: wants_cpu_cap && child_job_assign_failed,
+                child_attribute_failed,
+                memory_soft_budget_exceeded,
+                target_priority_non_normal: effective_target.priority_class
+                    != ResourcePriorityClass::Normal,
+                target_eco_qos: effective_target.eco_qos,
+            });
 
         RunnerResourceControlStatus {
             local_runner_key: target_key.to_owned(),
@@ -1152,10 +1196,120 @@ impl WindowsResourceController {
             memory_peak_working_set_bytes,
             memory_soft_budget_mib: policy.memory_soft_budget_mib,
             memory_soft_budget_exceeded,
-            reason_code,
+            reason_code: Some(reason_code),
             last_verified_unix_ms: now_unix_ms,
         }
     }
+}
+
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct EnforcementOutcomeInputs {
+    unrestricted_target: bool,
+    root_can_set_info: bool,
+    root_can_assign_job: bool,
+    job_assign_denied: bool,
+    cpu_rate_failed: bool,
+    cpu_ok: bool,
+    priority_ok: bool,
+    eco_ok: bool,
+    eco_qos_failed: bool,
+    child_job_assign_failed: bool,
+    child_attribute_failed: bool,
+    memory_soft_budget_exceeded: Option<bool>,
+    target_priority_non_normal: bool,
+    target_eco_qos: bool,
+}
+
+#[cfg(any(windows, test))]
+fn classify_enforcement_outcome(
+    inputs: EnforcementOutcomeInputs,
+) -> (ResourceEnforcementState, ReasonCode) {
+    if inputs.unrestricted_target {
+        if inputs.cpu_ok && inputs.priority_ok && inputs.eco_ok && !inputs.child_attribute_failed {
+            return (
+                ResourceEnforcementState::Unrestricted,
+                static_reason("resource-policy-unrestricted"),
+            );
+        }
+        if inputs.child_attribute_failed {
+            return (
+                ResourceEnforcementState::PartiallyEnforced,
+                static_reason("resource-child-attribute-apply-failed"),
+            );
+        }
+        return (
+            ResourceEnforcementState::PartiallyEnforced,
+            static_reason("resource-partial-enforcement"),
+        );
+    }
+
+    if inputs.cpu_ok
+        && inputs.priority_ok
+        && inputs.eco_ok
+        && !inputs.child_job_assign_failed
+        && !inputs.child_attribute_failed
+    {
+        let reason = if inputs.memory_soft_budget_exceeded == Some(true) {
+            "resource-enforced-memory-budget-exceeded"
+        } else {
+            "resource-policy-enforced"
+        };
+        return (ResourceEnforcementState::Enforced, static_reason(reason));
+    }
+
+    if !inputs.root_can_set_info && !inputs.root_can_assign_job {
+        return (
+            ResourceEnforcementState::ObserveOnly,
+            static_reason("resource-access-denied-observe-only"),
+        );
+    }
+
+    if inputs.job_assign_denied {
+        let any_enforced = (inputs.target_priority_non_normal && inputs.priority_ok)
+            || (inputs.target_eco_qos && inputs.eco_ok);
+        return (
+            if any_enforced {
+                ResourceEnforcementState::PartiallyEnforced
+            } else {
+                ResourceEnforcementState::ObserveOnly
+            },
+            static_reason("resource-job-object-assign-denied"),
+        );
+    }
+
+    if inputs.cpu_rate_failed {
+        return (
+            ResourceEnforcementState::PartiallyEnforced,
+            static_reason("resource-cpu-rate-apply-failed"),
+        );
+    }
+
+    if inputs.child_job_assign_failed {
+        return (
+            ResourceEnforcementState::PartiallyEnforced,
+            static_reason("resource-child-job-assign-failed"),
+        );
+    }
+
+    if inputs.eco_qos_failed {
+        return (
+            ResourceEnforcementState::PartiallyEnforced,
+            static_reason("resource-eco-qos-unsupported-or-denied"),
+        );
+    }
+
+    if inputs.child_attribute_failed {
+        return (
+            ResourceEnforcementState::PartiallyEnforced,
+            static_reason("resource-child-attribute-apply-failed"),
+        );
+    }
+
+    (
+        ResourceEnforcementState::PartiallyEnforced,
+        static_reason("resource-partial-enforcement"),
+    )
 }
 
 impl Drop for WindowsResourceController {
@@ -1347,6 +1501,31 @@ mod windows_impl {
         pub(super) job: OwnedHandle,
     }
 
+    #[derive(Clone, Copy, Debug)]
+    pub(super) struct MutatedProcessAttributes {
+        pub(super) creation_time_us: u64,
+        pub(super) original_priority_raw: Option<u32>,
+        pub(super) original_eco_qos: Option<bool>,
+    }
+
+    #[derive(Clone, Debug)]
+    pub(super) struct TrackedMutationState {
+        pub(super) root_pid: u32,
+        pub(super) root_creation_time_us: u64,
+        pub(super) processes: BTreeMap<u32, MutatedProcessAttributes>,
+    }
+
+    pub(super) struct ProcessAttributeApplyOutcome {
+        pub(super) priority_ok: bool,
+        pub(super) eco_ok: bool,
+    }
+
+    pub(super) enum JobMemberApplyOutcome {
+        Applied,
+        NotInJobOrExited,
+        Failed,
+    }
+
     pub(super) struct OpenedProcess {
         pub(super) handle: OwnedHandle,
         pub(super) can_assign_job: bool,
@@ -1393,6 +1572,57 @@ mod windows_impl {
             return false;
         }
         query_process_creation_time_us(handle.raw()) == Some(expected_ct_us)
+    }
+
+    pub(super) fn open_verified_read_only(
+        pid: u32,
+        expected_ct_us: u64,
+    ) -> Result<OwnedHandle, OpenProcessFailure> {
+        let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if raw.is_null() || raw == INVALID_HANDLE_VALUE {
+            let err = unsafe { GetLastError() };
+            return Err(if err == ERROR_ACCESS_DENIED {
+                OpenProcessFailure::AccessDenied
+            } else {
+                OpenProcessFailure::Exited
+            });
+        }
+        let handle = OwnedHandle(raw);
+        let mut exit_code = 0u32;
+        if unsafe { GetExitCodeProcess(handle.raw(), &mut exit_code) } == 0
+            || exit_code != STILL_ACTIVE as u32
+        {
+            return Err(OpenProcessFailure::Exited);
+        }
+        match query_process_creation_time_us(handle.raw()) {
+            Some(actual_ct) if actual_ct == expected_ct_us => Ok(handle),
+            _ => Err(OpenProcessFailure::PidReuse),
+        }
+    }
+
+    fn open_verified_for_restore(pid: u32, expected_ct_us: u64) -> Option<OwnedHandle> {
+        let raw = unsafe {
+            OpenProcess(
+                PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION,
+                0,
+                pid,
+            )
+        };
+        if raw.is_null() || raw == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let handle = OwnedHandle(raw);
+        let mut exit_code = 0u32;
+        if unsafe { GetExitCodeProcess(handle.raw(), &mut exit_code) } == 0
+            || exit_code != STILL_ACTIVE as u32
+        {
+            return None;
+        }
+        if query_process_creation_time_us(handle.raw()) == Some(expected_ct_us) {
+            Some(handle)
+        } else {
+            None
+        }
     }
 
     pub(super) fn open_verified_process(
@@ -1468,12 +1698,16 @@ mod windows_impl {
         Ok(job)
     }
 
+    pub(super) fn is_process_in_job(process: HANDLE, job: HANDLE) -> bool {
+        let mut already_in = 0i32;
+        unsafe { IsProcessInJob(process, job, &mut already_in) != 0 && already_in != 0 }
+    }
+
     pub(super) fn assign_process_if_not_in_job(
         job: HANDLE,
         process: HANDLE,
     ) -> Result<(), JobAssignError> {
-        let mut already_in = 0i32;
-        if unsafe { IsProcessInJob(process, job, &mut already_in) } != 0 && already_in != 0 {
+        if is_process_in_job(process, job) {
             return Ok(());
         }
         if unsafe { AssignProcessToJobObject(job, process) } == 0 {
@@ -1580,6 +1814,14 @@ mod windows_impl {
         Ok(readback.JobMemoryLimit)
     }
 
+    pub(super) fn apply_priority_class_raw(process: HANDLE, raw_class: u32) -> Result<(), ()> {
+        if unsafe { SetPriorityClass(process, raw_class) } != 0 {
+            Ok(())
+        } else {
+            Err(())
+        }
+    }
+
     pub(super) fn apply_priority_class(
         process: HANDLE,
         class: ResourcePriorityClass,
@@ -1589,21 +1831,24 @@ mod windows_impl {
             ResourcePriorityClass::BelowNormal => BELOW_NORMAL_PRIORITY_CLASS,
             ResourcePriorityClass::Idle => IDLE_PRIORITY_CLASS,
         };
-        if unsafe { SetPriorityClass(process, raw_class) } != 0 {
-            Ok(())
-        } else {
-            Err(())
-        }
+        apply_priority_class_raw(process, raw_class)
     }
 
-    pub(super) fn query_priority_class(process: HANDLE) -> Option<ResourcePriorityClass> {
-        let raw = unsafe { GetPriorityClass(process) };
+    fn decode_priority_class(raw: u32) -> Option<ResourcePriorityClass> {
         match raw {
             NORMAL_PRIORITY_CLASS => Some(ResourcePriorityClass::Normal),
             BELOW_NORMAL_PRIORITY_CLASS => Some(ResourcePriorityClass::BelowNormal),
             IDLE_PRIORITY_CLASS => Some(ResourcePriorityClass::Idle),
             _ => None,
         }
+    }
+
+    pub(super) fn query_priority_class_raw(process: HANDLE) -> u32 {
+        unsafe { GetPriorityClass(process) }
+    }
+
+    pub(super) fn query_priority_class(process: HANDLE) -> Option<ResourcePriorityClass> {
+        decode_priority_class(query_priority_class_raw(process))
     }
 
     pub(super) fn apply_eco_qos(process: HANDLE, enable: bool) -> Result<(), ()> {
@@ -1654,29 +1899,149 @@ mod windows_impl {
         )
     }
 
+    pub(super) fn apply_and_verify_process_attributes(
+        pid: u32,
+        creation_time_us: u64,
+        process: HANDLE,
+        can_set_info: bool,
+        target_priority: ResourcePriorityClass,
+        target_eco_qos: bool,
+        mutated: &mut BTreeMap<u32, MutatedProcessAttributes>,
+    ) -> ProcessAttributeApplyOutcome {
+        let prior_prio_raw = query_priority_class_raw(process);
+        let prior_prio_class = decode_priority_class(prior_prio_raw);
+        let mut recorded_prio: Option<u32> = None;
+
+        let priority_ok = if prior_prio_class == Some(target_priority) {
+            true
+        } else if !can_set_info {
+            false
+        } else if apply_priority_class(process, target_priority).is_ok() {
+            if prior_prio_raw != 0 {
+                recorded_prio = Some(prior_prio_raw);
+            }
+            query_priority_class(process) == Some(target_priority)
+        } else {
+            false
+        };
+
+        let prior_eco = query_eco_qos(process);
+        let mut recorded_eco: Option<bool> = None;
+        let needs_eco_write = if target_eco_qos {
+            prior_eco != Some(true)
+        } else {
+            prior_eco == Some(true)
+        };
+        let eco_ok = if !needs_eco_write {
+            if target_eco_qos {
+                prior_eco == Some(true)
+            } else {
+                prior_eco != Some(true)
+            }
+        } else if !can_set_info {
+            false
+        } else if apply_eco_qos(process, target_eco_qos).is_ok() {
+            recorded_eco = Some(prior_eco.unwrap_or(false));
+            let after_eco = query_eco_qos(process);
+            if target_eco_qos {
+                after_eco == Some(true)
+            } else {
+                after_eco != Some(true)
+            }
+        } else {
+            false
+        };
+
+        if recorded_prio.is_some() || recorded_eco.is_some() {
+            let entry = mutated
+                .entry(pid)
+                .and_modify(|existing| {
+                    if existing.creation_time_us != creation_time_us {
+                        *existing = MutatedProcessAttributes {
+                            creation_time_us,
+                            original_priority_raw: None,
+                            original_eco_qos: None,
+                        };
+                    }
+                })
+                .or_insert(MutatedProcessAttributes {
+                    creation_time_us,
+                    original_priority_raw: None,
+                    original_eco_qos: None,
+                });
+            if let Some(orig) = recorded_prio {
+                entry.original_priority_raw.get_or_insert(orig);
+            }
+            if let Some(orig) = recorded_eco {
+                entry.original_eco_qos.get_or_insert(orig);
+            }
+        }
+
+        ProcessAttributeApplyOutcome {
+            priority_ok,
+            eco_ok,
+        }
+    }
+
     pub(super) fn apply_priority_and_eco_to_job_member(
         job: HANDLE,
         pid: u32,
         priority: ResourcePriorityClass,
         eco_qos: bool,
-    ) {
-        let raw = unsafe {
-            OpenProcess(
-                PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION,
-                0,
-                pid,
-            )
-        };
-        if raw.is_null() || raw == INVALID_HANDLE_VALUE {
-            return;
-        }
-        let handle = OwnedHandle(raw);
-        let mut in_job = 0i32;
-        if unsafe { IsProcessInJob(handle.raw(), job, &mut in_job) } != 0 && in_job != 0 {
-            let _ = apply_priority_class(handle.raw(), priority);
-            if eco_qos || query_eco_qos(handle.raw()) == Some(true) {
-                let _ = apply_eco_qos(handle.raw(), eco_qos);
+        mutated: &mut BTreeMap<u32, MutatedProcessAttributes>,
+    ) -> JobMemberApplyOutcome {
+        let (handle, can_set_info) = {
+            let raw = unsafe {
+                OpenProcess(
+                    PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION,
+                    0,
+                    pid,
+                )
+            };
+            if !raw.is_null() && raw != INVALID_HANDLE_VALUE {
+                (OwnedHandle(raw), true)
+            } else {
+                let err = unsafe { GetLastError() };
+                if err == ERROR_ACCESS_DENIED {
+                    let raw_q = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+                    if !raw_q.is_null() && raw_q != INVALID_HANDLE_VALUE {
+                        (OwnedHandle(raw_q), false)
+                    } else {
+                        return JobMemberApplyOutcome::Failed;
+                    }
+                } else {
+                    return JobMemberApplyOutcome::NotInJobOrExited;
+                }
             }
+        };
+
+        let mut exit_code = 0u32;
+        if unsafe { GetExitCodeProcess(handle.raw(), &mut exit_code) } == 0
+            || exit_code != STILL_ACTIVE as u32
+        {
+            return JobMemberApplyOutcome::NotInJobOrExited;
+        }
+        if !is_process_in_job(handle.raw(), job) {
+            return JobMemberApplyOutcome::NotInJobOrExited;
+        }
+        let Some(ct_us) = query_process_creation_time_us(handle.raw()) else {
+            return JobMemberApplyOutcome::Failed;
+        };
+        let outcome = apply_and_verify_process_attributes(
+            pid,
+            ct_us,
+            handle.raw(),
+            can_set_info,
+            priority,
+            eco_qos,
+            mutated,
+        );
+        if outcome.priority_ok && outcome.eco_ok {
+            JobMemberApplyOutcome::Applied
+        } else if !is_process_still_same_and_alive(pid, ct_us) {
+            JobMemberApplyOutcome::NotInJobOrExited
+        } else {
+            JobMemberApplyOutcome::Failed
         }
     }
 
@@ -1776,41 +2141,23 @@ mod windows_impl {
         }
     }
 
-    pub(super) fn release_binding_cleanly(binding: &TrackedJobBinding) {
-        // Clear CPU cap before closing Job handle, and restore normal priority / EcoQoS on
-        // verified still-alive processes in the job. Never terminates any process.
+    pub(super) fn release_job_binding_cleanly(binding: &TrackedJobBinding) {
+        // Clear CPU cap before closing Job handle. Never terminates any process.
         let _ = apply_cpu_rate_cap(binding.job.raw(), None);
-        let pids =
-            query_job_process_ids(binding.job.raw()).unwrap_or_else(|_| vec![binding.root_pid]);
-        for pid in pids {
-            if pid == binding.root_pid {
-                if let Ok(opened) = open_verified_process(pid, binding.creation_time_us) {
-                    if opened.can_set_info {
-                        let _ = apply_priority_class(
-                            opened.handle.raw(),
-                            ResourcePriorityClass::Normal,
-                        );
-                        let _ = apply_eco_qos(opened.handle.raw(), false);
-                    }
-                }
-            } else {
-                let raw = unsafe {
-                    OpenProcess(
-                        PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION,
-                        0,
-                        pid,
-                    )
-                };
-                if !raw.is_null() && raw != INVALID_HANDLE_VALUE {
-                    let handle = OwnedHandle(raw);
-                    let mut in_job = 0i32;
-                    if unsafe { IsProcessInJob(handle.raw(), binding.job.raw(), &mut in_job) } != 0
-                        && in_job != 0
-                    {
-                        let _ = apply_priority_class(handle.raw(), ResourcePriorityClass::Normal);
-                        let _ = apply_eco_qos(handle.raw(), false);
-                    }
-                }
+    }
+
+    pub(super) fn restore_mutated_processes_cleanly(mutation: &TrackedMutationState) {
+        // Restore ONLY attributes that this controller previously mutated, strictly verified
+        // against creation_time_us to prevent PID-reuse interference.
+        for (&pid, attrs) in &mutation.processes {
+            let Some(handle) = open_verified_for_restore(pid, attrs.creation_time_us) else {
+                continue;
+            };
+            if let Some(orig_prio_raw) = attrs.original_priority_raw {
+                let _ = apply_priority_class_raw(handle.raw(), orig_prio_raw);
+            }
+            if let Some(orig_eco) = attrs.original_eco_qos {
+                let _ = apply_eco_qos(handle.raw(), orig_eco);
             }
         }
     }
@@ -2161,6 +2508,167 @@ mod tests {
             find_verified_owned_worker_for_home(home, &images),
             Some((100, 1_000_500))
         );
+    }
+
+    #[test]
+    fn default_config_is_observe_only_until_user_opts_in() {
+        let cfg = ResourcePolicyConfig::default();
+        assert!(
+            !cfg.enabled,
+            "fresh and legacy-upgraded configs must default to observe-only (enabled=false)"
+        );
+    }
+
+    #[test]
+    fn classify_enforcement_outcome_never_reports_enforced_when_child_fails() {
+        let base_ok = EnforcementOutcomeInputs {
+            unrestricted_target: false,
+            root_can_set_info: true,
+            root_can_assign_job: true,
+            job_assign_denied: false,
+            cpu_rate_failed: false,
+            cpu_ok: true,
+            priority_ok: true,
+            eco_ok: true,
+            eco_qos_failed: false,
+            child_job_assign_failed: false,
+            child_attribute_failed: false,
+            memory_soft_budget_exceeded: Some(false),
+            target_priority_non_normal: true,
+            target_eco_qos: true,
+        };
+        let (state, reason) = classify_enforcement_outcome(base_ok);
+        assert_eq!(state, ResourceEnforcementState::Enforced);
+        assert_eq!(reason.as_str(), "resource-policy-enforced");
+
+        // Child Job Object attach failure must degrade whole-tree state even if root readback is OK.
+        let (state, reason) = classify_enforcement_outcome(EnforcementOutcomeInputs {
+            child_job_assign_failed: true,
+            ..base_ok
+        });
+        assert_eq!(state, ResourceEnforcementState::PartiallyEnforced);
+        assert_eq!(reason.as_str(), "resource-child-job-assign-failed");
+
+        // Child priority/EcoQoS apply failure must degrade whole-tree state even if root readback is OK.
+        let (state, reason) = classify_enforcement_outcome(EnforcementOutcomeInputs {
+            child_attribute_failed: true,
+            ..base_ok
+        });
+        assert_eq!(state, ResourceEnforcementState::PartiallyEnforced);
+        assert_eq!(reason.as_str(), "resource-child-attribute-apply-failed");
+
+        // Unrestricted target with child restore failure must not report Unrestricted.
+        let (state, reason) = classify_enforcement_outcome(EnforcementOutcomeInputs {
+            unrestricted_target: true,
+            child_attribute_failed: true,
+            ..base_ok
+        });
+        assert_eq!(state, ResourceEnforcementState::PartiallyEnforced);
+        assert_eq!(reason.as_str(), "resource-child-attribute-apply-failed");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn inaccessible_descendant_prevents_false_whole_tree_enforced_report() {
+        // Spawn a harmless isolated child owned by the current user, and inject PID 4
+        // (Windows System kernel process) as a descendant to exercise live Win32 child
+        // job-assign and attribute failure reporting without mocking kernel calls.
+        let mut child = std::process::Command::new("cmd.exe")
+            .args(["/C", "ping -n 30 127.0.0.1 >nul"])
+            .spawn()
+            .expect("spawn harmless sleep child");
+        let root_pid = child.id();
+        // Query actual creation_time_us for root and (if readable) PID 4.
+        let root_ct = {
+            let raw = unsafe {
+                windows_sys::Win32::System::Threading::OpenProcess(
+                    windows_sys::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION,
+                    0,
+                    root_pid,
+                )
+            };
+            assert!(!raw.is_null());
+            let ct = windows_impl::query_process_creation_time_us(raw).expect("root ct");
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(raw) };
+            ct
+        };
+        let sys_ct = {
+            let raw = unsafe {
+                windows_sys::Win32::System::Threading::OpenProcess(
+                    windows_sys::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION,
+                    0,
+                    4,
+                )
+            };
+            if raw.is_null() {
+                1
+            } else {
+                let ct = windows_impl::query_process_creation_time_us(raw).unwrap_or(1);
+                unsafe { windows_sys::Win32::Foundation::CloseHandle(raw) };
+                ct
+            }
+        };
+
+        let mut controller = WindowsResourceController::new();
+        let cap_policy = ModeResourcePolicy {
+            cpu_max_percent: Some(50),
+            priority_class: ResourcePriorityClass::BelowNormal,
+            eco_qos: false,
+            memory_soft_budget_mib: None,
+        };
+        let status_cap = controller.reconcile_process_tree_internal(
+            "unit-child-fail-cap",
+            "user-session",
+            root_pid,
+            root_ct,
+            &[(4, sys_ct)],
+            ResourcePolicyProfileKey::Work,
+            &cap_policy,
+            true,
+            1_700_000_000_000,
+        );
+        assert_eq!(
+            status_cap.effective_state,
+            ResourceEnforcementState::PartiallyEnforced,
+            "child Job Object attachment failure must never report ENFORCED"
+        );
+        assert_eq!(
+            status_cap.reason_code.as_ref().map(|r| r.as_str()),
+            Some("resource-child-job-assign-failed")
+        );
+        controller.release_target("unit-child-fail-cap");
+
+        let prio_only_policy = ModeResourcePolicy {
+            cpu_max_percent: None,
+            priority_class: ResourcePriorityClass::Idle,
+            eco_qos: true,
+            memory_soft_budget_mib: None,
+        };
+        let status_attr = controller.reconcile_process_tree_internal(
+            "unit-child-fail-attr",
+            "user-session",
+            root_pid,
+            root_ct,
+            &[(4, sys_ct)],
+            ResourcePolicyProfileKey::Gaming,
+            &prio_only_policy,
+            true,
+            1_700_000_000_100,
+        );
+        assert_eq!(
+            status_attr.effective_state,
+            ResourceEnforcementState::PartiallyEnforced,
+            "child attribute apply failure must never report ENFORCED"
+        );
+        assert_eq!(
+            status_attr.reason_code.as_ref().map(|r| r.as_str()),
+            Some("resource-child-attribute-apply-failed")
+        );
+        assert!(!status_attr.job_object_attached);
+
+        controller.release_all();
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
     #[test]

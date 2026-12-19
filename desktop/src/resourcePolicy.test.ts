@@ -75,6 +75,14 @@ assert(
   'external service observe-only reason must explain read-only degradation',
 )
 assert(
+  explainResourceReason('resource-child-job-assign-failed').includes('部分生效'),
+  'child job assign failure reason must explain partial enforcement',
+)
+assert(
+  explainResourceReason('resource-child-attribute-apply-failed').includes('部分生效'),
+  'child attribute failure reason must explain partial enforcement',
+)
+assert(
   explainResourceReason('custom-future-code') === 'custom-future-code',
   'unknown future reason code must fall back to exact machine token',
 )
