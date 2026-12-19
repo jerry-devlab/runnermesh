@@ -64,6 +64,8 @@ pub struct AgentConfig {
     pub ui_preferences: UiPreferences,
     pub start_on_login: bool,
     pub update_checks_enabled: bool,
+    #[serde(default)]
+    pub resource_policy: crate::ResourcePolicyConfig,
 }
 
 impl Default for AgentConfig {
@@ -77,6 +79,7 @@ impl Default for AgentConfig {
             ui_preferences: UiPreferences::default(),
             start_on_login: false,
             update_checks_enabled: true,
+            resource_policy: crate::ResourcePolicyConfig::default(),
         }
     }
 }
@@ -2110,6 +2113,8 @@ pub struct AgentCore<O, R, S> {
     #[cfg(test)]
     authority_clock: Option<Arc<dyn crate::windows_scm_executor::TrustedClock>>,
     execution_context: Option<crate::windows_scm_executor::HostExecutionContext>,
+    resource_controller: crate::WindowsResourceController,
+    resource_capabilities: crate::ResourceControlCapabilities,
 }
 
 impl<O, R, S> AgentCore<O, R, S>
@@ -2161,6 +2166,8 @@ where
                 &build,
             )
             .ok();
+        let mut resource_controller = crate::WindowsResourceController::new();
+        let resource_capabilities = resource_controller.capabilities();
 
         Ok(Self {
             observer,
@@ -2189,6 +2196,8 @@ where
             #[cfg(test)]
             authority_clock: None,
             execution_context,
+            resource_controller,
+            resource_capabilities,
         })
     }
 
@@ -3109,7 +3118,15 @@ where
     }
 
     pub fn snapshot(&self) -> AgentSnapshot {
-        let mut probes = self.effective_probes();
+        let effective_probes = self.effective_probes();
+        let resolved_resource = crate::resolve_resource_policy(
+            &self.config.resource_policy,
+            self.config.user_mode,
+            self.config.zen,
+            self.observation.hard_safety,
+            &effective_probes,
+        );
+        let mut probes = effective_probes;
         if self.config.zen == ZenOverride::Enabled {
             for probe in probes.iter_mut().filter(|probe| probe.enabled) {
                 probe.runtime_state = ProbeRuntimeState::Suspended;
@@ -3142,7 +3159,34 @@ where
             start_on_login_preference: self.config.start_on_login,
             auto_idle_threshold_seconds: self.config.auto_idle_threshold_seconds,
             update_checks_enabled: self.config.update_checks_enabled,
+            resource_policy: self.config.resource_policy.clone(),
+            resource_capabilities: self.resource_capabilities.clone(),
+            active_resource_profile: resolved_resource.profile,
+            active_resource_reason_code: Some(resolved_resource.reason_code),
+            runner_resource_controls: self.resource_controller.statuses(),
         }
+    }
+
+    fn reconcile_resource_controls(&mut self) {
+        let probes = self.effective_probes();
+        let resolved = crate::resolve_resource_policy(
+            &self.config.resource_policy,
+            self.config.user_mode,
+            self.config.zen,
+            self.observation.hard_safety,
+            &probes,
+        );
+        let now_unix_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let records = self.runner_registry.registry().records.clone();
+        self.resource_controller.reconcile_enrolled_runners(
+            &records,
+            &self.config.resource_policy,
+            &resolved,
+            now_unix_ms,
+        );
     }
 
     /// Runs the complete G03 synthetic loop in its fixed architectural order.
@@ -3166,6 +3210,10 @@ where
                 .reconcile(&self.decision, &self.observation)
                 .map_err(AgentCoreError::Reconciler)?;
         }
+
+        // Failure-isolated resource coexistence reconciliation: never aborts
+        // runner admission or lifecycle reconciliation.
+        self.reconcile_resource_controls();
 
         Ok(self.snapshot())
     }
@@ -3210,6 +3258,23 @@ where
             }
             AgentCommand::SetUpdateChecksEnabled { enabled } => {
                 self.update_config(|config| config.update_checks_enabled = enabled)?;
+                self.accept_after_reconcile()
+            }
+            AgentCommand::SetResourcePolicy { policy } => {
+                if let Err(reason_code) = policy.validate() {
+                    return Ok(AgentResponse::Rejected { reason_code });
+                }
+                self.update_config(|config| config.resource_policy = policy)?;
+                self.accept_after_reconcile()
+            }
+            AgentCommand::ResetResourcePolicyDefaults => {
+                self.update_config(|config| {
+                    config.resource_policy = crate::ResourcePolicyConfig::default();
+                })?;
+                self.accept_after_reconcile()
+            }
+            AgentCommand::ReverifyResourceControl => {
+                self.resource_capabilities = self.resource_controller.reverify_capabilities();
                 self.accept_after_reconcile()
             }
             AgentCommand::CheckForUpdates

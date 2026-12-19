@@ -1,25 +1,28 @@
 # Resource policy
 
-RunnerMesh will normalize policy **intent**, not claim that Windows and Linux expose identical controls. This is semantic portability, not fake equivalence.
+RunnerMesh normalizes policy **intent**, without claiming that Windows and Linux expose identical controls. This is semantic portability, not fake equivalence.
 
-## Planned intents
+## Implemented Windows native backend (`v0.2-B`)
 
-- **throughput** — favor CI progress when the workstation policy permits it.
-- **foreground-friendly** — preserve interactive responsiveness.
-- **constrained** — allow narrowly bounded background work.
+See [ADR 0007](adr/0007-windows-native-resource-control.md) for the complete architecture, safety invariants, and capability boundaries.
 
-An eligible node can be `FULL`, `THROTTLED`, `DRAINED`, or `OFFLINE`; these states communicate available capacity, not a promise of identical operating-system behavior.
+- **Scope**: Standard-user session `Runner.Worker.exe` process trees owned by the current interactive user (no permanent Administrator elevation required). Cross-identity Windows Service runners degrade explicitly to `OBSERVE_ONLY`.
+- **Mechanisms**:
+  - Windows Job Object containment (nested Job Objects supported on Windows 8+, **never** setting `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` and never restarting active Workers).
+  - Job Object CPU hard rate cap (`JobObjectCpuRateControlInformation`, configurable 5%–100% or unrestricted) verified via `QueryInformationJobObject`.
+  - Process priority (`normal`, `below-normal`, `idle`) verified via `GetPriorityClass`.
+  - EcoQoS (`ProcessPowerThrottling` / `EXECUTION_SPEED`) where supported on Windows 10 2004+ / Windows 11, verified via `GetProcessInformation`.
+  - Process-tree memory working-set / peak monitoring with optional configurable soft budget warning (`memory_soft_budget_mib`). Hard memory commit limits are **disabled** on normal runner profiles so active CI builds are never abruptly OOM-killed.
+- **Separation from admission**: Resource control and GitHub Actions `runnermesh-admit` admission are strictly independent dimensions. Throttling never grants new work and never substitutes for two-phase admission withdrawal.
+- **Target vs effective truth**: `AgentSnapshot` reports persisted `resource_policy`, dynamically probed `resource_capabilities`, active resolved profile, and per-runner kernel-verified `runner_resource_controls` with explicit machine `reason_code`s for `OBSERVE_ONLY`, `PARTIALLY_ENFORCED`, `UNSUPPORTED`, and `REFUSED`.
 
-## Backend direction
+## Mode precedence
 
-A future Windows backend may use Job Objects, process priority, CPU-rate controls where appropriate, memory controls where appropriate, and EcoQoS or power throttling where appropriate.
+1. `Zen` override (`zen` profile — admission withdrawn; naturally-finishing Worker receives Zen resource profile).
+2. `Maintenance` (`maintenance` profile).
+3. Explicit mode (`force-ci`, `idle`, `gaming`, `work`).
+4. `Auto` (reuses normalized `ProbeSnapshot` and `HardSafetyState`: active `steam-game` selects `gaming`, active/uncertain/hard-safety selects conservative `work`, verified idle selects `idle`).
 
-A future Linux backend may use cgroup v2, systemd scopes or slices, `nice`, and CPU, memory, I/O, or task controls.
+## Future Linux backend (`v0.8`)
 
-The backend must report which capabilities it can actually provide. RunnerMesh will not present a generic cross-platform cgroup compatibility layer.
-
-## Policy precedence
-
-Manual policy wins over automatic sensing. Future automatic admission may consider user activity, CPU and memory pressure, power state, workload class, latency-sensitive activity, hysteresis, and cooldowns. When uncertain, it must preserve workstation use and refuse new CI admission.
-
-No resource-control implementation is present yet.
+A future Linux backend may use cgroup v2, systemd scopes or slices, `nice`, and CPU, memory, I/O, or task controls. It will report its real platform capabilities rather than pretending Windows/Linux equivalence.

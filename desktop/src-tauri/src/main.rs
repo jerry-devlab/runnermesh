@@ -2,7 +2,7 @@
 
 use runnermesh::{
     AgentCommand, AgentResponse, InventorySource, IpcClient, IpcEndpoint, IpcRequest,
-    IpcResponseBody, ProbeId, UiPreferences, UserMode, ZenOverride,
+    IpcResponseBody, ProbeId, ResourcePolicyConfig, UiPreferences, UserMode, ZenOverride,
 };
 use serde::Deserialize;
 use std::{path::PathBuf, time::Duration};
@@ -81,6 +81,11 @@ enum DesktopAction {
     UpdateChecks {
         enabled: bool,
     },
+    SetResourcePolicy {
+        policy: ResourcePolicyConfig,
+    },
+    ResetResourcePolicy,
+    ReverifyResourceControl,
     CheckUpdates,
     OpenConfig,
     OpenData,
@@ -199,6 +204,11 @@ impl DesktopAction {
             DesktopAction::UpdateChecks { enabled } => {
                 AgentCommand::SetUpdateChecksEnabled { enabled }
             }
+            DesktopAction::SetResourcePolicy { policy } => {
+                AgentCommand::SetResourcePolicy { policy }
+            }
+            DesktopAction::ResetResourcePolicy => AgentCommand::ResetResourcePolicyDefaults,
+            DesktopAction::ReverifyResourceControl => AgentCommand::ReverifyResourceControl,
             DesktopAction::CheckUpdates => AgentCommand::CheckForUpdates,
             DesktopAction::OpenConfig => AgentCommand::OpenConfig,
             DesktopAction::OpenData => AgentCommand::OpenDataDirectory,
@@ -551,6 +561,30 @@ mod tray_ownership_tests {
         .into_agent_command()
         .expect_err("PAT-shaped enable key must fail before Agent IPC");
         assert!(err.contains("secret token") || err.contains("credential"));
+    }
+
+    #[test]
+    fn resource_policy_desktop_actions_map_to_agent_commands() {
+        use super::{AgentCommand, ResourcePolicyConfig};
+        let policy = ResourcePolicyConfig::default();
+        let set_cmd = DesktopAction::SetResourcePolicy {
+            policy: policy.clone(),
+        }
+        .into_agent_command()
+        .expect("set-resource-policy must map cleanly");
+        assert_eq!(set_cmd, AgentCommand::SetResourcePolicy { policy });
+        assert_eq!(
+            DesktopAction::ResetResourcePolicy
+                .into_agent_command()
+                .unwrap(),
+            AgentCommand::ResetResourcePolicyDefaults
+        );
+        assert_eq!(
+            DesktopAction::ReverifyResourceControl
+                .into_agent_command()
+                .unwrap(),
+            AgentCommand::ReverifyResourceControl
+        );
     }
 
     #[cfg(windows)]

@@ -22,6 +22,7 @@ mod policy;
 mod probe;
 mod process_snapshot;
 mod qualification;
+mod resource_control;
 mod resource_policy_probe;
 mod runner_commands;
 mod runner_discovery;
@@ -161,6 +162,14 @@ pub use qualification::{
     H1WorkflowTemplateAssessment, QualificationDisposition, ReadinessBlocker, ReadinessCheck,
     ReadinessDisposition, RestoreDisposition, H1_READINESS_SCHEMA_VERSION,
     H1_TRANSACTION_FAMILY_ID, H1_TRANSACTION_SCHEMA_VERSION,
+};
+pub use resource_control::{
+    probe_resource_control_capabilities, resolve_resource_policy, CapabilitySupport,
+    IsolatedMemoryLimitContract, ModeResourcePolicy, ResolvedResourceTarget,
+    ResourceControlCapabilities, ResourceEnforcementState, ResourcePolicyConfig,
+    ResourcePolicyProfileKey, ResourcePriorityClass, RunnerResourceControlStatus,
+    WindowsResourceController, MAX_CPU_MAX_PERCENT, MIN_CPU_MAX_PERCENT,
+    MIN_MEMORY_SOFT_BUDGET_MIB,
 };
 pub use resource_policy_probe::{probe_resource_policy_capabilities, ResourcePolicyCapability};
 pub use runner_commands::{
