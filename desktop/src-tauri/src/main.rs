@@ -1,8 +1,9 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 use runnermesh::{
-    AgentCommand, AgentResponse, InventorySource, IpcClient, IpcEndpoint, IpcRequest,
-    IpcResponseBody, ProbeId, ResourcePolicyConfig, UiPreferences, UserMode, ZenOverride,
+    AgentCommand, AgentResponse, AutoPolicyConfig, AutoPolicySimulationInput, InventorySource,
+    IpcClient, IpcEndpoint, IpcRequest, IpcResponseBody, ProbeId, ResourcePolicyConfig,
+    UiPreferences, UserMode, ZenOverride,
 };
 use serde::Deserialize;
 use std::{path::PathBuf, time::Duration};
@@ -86,6 +87,14 @@ enum DesktopAction {
     },
     ResetResourcePolicy,
     ReverifyResourceControl,
+    SetAutoPolicy {
+        policy: AutoPolicyConfig,
+    },
+    ResetAutoPolicy,
+    SimulateAutoPolicy {
+        input: AutoPolicySimulationInput,
+    },
+    NodeSnapshot,
     CheckUpdates,
     OpenConfig,
     OpenData,
@@ -209,6 +218,12 @@ impl DesktopAction {
             }
             DesktopAction::ResetResourcePolicy => AgentCommand::ResetResourcePolicyDefaults,
             DesktopAction::ReverifyResourceControl => AgentCommand::ReverifyResourceControl,
+            DesktopAction::SetAutoPolicy { policy } => AgentCommand::SetAutoPolicy { policy },
+            DesktopAction::ResetAutoPolicy => AgentCommand::ResetAutoPolicyDefaults,
+            DesktopAction::SimulateAutoPolicy { input } => {
+                AgentCommand::SimulateAutoPolicy { input }
+            }
+            DesktopAction::NodeSnapshot => AgentCommand::GetNodeSnapshot,
             DesktopAction::CheckUpdates => AgentCommand::CheckForUpdates,
             DesktopAction::OpenConfig => AgentCommand::OpenConfig,
             DesktopAction::OpenData => AgentCommand::OpenDataDirectory,
@@ -584,6 +599,54 @@ mod tray_ownership_tests {
                 .into_agent_command()
                 .unwrap(),
             AgentCommand::ReverifyResourceControl
+        );
+    }
+
+    #[test]
+    fn auto_policy_and_node_snapshot_desktop_actions_map_to_agent_commands() {
+        use super::{AgentCommand, AutoPolicyConfig, AutoPolicySimulationInput};
+        use runnermesh::{
+            HardSafetyState, PowerSourceState, UserMode, WorkstationSessionState, ZenOverride,
+        };
+        let policy = AutoPolicyConfig::default();
+        assert_eq!(
+            DesktopAction::SetAutoPolicy {
+                policy: policy.clone(),
+            }
+            .into_agent_command()
+            .unwrap(),
+            AgentCommand::SetAutoPolicy { policy }
+        );
+        assert_eq!(
+            DesktopAction::ResetAutoPolicy.into_agent_command().unwrap(),
+            AgentCommand::ResetAutoPolicyDefaults
+        );
+        let sim_input = AutoPolicySimulationInput {
+            user_mode: UserMode::Auto,
+            zen: ZenOverride::Disabled,
+            hard_safety: HardSafetyState::Clear,
+            idle_seconds: Some(360),
+            foreground_executable: None,
+            running_executables: Vec::new(),
+            steam_app_active: Some(false),
+            power_source: PowerSourceState::Ac,
+            battery_percent: None,
+            session_state: WorkstationSessionState::Unlocked,
+            recently_resumed: false,
+            evidence_stale: false,
+            draft_auto_policy: None,
+        };
+        assert_eq!(
+            DesktopAction::SimulateAutoPolicy {
+                input: sim_input.clone(),
+            }
+            .into_agent_command()
+            .unwrap(),
+            AgentCommand::SimulateAutoPolicy { input: sim_input }
+        );
+        assert_eq!(
+            DesktopAction::NodeSnapshot.into_agent_command().unwrap(),
+            AgentCommand::GetNodeSnapshot
         );
     }
 

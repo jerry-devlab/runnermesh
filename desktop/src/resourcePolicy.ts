@@ -8,13 +8,14 @@ import type {
   ResourcePriorityClass,
 } from './bridge'
 
-export type PolicyFieldKey = 'idle' | 'force_ci' | 'work' | 'gaming' | 'zen' | 'maintenance'
+export type PolicyFieldKey = 'idle' | 'force_ci' | 'work' | 'gaming' | 'battery' | 'zen' | 'maintenance'
 
 export const profileMeta: { key: ResourcePolicyProfileKey; field: PolicyFieldKey; label: string; hint: string }[] = [
   { key: 'idle', field: 'idle', label: '空闲 (Idle)', hint: '工作站空闲，默认不施加额外资源限制。' },
   { key: 'force-ci', field: 'force_ci', label: '强制 CI', hint: '优先保障构建吞吐，默认不施加额外限制（仍保留硬安全规则）。' },
   { key: 'work', field: 'work', label: '工作 (Work)', hint: '前台友好，允许在自然完成中的任务上施加可配置 CPU 限额与低优先级。' },
   { key: 'gaming', field: 'gaming', label: '游戏 (Gaming)', hint: '前台优先度最高，对在跑任务施加更严格的 CPU 限额、低优先级与 EcoQoS。' },
+  { key: 'battery', field: 'battery', label: '电池 (Battery)', hint: '电池供电上下文使用的节能档位（默认 30% CPU、BelowNormal、EcoQoS，可按需调整）。' },
   { key: 'zen', field: 'zen', label: 'Zen 覆盖', hint: '撤回新接单准入，让已有任务自然完成并按支持能力施加资源限制。' },
   { key: 'maintenance', field: 'maintenance', label: '维护', hint: '撤回新接单准入，为自然排空中的任务施加温和限额。' },
 ]
@@ -75,6 +76,11 @@ export const resourceReasonLabels: Record<string, string> = {
   'resource-auto-no-enabled-probes': '自动模式未启用探针（保守降载）',
   'resource-auto-awaiting-idle': '自动模式等待确认空闲（保守降载）',
   'resource-auto-idle': '自动模式确认空闲（解除限制）',
+  'resource-auto-battery-active': '电池供电保护已生效，应用电池节能档位',
+  'resource-auto-high-performance-active': '命中高性能应用规则，应用已映射资源档位',
+  'resource-auto-session-locked': '会话已锁定但尚未确认空闲，保持保守档位',
+  'resource-auto-resume-reverify': '睡眠唤醒后重新核验中，保持保守档位',
+  'resource-auto-evidence-stale': '工作站观测已过期，保持保守档位',
   'resource-cpu-percent-out-of-range': 'CPU 限额必须在 5% 至 100% 之间',
   'resource-memory-budget-too-small': '内存软预算提醒阈值不能小于 64 MiB',
 }
@@ -98,6 +104,7 @@ export function cloneResourcePolicy(policy: ResourcePolicyConfig): ResourcePolic
     force_ci: { ...policy.force_ci },
     work: { ...policy.work },
     gaming: { ...policy.gaming },
+    battery: { ...(policy.battery ?? { cpu_max_percent: 30, priority_class: 'below-normal', eco_qos: true, memory_soft_budget_mib: null }) },
     zen: { ...policy.zen },
     maintenance: { ...policy.maintenance },
   }

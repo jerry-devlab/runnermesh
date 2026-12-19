@@ -57,6 +57,7 @@ pub enum ResourcePolicyProfileKey {
     Gaming,
     Zen,
     Maintenance,
+    Battery,
 }
 
 /// Configurable per-mode resource coexistence policy.
@@ -125,6 +126,17 @@ pub struct ResourcePolicyConfig {
     pub gaming: ModeResourcePolicy,
     pub zen: ModeResourcePolicy,
     pub maintenance: ModeResourcePolicy,
+    #[serde(default = "default_battery_resource_policy")]
+    pub battery: ModeResourcePolicy,
+}
+
+fn default_battery_resource_policy() -> ModeResourcePolicy {
+    ModeResourcePolicy {
+        cpu_max_percent: Some(30),
+        priority_class: ResourcePriorityClass::BelowNormal,
+        eco_qos: true,
+        memory_soft_budget_mib: None,
+    }
 }
 
 impl Default for ResourcePolicyConfig {
@@ -161,6 +173,7 @@ impl Default for ResourcePolicyConfig {
                 eco_qos: true,
                 memory_soft_budget_mib: None,
             },
+            battery: default_battery_resource_policy(),
         }
     }
 }
@@ -174,6 +187,7 @@ impl ResourcePolicyConfig {
             ResourcePolicyProfileKey::Gaming => &self.gaming,
             ResourcePolicyProfileKey::Zen => &self.zen,
             ResourcePolicyProfileKey::Maintenance => &self.maintenance,
+            ResourcePolicyProfileKey::Battery => &self.battery,
         }
     }
 
@@ -184,6 +198,7 @@ impl ResourcePolicyConfig {
         self.gaming.validate()?;
         self.zen.validate()?;
         self.maintenance.validate()?;
+        self.battery.validate()?;
         Ok(())
     }
 }

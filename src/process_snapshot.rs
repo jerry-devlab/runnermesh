@@ -303,7 +303,7 @@ pub(crate) fn process_user_matches_current(process_id: u32) -> Result<bool, Proc
 }
 
 #[cfg(windows)]
-fn process_handle_user_info(
+pub(crate) fn process_handle_user_info(
     process: windows_sys::Win32::Foundation::HANDLE,
 ) -> (Option<bool>, Option<String>) {
     use windows_sys::Win32::{

@@ -66,6 +66,8 @@ pub struct AgentConfig {
     pub update_checks_enabled: bool,
     #[serde(default)]
     pub resource_policy: crate::ResourcePolicyConfig,
+    #[serde(default)]
+    pub auto_policy: crate::AutoPolicyConfig,
 }
 
 impl Default for AgentConfig {
@@ -80,6 +82,7 @@ impl Default for AgentConfig {
             start_on_login: false,
             update_checks_enabled: true,
             resource_policy: crate::ResourcePolicyConfig::default(),
+            auto_policy: crate::AutoPolicyConfig::default(),
         }
     }
 }
@@ -99,6 +102,9 @@ pub struct AgentObservation {
     /// Current-user presentation facts gathered read-only by the platform
     /// observer. They remain reconstructable observation rather than intent.
     pub system_preferences: SystemPreferences,
+    /// Optional enhanced workstation evidence collected by `WindowsWorkstationObserver`
+    /// or synthetic v0.3 tests. When `None`, derived conservatively from `probes`.
+    pub workstation_evidence: Option<crate::WorkstationEvidence>,
 }
 
 impl AgentObservation {
@@ -120,6 +126,7 @@ impl AgentObservation {
             }],
             probes: Vec::new(),
             system_preferences: SystemPreferences::default(),
+            workstation_evidence: None,
         }
     }
 }
@@ -152,6 +159,7 @@ pub enum ConfigStoreError {
     Io(io::Error),
     Json(serde_json::Error),
     IncompatibleSchema { found: u32, supported: u32 },
+    InvalidConfig(ReasonCode),
 }
 
 impl fmt::Display for ConfigStoreError {
@@ -165,6 +173,9 @@ impl fmt::Display for ConfigStoreError {
                     "configuration schema {found} is incompatible with {supported}"
                 )
             }
+            Self::InvalidConfig(reason) => {
+                write!(formatter, "configuration failed validation: {reason}")
+            }
         }
     }
 }
@@ -174,7 +185,7 @@ impl std::error::Error for ConfigStoreError {
         match self {
             Self::Io(error) => Some(error),
             Self::Json(error) => Some(error),
-            Self::IncompatibleSchema { .. } => None,
+            Self::IncompatibleSchema { .. } | Self::InvalidConfig(_) => None,
         }
     }
 }
@@ -375,6 +386,11 @@ pub trait MultiRunnerLifecycleBackend: Send + Sync {
 
     /// Unregisters a runner target when forgotten.
     fn unregister_runner_target(&self, _local_runner_key: &str) {}
+
+    /// Non-blocking snapshot of background admission synchronization statuses.
+    fn admission_sync_statuses(&self) -> Vec<crate::RunnerAdmissionSyncStatus> {
+        Vec::new()
+    }
 
     /// Arms the mutation gate for SCM control on this backend.
     fn arm_scm_gate(
@@ -635,6 +651,12 @@ pub trait MultiRunnerAdmissionCoordinator: Send + Sync {
         scope: &crate::RegistrationScope,
         runner_id: u64,
     ) -> Result<(bool, Option<bool>), String>;
+
+    /// Non-blocking snapshot of background admission synchronization statuses, if backed
+    /// by a coalescing background dispatcher.
+    fn sync_statuses(&self) -> Vec<crate::RunnerAdmissionSyncStatus> {
+        Vec::new()
+    }
 }
 
 /// Coordinator for owned user-session runners.
@@ -1578,10 +1600,15 @@ pub fn default_runner_admission_coordinator(
     )
     .ok()?;
     let backend = crate::windows_github_admission_backend(binding).ok()?;
-    Some(Arc::new(crate::BoundRunnerAdmissionCoordinator::new(
+    let bound = crate::BoundRunnerAdmissionCoordinator::new(
         record.registration_scope.clone(),
         record.runner_id,
         backend,
+    );
+    // Wrap real Windows GitHub admission I/O in a non-blocking coalescing background worker
+    // so slow HTTP calls never stall Mutex<AgentCore>, local policy, or Named Pipe IPC.
+    Some(Arc::new(crate::BackgroundAdmissionCoordinator::spawn(
+        bound,
     )))
 }
 
@@ -1644,10 +1671,12 @@ impl<B: ScmControlBackend + Send + Sync + 'static> AuthoritativeMultiRunnerLifec
         runner_id: u64,
         coordinator: Arc<dyn MultiRunnerAdmissionCoordinator>,
     ) {
-        self.admission_coordinators
+        let previous = self
+            .admission_coordinators
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .insert((scope, runner_id), coordinator);
+        drop(previous);
     }
 
     pub fn get_runner_admission_coordinator(
@@ -1826,11 +1855,30 @@ impl<B: ScmControlBackend + Send + Sync + 'static> MultiRunnerLifecycleBackend
             .unwrap_or_else(|p| p.into_inner())
             .remove(local_runner_key);
         if let Some(reg) = removed {
-            self.admission_coordinators
+            let previous = self
+                .admission_coordinators
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .remove(&(reg.scope, reg.runner_id));
+            drop(previous);
         }
+    }
+
+    fn admission_sync_statuses(&self) -> Vec<crate::RunnerAdmissionSyncStatus> {
+        let mut out = Vec::new();
+        let coords = self
+            .admission_coordinators
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        for coord in coords.values() {
+            out.extend(coord.sync_statuses());
+        }
+        if out.is_empty() {
+            if let Some(ref coord) = self.admission {
+                out.extend(coord.sync_statuses());
+            }
+        }
+        out
     }
 
     fn observe_runners(&self, local_runner_keys: &[String]) -> Vec<PerRunnerObservation> {
@@ -2115,6 +2163,9 @@ pub struct AgentCore<O, R, S> {
     execution_context: Option<crate::windows_scm_executor::HostExecutionContext>,
     resource_controller: crate::WindowsResourceController,
     resource_capabilities: crate::ResourceControlCapabilities,
+    auto_engine: crate::IntelligentAutoEngine,
+    last_auto_eval: Option<crate::PolicyEvaluation>,
+    started_instant: std::time::Instant,
 }
 
 impl<O, R, S> AgentCore<O, R, S>
@@ -2198,6 +2249,9 @@ where
             execution_context,
             resource_controller,
             resource_capabilities,
+            auto_engine: crate::IntelligentAutoEngine::new(),
+            last_auto_eval: None,
+            started_instant: std::time::Instant::now(),
         })
     }
 
@@ -2961,11 +3015,18 @@ where
     }
 
     /// Reconciles all enrolled local runners against the single authoritative
-    /// Agent policy (user mode, zen, hard safety, effective probes).
+    /// Agent policy (legacy Auto Lite or v0.3 Enhanced Auto decision).
     pub fn reconcile_runners(
         &self,
         observations: &[PerRunnerObservation],
     ) -> MultiRunnerReconcileReport {
+        if self.config.auto_policy.enhanced_enabled {
+            return crate::reconcile_multi_runners_with_decision(
+                self.runner_registry.registry(),
+                &self.decision,
+                observations,
+            );
+        }
         let globals = GlobalPolicyInputs {
             user_mode: self.config.user_mode,
             zen: self.config.zen,
@@ -3119,13 +3180,29 @@ where
 
     pub fn snapshot(&self) -> AgentSnapshot {
         let effective_probes = self.effective_probes();
-        let resolved_resource = crate::resolve_resource_policy(
-            &self.config.resource_policy,
-            self.config.user_mode,
-            self.config.zen,
-            self.observation.hard_safety,
-            &effective_probes,
-        );
+        let resolved_resource = self
+            .last_auto_eval
+            .as_ref()
+            .map(|e| e.resource_target.clone())
+            .unwrap_or_else(|| {
+                crate::resolve_resource_policy(
+                    &self.config.resource_policy,
+                    self.config.user_mode,
+                    self.config.zen,
+                    self.observation.hard_safety,
+                    &effective_probes,
+                )
+            });
+        let auto_policy_status = self
+            .last_auto_eval
+            .as_ref()
+            .map(|e| e.status.clone())
+            .unwrap_or_default();
+        let admission_sync_statuses = self
+            .multi_runner_backend
+            .as_ref()
+            .map(|b| b.admission_sync_statuses())
+            .unwrap_or_default();
         let mut probes = effective_probes;
         if self.config.zen == ZenOverride::Enabled {
             for probe in probes.iter_mut().filter(|probe| probe.enabled) {
@@ -3164,18 +3241,43 @@ where
             active_resource_profile: resolved_resource.profile,
             active_resource_reason_code: Some(resolved_resource.reason_code),
             runner_resource_controls: self.resource_controller.statuses(),
+            auto_policy: self.config.auto_policy.clone(),
+            auto_policy_status,
+            policy_history: self.auto_engine.history(),
+            admission_sync_statuses,
         }
+    }
+
+    /// Builds a portable, sanitized v0.4-ready `NodeSnapshot` DTO with zero private paths or secrets.
+    pub fn node_snapshot(&self) -> crate::NodeSnapshot {
+        let snap = self.snapshot();
+        let now_unix_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        crate::NodeSnapshot::from_agent_snapshot(
+            &snap,
+            &self.runner_registry.registry().records,
+            &snap.admission_sync_statuses,
+            now_unix_ms,
+        )
     }
 
     fn reconcile_resource_controls(&mut self) {
         let probes = self.effective_probes();
-        let resolved = crate::resolve_resource_policy(
-            &self.config.resource_policy,
-            self.config.user_mode,
-            self.config.zen,
-            self.observation.hard_safety,
-            &probes,
-        );
+        let resolved = self
+            .last_auto_eval
+            .as_ref()
+            .map(|e| e.resource_target.clone())
+            .unwrap_or_else(|| {
+                crate::resolve_resource_policy(
+                    &self.config.resource_policy,
+                    self.config.user_mode,
+                    self.config.zen,
+                    self.observation.hard_safety,
+                    &probes,
+                )
+            });
         let now_unix_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
@@ -3192,9 +3294,36 @@ where
     /// Runs the complete G03 synthetic loop in its fixed architectural order.
     pub fn observe_decide_reconcile(&mut self) -> Result<AgentSnapshot, AgentCoreError> {
         let observation = self.observer.observe().map_err(AgentCoreError::Observer)?;
-        let decision = decide(&self.config, &observation);
-        let desired = DesiredAdmissionState::from_decision(&decision);
+        let elapsed_ms = self.started_instant.elapsed().as_millis() as u64;
+        let wall_unix_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let now_ms = observation
+            .workstation_evidence
+            .as_ref()
+            .map_or(elapsed_ms, |ev| ev.observed_at_ms.max(elapsed_ms));
         self.observation = observation;
+        let effective_probes = self.effective_probes();
+        let evidence = self
+            .observation
+            .workstation_evidence
+            .clone()
+            .unwrap_or_else(|| crate::WorkstationEvidence::unavailable(now_ms));
+        let eval = self.auto_engine.evaluate(
+            &self.config.auto_policy,
+            &self.config.resource_policy,
+            self.config.user_mode,
+            self.config.zen,
+            self.observation.hard_safety,
+            &effective_probes,
+            &evidence,
+            now_ms,
+            wall_unix_ms,
+        );
+        let decision = eval.admission.clone();
+        let desired = DesiredAdmissionState::from_decision(&decision);
+        self.last_auto_eval = Some(eval);
         self.decision = decision;
 
         if self.multi_runner_backend.is_some() {
@@ -3253,7 +3382,14 @@ where
                 self.accept_after_reconcile()
             }
             AgentCommand::SetAutoIdleThreshold { seconds } => {
-                self.update_config(|config| config.auto_idle_threshold_seconds = seconds)?;
+                self.update_config(|config| {
+                    config.auto_idle_threshold_seconds = seconds;
+                    if (crate::MIN_IDLE_ADMISSION_SECONDS..=crate::MAX_IDLE_ADMISSION_SECONDS)
+                        .contains(&seconds)
+                    {
+                        config.auto_policy.idle_admission_seconds = seconds;
+                    }
+                })?;
                 self.accept_after_reconcile()
             }
             AgentCommand::SetUpdateChecksEnabled { enabled } => {
@@ -3277,6 +3413,34 @@ where
                 self.resource_capabilities = self.resource_controller.reverify_capabilities();
                 self.accept_after_reconcile()
             }
+            AgentCommand::SetAutoPolicy { policy } => {
+                if let Err(reason_code) = policy.validate() {
+                    return Ok(AgentResponse::Rejected { reason_code });
+                }
+                self.update_config(|config| {
+                    config.auto_idle_threshold_seconds = policy.idle_admission_seconds;
+                    config.auto_policy = policy;
+                })?;
+                self.accept_after_reconcile()
+            }
+            AgentCommand::ResetAutoPolicyDefaults => {
+                self.update_config(|config| {
+                    config.auto_policy = crate::AutoPolicyConfig::default();
+                    config.auto_idle_threshold_seconds = config.auto_policy.idle_admission_seconds;
+                })?;
+                self.accept_after_reconcile()
+            }
+            AgentCommand::SimulateAutoPolicy { input } => {
+                match crate::simulate_auto_policy(
+                    &self.config.auto_policy,
+                    &self.config.resource_policy,
+                    &input,
+                ) {
+                    Ok(result) => Ok(AgentResponse::AutoPolicySimulation(result)),
+                    Err(reason_code) => Ok(AgentResponse::Rejected { reason_code }),
+                }
+            }
+            AgentCommand::GetNodeSnapshot => Ok(AgentResponse::NodeSnapshot(self.node_snapshot())),
             AgentCommand::CheckForUpdates
             | AgentCommand::OpenConfig
             | AgentCommand::OpenDataDirectory
@@ -4195,14 +4359,21 @@ impl From<ConfigStoreError> for AgentCoreError {
 }
 
 fn validate_schema(config: &AgentConfig) -> Result<(), ConfigStoreError> {
-    if config.schema_version == CONFIG_SCHEMA_VERSION {
-        Ok(())
-    } else {
-        Err(ConfigStoreError::IncompatibleSchema {
+    if config.schema_version != CONFIG_SCHEMA_VERSION {
+        return Err(ConfigStoreError::IncompatibleSchema {
             found: config.schema_version,
             supported: CONFIG_SCHEMA_VERSION,
-        })
+        });
     }
+    config
+        .resource_policy
+        .validate()
+        .map_err(ConfigStoreError::InvalidConfig)?;
+    config
+        .auto_policy
+        .validate()
+        .map_err(ConfigStoreError::InvalidConfig)?;
+    Ok(())
 }
 
 fn decide(config: &AgentConfig, observation: &AgentObservation) -> AdmissionDecision {
@@ -4439,6 +4610,7 @@ mod tests {
                 reason_code: Some(ReasonCode::new("not-observed").unwrap()),
             }],
             system_preferences: SystemPreferences::default(),
+            workstation_evidence: None,
         };
         let observer = QueueObserver::new(vec![observation]);
         let reconciler = RecordingReconciler::default();
@@ -4545,6 +4717,7 @@ mod tests {
                 reason_code: Some(ReasonCode::new("user-input-recent").unwrap()),
             }],
             system_preferences: SystemPreferences::default(),
+            workstation_evidence: None,
         };
         let observer = QueueObserver::new(vec![observation]);
         let reconciler = RecordingReconciler::default();
@@ -4641,6 +4814,7 @@ mod tests {
             }],
             probes: Vec::new(),
             system_preferences: SystemPreferences::default(),
+            workstation_evidence: None,
         }
     }
 

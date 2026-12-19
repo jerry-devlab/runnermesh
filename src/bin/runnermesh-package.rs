@@ -1325,6 +1325,10 @@ mod tests {
             active_resource_profile: runnermesh::ResourcePolicyProfileKey::Work,
             active_resource_reason_code: None,
             runner_resource_controls: Vec::new(),
+            auto_policy: runnermesh::AutoPolicyConfig::default(),
+            auto_policy_status: runnermesh::AutoPolicyStatus::default(),
+            policy_history: Vec::new(),
+            admission_sync_statuses: Vec::new(),
         };
 
         assert_eq!(

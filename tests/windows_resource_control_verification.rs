@@ -36,7 +36,7 @@ impl AgentReconciler for NoopReconciler {
 
 fn test_build() -> BuildProvenance {
     BuildProvenance {
-        version: "0.2.0-rc.7".to_owned(),
+        version: "0.3.0-rc.1".to_owned(),
         commit: "0".repeat(40),
         channel: "test".to_owned(),
         target: "x86_64-pc-windows-msvc".to_owned(),
