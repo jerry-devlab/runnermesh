@@ -133,6 +133,7 @@ struct DispatcherState {
 pub struct BackgroundAdmissionCoordinator {
     state: Arc<(Mutex<DispatcherState>, Condvar)>,
     shutdown: Arc<AtomicBool>,
+    observe_refresh: Duration,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -177,6 +178,7 @@ impl BackgroundAdmissionCoordinator {
         Self {
             state,
             shutdown,
+            observe_refresh,
             worker: Mutex::new(Some(handle)),
         }
     }
@@ -213,9 +215,9 @@ impl BackgroundAdmissionCoordinator {
             DesiredSelectorIntent::ObserveOnly => {
                 // Observe-only never overwrites an explicit pending Advertise/Withdraw revision;
                 // it only schedules a periodic refresh when idle or uninitialized.
-                let needs_refresh = slot.last_observe_instant.is_none_or(|prev| {
-                    now.saturating_duration_since(prev) >= OBSERVE_REFRESH_INTERVAL
-                });
+                let needs_refresh = slot
+                    .last_observe_instant
+                    .is_none_or(|prev| now.saturating_duration_since(prev) >= self.observe_refresh);
                 if !slot.pending && !slot.in_flight && needs_refresh {
                     slot.desired_intent = DesiredSelectorIntent::ObserveOnly;
                     slot.pending = true;
@@ -231,14 +233,13 @@ impl BackgroundAdmissionCoordinator {
                     slot.sync_state = AdmissionSyncState::Pending;
                     slot.reason_code = Some(static_reason("admission-sync-pending"));
                     notify = true;
-                } else if slot.sync_state == AdmissionSyncState::Failed
-                    && slot.next_retry_at.is_none_or(|at| now >= at)
-                    && !slot.in_flight
-                {
-                    slot.pending = true;
-                    slot.sync_state = AdmissionSyncState::Pending;
-                    slot.reason_code = Some(static_reason("admission-sync-retrying"));
-                    notify = true;
+                } else if slot.sync_state == AdmissionSyncState::Failed {
+                    if slot.next_retry_at.is_none_or(|at| now >= at) && !slot.in_flight {
+                        slot.pending = true;
+                        slot.sync_state = AdmissionSyncState::Pending;
+                        slot.reason_code = Some(static_reason("admission-sync-retrying"));
+                        notify = true;
+                    }
                 } else if slot.applied_revision < slot.desired_revision && !slot.in_flight {
                     slot.pending = true;
                     notify = true;
@@ -331,10 +332,13 @@ impl Drop for BackgroundAdmissionCoordinator {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Release);
         self.state.1.notify_all();
+        // Detach the worker handle rather than blocking synchronously in `join()`:
+        // if a slow GitHub REST call is in flight during runner reconfigure/forget,
+        // Drop MUST NEVER stall `Mutex<AgentCore>` or Named Pipe IPC. The worker
+        // checks `shutdown` immediately on waking or completing its current call and
+        // exits cleanly on its own.
         if let Ok(mut guard) = self.worker.lock() {
-            if let Some(handle) = guard.take() {
-                let _ = handle.join();
-            }
+            let _ = guard.take();
         }
     }
 }

@@ -109,8 +109,9 @@ tooMany.app_rules = Array.from({ length: MAX_APP_RULES + 1 }, (_, i) => ({
 }))
 assert(validateAutoPolicy(tooMany, 'en')?.includes(String(MAX_APP_RULES)), '>64 rules must be rejected')
 
-assert(explainAutoReason('enhanced-auto-battery-blocked', 'zh').includes('电池'), 'known zh reason translates')
-assert(explainAutoReason('enhanced-auto-battery-blocked', 'en').includes('battery'), 'known en reason translates')
+assert(explainAutoReason('auto-battery-protection', 'zh').includes('电池'), 'known zh reason translates')
+assert(explainAutoReason('auto-battery-protection', 'en').includes('battery'), 'known en reason translates')
+assert(explainAutoReason('admission-withdrawn-verified', 'en').includes('withdrawn'), 'admission reason translates')
 assert(explainAutoReason('future-unknown-code', 'en') === 'future-unknown-code', 'unknown reason passes through')
 
 const sim = defaultSimulationInput()

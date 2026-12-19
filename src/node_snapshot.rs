@@ -255,8 +255,8 @@ mod tests {
             },
             runner_id: 77,
             expected_runner_name: "private-host-runner".to_owned(),
-            runner_home: r"C:\Users\alice\PrivateRunner".into(),
-            work_root: r"C:\Users\alice\PrivateRunner\_work".into(),
+            runner_home: r"C:\runners\sample-runner".into(),
+            work_root: r"C:\runners\sample-runner\_work".into(),
             execution_identity_ref: OpaqueIdentityReference::new(
                 WINDOWS_SID_SHA256_IDENTITY_PROVIDER,
                 "c".repeat(64),
@@ -280,7 +280,7 @@ mod tests {
         assert_eq!(dto.runners.len(), 1);
         assert_eq!(dto.runners[0].runner_id, 77);
         assert!(
-            !json.contains("alice"),
+            !json.contains("sample-runner"),
             "private user path must be redacted: {json}"
         );
         assert!(

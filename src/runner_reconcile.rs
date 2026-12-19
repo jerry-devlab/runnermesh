@@ -105,12 +105,22 @@ pub fn reconcile_multi_runners(
         globals.hard_safety,
         &globals.probes,
     );
+    reconcile_multi_runners_with_decision(registry, &global_decision, observations)
+}
+
+/// Reconciles each enrolled runner independently against an authoritative
+/// `AdmissionDecision` produced by `AgentCore` (legacy Auto Lite or v0.3 Enhanced Auto).
+pub fn reconcile_multi_runners_with_decision(
+    registry: &RunnerRegistry,
+    global_decision: &crate::AdmissionDecision,
+    observations: &[PerRunnerObservation],
+) -> MultiRunnerReconcileReport {
     let mut results = Vec::new();
     for record in registry.active_records() {
         let observed = observations
             .iter()
             .find(|item| item.local_runner_key == record.local_runner_key);
-        results.push(reconcile_one(record, &global_decision, observed));
+        results.push(reconcile_one(record, global_decision, observed));
     }
     // Isolation proof aid: sort by key for deterministic fixtures.
     results.sort_by(|left, right| left.local_runner_key.cmp(&right.local_runner_key));

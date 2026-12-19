@@ -159,6 +159,7 @@ pub enum ConfigStoreError {
     Io(io::Error),
     Json(serde_json::Error),
     IncompatibleSchema { found: u32, supported: u32 },
+    InvalidConfig(ReasonCode),
 }
 
 impl fmt::Display for ConfigStoreError {
@@ -172,6 +173,9 @@ impl fmt::Display for ConfigStoreError {
                     "configuration schema {found} is incompatible with {supported}"
                 )
             }
+            Self::InvalidConfig(reason) => {
+                write!(formatter, "configuration failed validation: {reason}")
+            }
         }
     }
 }
@@ -181,7 +185,7 @@ impl std::error::Error for ConfigStoreError {
         match self {
             Self::Io(error) => Some(error),
             Self::Json(error) => Some(error),
-            Self::IncompatibleSchema { .. } => None,
+            Self::IncompatibleSchema { .. } | Self::InvalidConfig(_) => None,
         }
     }
 }
@@ -1667,10 +1671,12 @@ impl<B: ScmControlBackend + Send + Sync + 'static> AuthoritativeMultiRunnerLifec
         runner_id: u64,
         coordinator: Arc<dyn MultiRunnerAdmissionCoordinator>,
     ) {
-        self.admission_coordinators
+        let previous = self
+            .admission_coordinators
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .insert((scope, runner_id), coordinator);
+        drop(previous);
     }
 
     pub fn get_runner_admission_coordinator(
@@ -1849,10 +1855,12 @@ impl<B: ScmControlBackend + Send + Sync + 'static> MultiRunnerLifecycleBackend
             .unwrap_or_else(|p| p.into_inner())
             .remove(local_runner_key);
         if let Some(reg) = removed {
-            self.admission_coordinators
+            let previous = self
+                .admission_coordinators
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .remove(&(reg.scope, reg.runner_id));
+            drop(previous);
         }
     }
 
@@ -3007,11 +3015,18 @@ where
     }
 
     /// Reconciles all enrolled local runners against the single authoritative
-    /// Agent policy (user mode, zen, hard safety, effective probes).
+    /// Agent policy (legacy Auto Lite or v0.3 Enhanced Auto decision).
     pub fn reconcile_runners(
         &self,
         observations: &[PerRunnerObservation],
     ) -> MultiRunnerReconcileReport {
+        if self.config.auto_policy.enhanced_enabled {
+            return crate::reconcile_multi_runners_with_decision(
+                self.runner_registry.registry(),
+                &self.decision,
+                observations,
+            );
+        }
         let globals = GlobalPolicyInputs {
             user_mode: self.config.user_mode,
             zen: self.config.zen,
@@ -4344,14 +4359,21 @@ impl From<ConfigStoreError> for AgentCoreError {
 }
 
 fn validate_schema(config: &AgentConfig) -> Result<(), ConfigStoreError> {
-    if config.schema_version == CONFIG_SCHEMA_VERSION {
-        Ok(())
-    } else {
-        Err(ConfigStoreError::IncompatibleSchema {
+    if config.schema_version != CONFIG_SCHEMA_VERSION {
+        return Err(ConfigStoreError::IncompatibleSchema {
             found: config.schema_version,
             supported: CONFIG_SCHEMA_VERSION,
-        })
+        });
     }
+    config
+        .resource_policy
+        .validate()
+        .map_err(ConfigStoreError::InvalidConfig)?;
+    config
+        .auto_policy
+        .validate()
+        .map_err(ConfigStoreError::InvalidConfig)?;
+    Ok(())
 }
 
 fn decide(config: &AgentConfig, observation: &AgentObservation) -> AdmissionDecision {

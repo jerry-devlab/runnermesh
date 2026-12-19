@@ -222,9 +222,9 @@ pub use runner_observer::{
     RunnerLocalEvidence, RunnerObservation, RunnerSource, WindowsRunnerSource,
 };
 pub use runner_reconcile::{
-    mark_same_scope_collisions, reconcile_multi_runners, GlobalPolicyInputs,
-    MultiRunnerReconcileReport, PerRunnerAchieved, PerRunnerDesired, PerRunnerObservation,
-    PerRunnerPlan, PerRunnerReconcileResult,
+    mark_same_scope_collisions, reconcile_multi_runners, reconcile_multi_runners_with_decision,
+    GlobalPolicyInputs, MultiRunnerReconcileReport, PerRunnerAchieved, PerRunnerDesired,
+    PerRunnerObservation, PerRunnerPlan, PerRunnerReconcileResult,
 };
 pub use runner_registry::{
     EnrollmentState, FileRegistryStore, MemoryRegistryStore, RegistryBackendBinding, RegistryError,

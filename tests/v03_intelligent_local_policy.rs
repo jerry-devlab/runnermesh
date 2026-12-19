@@ -570,8 +570,8 @@ fn node_snapshot_ipc_command_and_mixed_identity_privacy_boundaries() {
         owner: "example-org".to_owned(),
         repository: "example-repo".to_owned(),
     };
-    let private_home_a = PathBuf::from(r"C:\Users\private-user\actions-runner-a");
-    let private_home_b = PathBuf::from(r"C:\Users\private-user\actions-runner-b");
+    let private_home_a = PathBuf::from(r"C:\runners\sample-a");
+    let private_home_b = PathBuf::from(r"C:\runners\sample-b");
     let cred = CredentialReference::new(
         WINDOWS_CREDENTIAL_MANAGER_PROVIDER.to_owned(),
         "runnermesh-secret-cred-key".to_owned(),
@@ -581,13 +581,13 @@ fn node_snapshot_ipc_command_and_mixed_identity_privacy_boundaries() {
     // Runner A: external cross-identity Windows Service (MUST stay OBSERVE_ONLY, never mutated).
     registry.records.push(RunnerRecord {
         local_runner_key: "runner-a-svc".to_owned(),
-        expected_runner_name: "PRIVATE-HOST-RUNNER-A".to_owned(),
+        expected_runner_name: "SAMPLE-HOST-RUNNER-A".to_owned(),
         runner_id: 1001,
         registration_scope: scope.clone(),
         runner_home: private_home_a,
-        work_root: PathBuf::from(r"C:\Users\private-user\work-a"),
+        work_root: PathBuf::from(r"C:\runners\work-a"),
         backend: RegistryBackendBinding::WindowsService {
-            service_name: "actions.runner.private-org-repo.PRIVATE-HOST-A".to_owned(),
+            service_name: "sample-windows-service-a".to_owned(),
         },
         execution_identity_ref: OpaqueIdentityReference::new(
             WINDOWS_SID_SHA256_IDENTITY_PROVIDER,
@@ -603,11 +603,11 @@ fn node_snapshot_ipc_command_and_mixed_identity_privacy_boundaries() {
     // Runner B: same-user UserSession runner.
     registry.records.push(RunnerRecord {
         local_runner_key: "runner-b-user".to_owned(),
-        expected_runner_name: "PRIVATE-HOST-RUNNER-B".to_owned(),
+        expected_runner_name: "SAMPLE-HOST-RUNNER-B".to_owned(),
         runner_id: 1002,
         registration_scope: scope,
         runner_home: private_home_b,
-        work_root: PathBuf::from(r"C:\Users\private-user\work-b"),
+        work_root: PathBuf::from(r"C:\runners\work-b"),
         backend: RegistryBackendBinding::UserSession,
         execution_identity_ref: OpaqueIdentityReference::new(
             WINDOWS_SID_SHA256_IDENTITY_PROVIDER,
@@ -678,15 +678,14 @@ fn node_snapshot_ipc_command_and_mixed_identity_privacy_boundaries() {
 
     let encoded = serde_json::to_string(&node).unwrap();
     for forbidden in [
-        "private-user",
-        "actions-runner-a",
-        "actions-runner-b",
+        "sample-a",
+        "sample-b",
         "work-a",
         "work-b",
-        "PRIVATE-HOST-RUNNER-A",
-        "PRIVATE-HOST-RUNNER-B",
+        "SAMPLE-HOST-RUNNER-A",
+        "SAMPLE-HOST-RUNNER-B",
         "runnermesh-secret-cred-key",
-        "actions.runner.private-org-repo",
+        "sample-windows-service-a",
     ] {
         assert!(
             !encoded.contains(forbidden),
@@ -753,4 +752,196 @@ fn windows_read_only_workstation_observer_is_safe_and_basename_only() {
         assert!(!exe.contains('/'));
         assert!(!exe.contains(':'));
     }
+}
+
+#[test]
+fn enhanced_auto_drives_multi_runner_reconcile_on_battery_app_rule_and_lock() {
+    use runnermesh::{DiscoveredLifecycle, PerRunnerDesired, PerRunnerObservation, PerRunnerPlan};
+
+    let scope = RegistrationScope::Repository {
+        owner: "example-org".to_owned(),
+        repository: "example-repo".to_owned(),
+    };
+    let cred = CredentialReference::new(
+        WINDOWS_CREDENTIAL_MANAGER_PROVIDER.to_owned(),
+        "runnermesh-sample-cred-key".to_owned(),
+    )
+    .unwrap();
+    let mut registry = RunnerRegistry::default();
+    registry.records.push(RunnerRecord {
+        local_runner_key: "runner-b-user".to_owned(),
+        expected_runner_name: "SAMPLE-RUNNER-B".to_owned(),
+        runner_id: 2002,
+        registration_scope: scope,
+        runner_home: PathBuf::from(r"C:\runners\sample-b"),
+        work_root: PathBuf::from(r"C:\runners\work-b"),
+        backend: RegistryBackendBinding::UserSession,
+        execution_identity_ref: OpaqueIdentityReference::new(
+            WINDOWS_SID_SHA256_IDENTITY_PROVIDER,
+            "b".repeat(64),
+        )
+        .unwrap(),
+        enrollment_state: EnrollmentState::Enrolled,
+        desired_enabled: true,
+        managed_admission: true,
+        credential_ref: Some(cred),
+    });
+
+    let mut config = AgentConfig::default();
+    config.auto_policy.enhanced_enabled = true;
+    config.auto_policy.protect_debounce_seconds = 0;
+    config.auto_policy.app_rules.push(AppRule {
+        id: "blender-rule".to_owned(),
+        executable_name: "blender.exe".to_owned(),
+        category: AppRuleCategory::HighPerformance,
+        match_scope: AppMatchScope::AnyRunning,
+        enabled: true,
+    });
+
+    let registry_store = MemoryRegistryStore::default();
+    registry_store.save(&registry).unwrap();
+
+    let obs = Arc::new(Mutex::new(base_observation(fresh_idle_evidence(
+        100_000, 360,
+    ))));
+    let mut core = AgentCore::with_registry_store(
+        DynamicObserver {
+            obs: Arc::clone(&obs),
+        },
+        NoopReconciler,
+        MemoryConfigStore::new(config),
+        test_build(),
+        Box::new(registry_store),
+    )
+    .unwrap();
+
+    let runner_obs = vec![PerRunnerObservation {
+        local_runner_key: "runner-b-user".to_owned(),
+        ownership_verified: true,
+        lifecycle: DiscoveredLifecycle::Listening,
+        worker_present: false,
+        selector_present: Some(true),
+        selector_observation_unknown: false,
+        remote_busy: Some(false),
+        process_evidence_complete: true,
+        legacy_generic_label_routing: false,
+        same_scope_managed_collision: false,
+        scm_state: None,
+        listener_state: Some(DiscoveredLifecycle::Listening),
+        reason_code: None,
+    }];
+
+    // 1. Verified Idle with AC power -> multi-runner reconcile desires Full.
+    core.observe_decide_reconcile().unwrap();
+    let report = core.reconcile_runners(&runner_obs);
+    assert_eq!(report.results.len(), 1);
+    assert_eq!(report.results[0].desired, PerRunnerDesired::Full);
+
+    // 2. Battery power while legacy probes still say Inactive -> Enhanced Auto MUST drive Drained + WithdrawSelector!
+    {
+        let mut ev = fresh_idle_evidence(105_000, 400);
+        ev.power.source = PowerSourceState::Battery;
+        ev.power.battery_percent = Some(60);
+        obs.lock().unwrap().workstation_evidence = Some(ev);
+    }
+    core.observe_decide_reconcile().unwrap();
+    let report = core.reconcile_runners(&runner_obs);
+    assert_eq!(
+        report.results[0].desired,
+        PerRunnerDesired::Drained,
+        "Enhanced Auto Battery denial MUST drive multi-runner reconciliation to Drained"
+    );
+    assert_eq!(report.results[0].plan, PerRunnerPlan::WithdrawSelector);
+
+    // 3. Back on AC, but custom HighPerformance app rule running -> MUST drive Drained + WithdrawSelector!
+    {
+        let mut ev = fresh_idle_evidence(110_000, 420);
+        ev.same_user_running_exes.insert("blender.exe".to_owned());
+        obs.lock().unwrap().workstation_evidence = Some(ev);
+    }
+    core.observe_decide_reconcile().unwrap();
+    let report = core.reconcile_runners(&runner_obs);
+    assert_eq!(
+        report.results[0].desired,
+        PerRunnerDesired::Drained,
+        "Enhanced Auto AppRule denial MUST drive multi-runner reconciliation to Drained"
+    );
+    assert_eq!(report.results[0].plan, PerRunnerPlan::WithdrawSelector);
+
+    // 4. Screen locked with short idle (<300s) -> Lock != Idle -> MUST drive Drained + WithdrawSelector!
+    {
+        let mut ev = fresh_idle_evidence(115_000, 30);
+        ev.session.state = WorkstationSessionState::Locked;
+        obs.lock().unwrap().workstation_evidence = Some(ev);
+    }
+    core.observe_decide_reconcile().unwrap();
+    let report = core.reconcile_runners(&runner_obs);
+    assert_eq!(
+        report.results[0].desired,
+        PerRunnerDesired::Drained,
+        "Enhanced Auto Lock!=Idle MUST drive multi-runner reconciliation to Drained"
+    );
+    assert_eq!(report.results[0].plan, PerRunnerPlan::WithdrawSelector);
+}
+
+#[test]
+fn invalid_on_disk_auto_policy_fails_closed_and_drop_does_not_block_on_slow_io() {
+    // 1. Tampered on-disk agent.json with invalid auto_policy MUST fail closed on load.
+    let dir = temp_dir("tampered-config");
+    let config_path = dir.join("agent.json");
+    let mut cfg = AgentConfig::default();
+    cfg.auto_policy.protect_debounce_seconds = 999; // out of 0..=60 range
+    std::fs::write(&config_path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
+
+    let load_err = FileConfigStore::new(&config_path)
+        .load()
+        .expect_err("tampered out-of-range auto_policy must fail closed on load");
+    assert!(
+        load_err
+            .to_string()
+            .contains("auto-policy-debounce-out-of-range"),
+        "unexpected error: {load_err}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // 2. Dropping BackgroundAdmissionCoordinator while a slow GitHub HTTP call is blocked MUST NOT block caller.
+    let advertise_gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let advertise_started = Arc::new((Mutex::new(false), Condvar::new()));
+    let fake = DelayedFakeCoordinator {
+        advertise_gate: Arc::clone(&advertise_gate),
+        advertise_started: Arc::clone(&advertise_started),
+        fail_transport: Arc::new(AtomicBool::new(false)),
+        labels: Arc::new(Mutex::new(BTreeMap::new())),
+        advertise_calls: Arc::new(AtomicUsize::new(0)),
+        withdraw_calls: Arc::new(AtomicUsize::new(0)),
+    };
+    let bg = BackgroundAdmissionCoordinator::spawn(fake);
+    let scope = RegistrationScope::Repository {
+        owner: "example-org".to_owned(),
+        repository: "example-repo".to_owned(),
+    };
+    let _ = bg.advertise_selector(&scope, 99).unwrap();
+
+    // Wait until background thread is blocked inside slow HTTP call.
+    {
+        let (lock, cv) = &*advertise_started;
+        let mut started = lock.lock().unwrap();
+        while !*started {
+            let (g, _) = cv.wait_timeout(started, Duration::from_secs(2)).unwrap();
+            started = g;
+        }
+    }
+
+    // Drop coordinator BEFORE releasing slow HTTP call -> must return immediately (<100ms)!
+    let drop_start = Instant::now();
+    drop(bg);
+    assert!(
+        drop_start.elapsed() < Duration::from_millis(100),
+        "dropping BackgroundAdmissionCoordinator must not block on in-flight HTTP I/O"
+    );
+
+    // Release gate so detached background thread exits cleanly.
+    let (lock, cv) = &*advertise_gate;
+    *lock.lock().unwrap() = true;
+    cv.notify_all();
 }

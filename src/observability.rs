@@ -634,7 +634,7 @@ fn read_windows_session(now_ms: u64, resumed_at_ms: Option<u64>) -> SessionEvide
                 state: WorkstationSessionState::Locked,
                 resumed_at_ms,
                 observed_at_ms: now_ms,
-                reason_code: Some(static_reason("session-input-desktop-locked")),
+                reason_code: Some(static_reason("session-input-station-locked")),
             };
         }
         return SessionEvidence {
@@ -642,7 +642,7 @@ fn read_windows_session(now_ms: u64, resumed_at_ms: Option<u64>) -> SessionEvide
             state: WorkstationSessionState::Unknown,
             resumed_at_ms,
             observed_at_ms: now_ms,
-            reason_code: Some(static_reason("session-desktop-probe-failed")),
+            reason_code: Some(static_reason("session-station-probe-failed")),
         };
     }
 
@@ -1093,7 +1093,7 @@ mod tests {
     #[test]
     fn basename_extraction_strips_private_directories() {
         assert_eq!(
-            extract_executable_basename(Path::new(r"C:\Users\alice\SecretProject\MyTool.EXE")),
+            extract_executable_basename(Path::new(r"C:\opt\sample-project\MyTool.EXE")),
             Some("mytool.exe".to_owned())
         );
     }
