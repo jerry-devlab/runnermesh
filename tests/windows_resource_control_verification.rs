@@ -267,8 +267,7 @@ mod windows_isolated_verification {
             JobObjects::{AssignProcessToJobObject, CreateJobObjectW},
             Threading::{
                 GetExitCodeProcess, GetPriorityClass, GetProcessTimes, OpenProcess,
-                NORMAL_PRIORITY_CLASS, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
-                PROCESS_TERMINATE,
+                PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
             },
         },
     };
@@ -546,6 +545,14 @@ mod windows_isolated_verification {
         let managed = BurnChild::spawn(cpus.min(4), true);
         let unrelated = BurnChild::spawn(2.min(cpus), false);
 
+        // Record the unrelated process's baseline priority before throttling (hosted CI
+        // runners may spawn test binaries at BELOW_NORMAL_PRIORITY_CLASS).
+        let raw_unrelated_before =
+            unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, unrelated.pid) };
+        assert!(!raw_unrelated_before.is_null() && raw_unrelated_before != INVALID_HANDLE_VALUE);
+        let unrelated_prio_before = unsafe { GetPriorityClass(raw_unrelated_before) };
+        unsafe { CloseHandle(raw_unrelated_before) };
+
         let mut controller = WindowsResourceController::new();
         let cap20 = ModeResourcePolicy {
             cpu_max_percent: Some(20),
@@ -570,15 +577,20 @@ mod windows_isolated_verification {
             status.tracked_process_count
         );
 
-        // Verify unrelated process priority class was NOT altered.
+        // Verify unrelated process priority class was NOT altered (and not moved to Idle).
         let raw_unrelated =
             unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, unrelated.pid) };
         assert!(!raw_unrelated.is_null() && raw_unrelated != INVALID_HANDLE_VALUE);
         let unrelated_prio = unsafe { GetPriorityClass(raw_unrelated) };
         unsafe { CloseHandle(raw_unrelated) };
         assert_eq!(
-            unrelated_prio, NORMAL_PRIORITY_CLASS,
+            unrelated_prio, unrelated_prio_before,
             "unrelated process priority must remain untouched"
+        );
+        assert_ne!(
+            unrelated_prio,
+            windows_sys::Win32::System::Threading::IDLE_PRIORITY_CLASS,
+            "unrelated process must not inherit managed Idle priority"
         );
 
         // Verify unrelated process still consumes CPU freely while managed tree is capped.
@@ -776,7 +788,7 @@ mod windows_isolated_verification {
             work_root: r"C:\fixture\service-runner\_work".into(),
             execution_identity_ref: identity,
             backend: runnermesh::RegistryBackendBinding::WindowsService {
-                service_name: "actions.runner.fixture.service".to_owned(),
+                service_name: "fixture-runner-service".to_owned(),
             },
             desired_enabled: true,
             enrollment_state: runnermesh::EnrollmentState::Enrolled,
