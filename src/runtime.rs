@@ -442,6 +442,21 @@ pub struct AgentSnapshot {
     pub start_on_login_preference: bool,
     pub auto_idle_threshold_seconds: u64,
     pub update_checks_enabled: bool,
+    /// Persisted per-mode Windows native resource coexistence configuration.
+    #[serde(default)]
+    pub resource_policy: crate::ResourcePolicyConfig,
+    /// Dynamically probed host capabilities for Windows native resource control.
+    #[serde(default)]
+    pub resource_capabilities: crate::ResourceControlCapabilities,
+    /// Resolved active resource profile for the current workstation mode/Zen/probes.
+    #[serde(default)]
+    pub active_resource_profile: crate::ResourcePolicyProfileKey,
+    /// Machine reason explaining how `active_resource_profile` was selected.
+    #[serde(default)]
+    pub active_resource_reason_code: Option<ReasonCode>,
+    /// Per-runner target vs kernel-verified effective resource control statuses.
+    #[serde(default)]
+    pub runner_resource_controls: Vec<crate::RunnerResourceControlStatus>,
 }
 
 /// A machine-readable doctor check result.
@@ -510,6 +525,14 @@ pub enum AgentCommand {
     SetUpdateChecksEnabled {
         enabled: bool,
     },
+    /// Persist and apply updated Windows native resource coexistence policy.
+    SetResourcePolicy {
+        policy: crate::ResourcePolicyConfig,
+    },
+    /// Reset Windows native resource policy to recommended defaults and reconcile.
+    ResetResourcePolicyDefaults,
+    /// Re-probe host capabilities and force fresh kernel readback across enrolled runners.
+    ReverifyResourceControl,
     CheckForUpdates,
     OpenConfig,
     OpenDataDirectory,
@@ -855,6 +878,11 @@ mod tests {
             start_on_login_preference: false,
             auto_idle_threshold_seconds: 300,
             update_checks_enabled: true,
+            resource_policy: crate::ResourcePolicyConfig::default(),
+            resource_capabilities: crate::ResourceControlCapabilities::default(),
+            active_resource_profile: crate::ResourcePolicyProfileKey::Work,
+            active_resource_reason_code: None,
+            runner_resource_controls: Vec::new(),
         }
     }
 

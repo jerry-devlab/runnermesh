@@ -1,5 +1,65 @@
 import { invoke } from '@tauri-apps/api/core'
 
+export type ResourcePriorityClass = 'normal' | 'below-normal' | 'idle'
+export type ResourcePolicyProfileKey = 'idle' | 'force-ci' | 'work' | 'gaming' | 'zen' | 'maintenance'
+export type ModeResourcePolicy = {
+  cpu_max_percent: number | null
+  priority_class: ResourcePriorityClass
+  eco_qos: boolean
+  memory_soft_budget_mib: number | null
+}
+export type ResourcePolicyConfig = {
+  enabled: boolean
+  idle: ModeResourcePolicy
+  force_ci: ModeResourcePolicy
+  work: ModeResourcePolicy
+  gaming: ModeResourcePolicy
+  zen: ModeResourcePolicy
+  maintenance: ModeResourcePolicy
+}
+export type CapabilitySupport = 'SUPPORTED' | 'UNSUPPORTED' | 'DEGRADED' | 'UNKNOWN'
+export type ResourceControlCapabilities = {
+  platform_is_windows: boolean
+  windows_build: number
+  logical_cpu_count: number
+  job_object_cpu_rate: CapabilitySupport
+  nested_job_objects: CapabilitySupport
+  process_priority: CapabilitySupport
+  eco_qos: CapabilitySupport
+  memory_monitoring: CapabilitySupport
+  memory_hard_limit_policy: string
+  requires_elevation: boolean
+  notes: string[]
+}
+export type ResourceEnforcementState =
+  | 'DISABLED'
+  | 'IDLE_NO_WORKER'
+  | 'UNRESTRICTED'
+  | 'ENFORCED'
+  | 'PARTIALLY_ENFORCED'
+  | 'OBSERVE_ONLY'
+  | 'UNSUPPORTED'
+  | 'REFUSED'
+export type RunnerResourceControlStatus = {
+  local_runner_key: string
+  backend_kind: string
+  target_profile: ResourcePolicyProfileKey
+  target_policy: ModeResourcePolicy
+  effective_state: ResourceEnforcementState
+  effective_cpu_max_percent: number | null
+  effective_priority_class: ResourcePriorityClass | null
+  effective_eco_qos: boolean | null
+  job_object_attached: boolean
+  tracked_worker_pid: number | null
+  tracked_process_count: number
+  memory_working_set_bytes: number | null
+  memory_peak_working_set_bytes: number | null
+  memory_soft_budget_mib: number | null
+  memory_soft_budget_exceeded: boolean | null
+  reason_code: string | null
+  last_verified_unix_ms: number
+}
+
 export type UiPreferences = { theme: 'system' | 'light' | 'dark'; language: 'system' | 'zh-CN' | 'en-US'; menu_hints_enabled: boolean }
 export type Snapshot = {
   build: { version: string; commit: string }
@@ -17,6 +77,11 @@ export type Snapshot = {
   start_on_login_preference: boolean
   auto_idle_threshold_seconds: number
   update_checks_enabled: boolean
+  resource_policy?: ResourcePolicyConfig
+  resource_capabilities?: ResourceControlCapabilities
+  active_resource_profile?: ResourcePolicyProfileKey
+  active_resource_reason_code?: string | null
+  runner_resource_controls?: RunnerResourceControlStatus[]
 }
 
 export type ResourceSample = {
@@ -139,6 +204,8 @@ export type Action =
   | { action: 'preferences'; ui_preferences: UiPreferences }
   | { action: 'start-on-login' | 'update-checks'; enabled: boolean }
   | { action: 'idle-threshold'; seconds: number }
+  | { action: 'set-resource-policy'; policy: ResourcePolicyConfig }
+  | { action: 'reset-resource-policy' | 'reverify-resource-control' }
 
 export async function call<Key extends keyof Replies>(action: Action, expected: Key): Promise<Replies[Key]> {
   const reply = await invoke<Reply>('agent', { action })

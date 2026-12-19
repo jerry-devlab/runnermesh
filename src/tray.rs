@@ -1283,6 +1283,11 @@ mod tests {
             start_on_login_preference: false,
             auto_idle_threshold_seconds: 300,
             update_checks_enabled: true,
+            resource_policy: crate::ResourcePolicyConfig::default(),
+            resource_capabilities: crate::ResourceControlCapabilities::default(),
+            active_resource_profile: crate::ResourcePolicyProfileKey::Work,
+            active_resource_reason_code: None,
+            runner_resource_controls: Vec::new(),
         }
     }
 

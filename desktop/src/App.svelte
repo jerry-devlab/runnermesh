@@ -3,6 +3,7 @@
   import { listen } from '@tauri-apps/api/event'
   import TitleBar from './TitleBar.svelte'
   import Overview from './Overview.svelte'
+  import ResourcePolicyPanel from './ResourcePolicyPanel.svelte'
   import { cachedInventory, call, hostMetrics, isSandbox, takeTrayNavigation, traySnapshot } from './bridge'
   import type { Action, Candidate, Doctor, FleetBucket, HostMetrics, Inventory, InventorySource, InventoryStatus, Locations, ResourceSample, Runner, Snapshot, TraySnapshot, UiPreferences } from './bridge'
   import { fleetBucket, fleetLabels, fleetOrder, runnerDisplayState } from './fleet'
@@ -326,10 +327,11 @@
     if (tab === 'paths') void loadLocations(runner?.local_runner_key ?? '')
   }
 
-  async function run(action: Action, label: string, reply: 'runners' | 'accepted') {
-    if (busy) return
+  async function run(action: Action, label: string, reply: 'runners' | 'accepted'): Promise<boolean> {
+    if (busy) return false
     busy = true; problem = ''; feed = ''
     if (action.action === 'configure-admission') admissionConfigProblem = ''
+    let ok = false
     try {
       if (reply === 'runners') {
         const result = await call(action, 'runners')
@@ -337,10 +339,12 @@
         feed = `${result.applied ? 'Agent 已保存请求' : 'Agent 未应用请求'}${reason ? ` · ${reason}` : ''}`
         if (result.partial_failure) feed += ' · 有项目未完成'
         if (action.action === 'configure-admission') admissionConfigProblem = reason ?? feed
+        ok = result.applied && !result.partial_failure
       } else {
         const result = await call(action, 'accepted')
         snapshot = result.snapshot
         feed = 'Agent 已受理'
+        ok = true
       }
       history = [{ time: now(), label, result: feed }, ...history].slice(0, 30)
     } catch (error) {
@@ -348,6 +352,7 @@
       if (action.action === 'configure-admission') admissionConfigProblem = problem
       history = [{ time: now(), label, result: problem }, ...history].slice(0, 30)
     } finally { busy = false; await refresh() }
+    return ok
   }
 
   async function request(title: string, explanation: string, action: Action) {
@@ -612,9 +617,14 @@
         onRunners={openRunners} onScan={openScan} onPolicy={() => go('policy')} onConnection={() => go('connection')}
         reasonText={(code) => observationReasons[code] ?? code}/>
     {:else if page === 'policy'}
-      <header class="heading"><div><h1>资源策略</h1><p>由 Agent 应用模式、Zen 和探针设置。</p></div></header>
-      {#if snapshot}<div class="split"><section class="card"><header class="card-head"><h2>工作站策略</h2></header><div class="detail settings"><label>工作模式<select value={snapshot.user_mode} disabled={busy || !connected} onchange={(event) => run({ action: 'mode', mode: event.currentTarget.value }, '设置工作模式', 'accepted')}>{#each modes as [key,label]}<option value={key}>{label}</option>{/each}</select></label><label>自动空闲阈值<select value={String(snapshot.auto_idle_threshold_seconds)} disabled={busy || !connected} onchange={(event) => run({ action: 'idle-threshold', seconds: +event.currentTarget.value }, '设置空闲阈值', 'accepted')}><option value="300">5 分钟</option><option value="600">10 分钟</option><option value="900">15 分钟</option></select></label><button disabled={busy || !connected} onclick={() => snapshot && run({ action: 'zen', zen: snapshot.zen === 'enabled' ? 'disabled' : 'enabled' }, '切换 Zen', 'accepted')}>{snapshot.zen === 'enabled' ? '退出 Zen' : '开启 Zen'}</button></div></section>
-      <section class="card"><header class="card-head"><h2>自动模式探针</h2></header><div class="detail settings">{#each snapshot.probes as probe (probe.id)}<label class="check"><input type="checkbox" checked={probe.enabled} disabled={busy || !connected} onchange={(event) => run({ action: 'probe', probe_id: probe.id, enabled: event.currentTarget.checked }, `设置探针 ${probe.id}`, 'accepted')} />{probe.id}<small>{probe.runtime_state}</small></label>{:else}<p class="muted">暂无探针快照。</p>{/each}</div></section></div>{/if}
+      <header class="heading"><div><h1>资源策略</h1><p>由 Agent 统一管理工作站模式、Zen、探针以及 Windows 原生资源控制。</p></div></header>
+      {#if snapshot}
+        <div class="split">
+          <section class="card"><header class="card-head"><h2>工作站策略</h2></header><div class="detail settings"><label>工作模式<select value={snapshot.user_mode} disabled={busy || !connected} onchange={(event) => run({ action: 'mode', mode: event.currentTarget.value }, '设置工作模式', 'accepted')}>{#each modes as [key,label]}<option value={key}>{label}</option>{/each}</select></label><label>自动空闲阈值<select value={String(snapshot.auto_idle_threshold_seconds)} disabled={busy || !connected} onchange={(event) => run({ action: 'idle-threshold', seconds: +event.currentTarget.value }, '设置空闲阈值', 'accepted')}><option value="300">5 分钟</option><option value="600">10 分钟</option><option value="900">15 分钟</option></select></label><button disabled={busy || !connected} onclick={() => snapshot && run({ action: 'zen', zen: snapshot.zen === 'enabled' ? 'disabled' : 'enabled' }, '切换 Zen', 'accepted')}>{snapshot.zen === 'enabled' ? '退出 Zen' : '开启 Zen'}</button></div></section>
+          <section class="card"><header class="card-head"><h2>自动模式探针</h2></header><div class="detail settings">{#each snapshot.probes as probe (probe.id)}<label class="check"><input type="checkbox" checked={probe.enabled} disabled={busy || !connected} onchange={(event) => run({ action: 'probe', probe_id: probe.id, enabled: event.currentTarget.checked }, `设置探针 ${probe.id}`, 'accepted')} />{probe.id}<small>{probe.runtime_state}</small></label>{:else}<p class="muted">暂无探针快照。</p>{/each}</div></section>
+        </div>
+        <ResourcePolicyPanel {snapshot} records={rows} {connected} {busy} onRun={run} />
+      {/if}
     {:else if page === 'activity'}
       <header class="heading"><div><h1>操作轨迹</h1><p>本窗口发送的 Agent 请求及返回结果。</p></div></header>
       <section class="card">{#each history as entry}<div class="history"><time>{entry.time}</time><span><strong>{entry.label}</strong><small>{entry.result}</small></span></div>{:else}<p class="empty">本窗口暂无操作。</p>{/each}</section>

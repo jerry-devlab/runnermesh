@@ -41,12 +41,14 @@ A single workstation may contain multiple registered official GitHub self-hosted
 
 Qualification note: `v0.2.0-rc.2` remains the latest public GitHub pre-release. `0.2.0-rc.4` underwent live workstation testing that surfaced mixed-identity observation and UTF-16LE credential defects fixed in `0.2.0-rc.5`. `0.2.0-rc.5` passed hosted CI and isolated upgrade/rollback verification, with live workstation activation and Tx-2 qualification still pending.
 
-### v0.2-B — Native Windows resource coexistence (Active next milestone on `main`)
+### v0.2-B — Native Windows resource coexistence (`0.2.0-rc.6` implemented & isolated-verified on `main`)
 
-- [ ] Exact owned Worker process-tree binding and Windows Job Object capability model.
-- [ ] Bounded CPU/memory native policy profiles, EcoQoS where supported, foreground-friendly control.
-- [ ] Recovery after restart/suspend, unattachable/unsupported backend reporting, explanation and measured overhead.
-- [ ] One scoped authorized real-workload verification; foreground safety and non-destructive Worker behavior remain invariants.
+See [ADR 0007](adr/0007-windows-native-resource-control.md) and [resource-policy.md](resource-policy.md).
+
+- [x] Exact owned Worker process-tree binding, PID-reuse verification, and Windows Job Object capability probing without elevation.
+- [x] Configurable per-mode CPU hard-cap (Job Objects), process priority, EcoQoS where supported, and working-set memory monitoring with soft budget feedback (zero hard-memory OOM kills on active CI builds).
+- [x] Agent restart survival (no `KILL_ON_JOB_CLOSE`), explicit `OBSERVE_ONLY` degradation for external Windows Service runners, Desktop Resource Policy UI over Named Pipe IPC, and isolated CPU-workload measurement proof.
+- [ ] One scoped Owner-authorized live workstation activation + real-Runner workload observation.
 
 `THROTTLED` receives an enforced meaning only when a backend actually proves it. v0.2-A can be demonstrated and Owner-dogfooded as an isolated feature candidate, but publish a stable v0.2 release only after the explicitly chosen v0.2 release gate has accepted its intended scope.
 

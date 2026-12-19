@@ -74,9 +74,9 @@ small, .muted { color: var(--muted); }
 .row-control { margin-inline-end: 6px; padding-inline: 5px; font-size: 11px; }
 .status { display: inline-block; width: fit-content; padding: 1px 5px; border-radius: 4px; color: var(--muted); background: var(--sidebar); font-size: 11px; white-space: nowrap; }
 .status::before { content: '•'; margin-inline-end: 3px; }
-.status[data-state='ENABLED'] { color: var(--good); background: var(--good-soft); }
-.status[data-state='BUSY'] { color: var(--accent); background: var(--accent-soft); }
-.status:is([data-state='DRAINING'], [data-state='REFUSED']) { color: var(--warning); background: var(--warning-soft); }
+.status[data-state='ENABLED'], .status[data-state='SUPPORTED'], .status[data-state='ENFORCED'] { color: var(--good); background: var(--good-soft); }
+.status[data-state='BUSY'], .status[data-state='UNRESTRICTED'] { color: var(--accent); background: var(--accent-soft); }
+.status:is([data-state='DRAINING'], [data-state='REFUSED'], [data-state='PARTIALLY_ENFORCED'], [data-state='DEGRADED'], [data-state='UNSUPPORTED']) { color: var(--warning); background: var(--warning-soft); }
 .detail { min-width: 0; border-top: 1px solid var(--rule); padding: 11px; overflow-wrap: anywhere; }
 .tags { margin-top: 4px; }
 .segments { display: inline-flex; flex-wrap: wrap; gap: 2px; margin-block: 10px 6px; padding: 2px; border: 1px solid var(--border); background: var(--bg); border-radius: 6px; }
@@ -125,3 +125,8 @@ dialog p { margin-block: 8px 12px; }
 .scan-source p { overflow-wrap: anywhere; }
 .scan-source p strong { margin-inline-end: 7px; }
 .scan-source.highlighted { border-radius: 5px; outline: 2px solid var(--accent); outline-offset: 0; }
+.policy-section { margin-top: 13px; }
+.policy-runner-list { display: grid; gap: 10px; }
+.policy-runner-item { padding: 9px 11px; border: 1px solid var(--border); border-radius: 7px; background: var(--bg); }
+.policy-runner-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin-bottom: 6px; }
+.policy-runner-head .status { margin-inline-start: auto; }
