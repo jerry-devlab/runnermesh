@@ -14,7 +14,8 @@ See [ADR 0007](adr/0007-windows-native-resource-control.md) for the complete arc
   - EcoQoS (`ProcessPowerThrottling` / `EXECUTION_SPEED`) where supported on Windows 10 2004+ / Windows 11, verified via `GetProcessInformation`.
   - Process-tree memory working-set / peak monitoring with optional configurable soft budget warning (`memory_soft_budget_mib`). Hard memory commit limits are **disabled** on normal runner profiles so active CI builds are never abruptly OOM-killed.
 - **Separation from admission**: Resource control and GitHub Actions `runnermesh-admit` admission are strictly independent dimensions. Throttling never grants new work and never substitutes for two-phase admission withdrawal.
-- **Target vs effective truth**: `AgentSnapshot` reports persisted `resource_policy`, dynamically probed `resource_capabilities`, active resolved profile, and per-runner kernel-verified `runner_resource_controls` with explicit machine `reason_code`s for `OBSERVE_ONLY`, `PARTIALLY_ENFORCED`, `UNSUPPORTED`, and `REFUSED`.
+- **Opt-in default**: `AgentConfig.resource_policy.enabled` defaults to `false` (observe-only) for fresh installs and legacy `agent.json` upgrades until the user explicitly enables resource control. When disabled, the controller restores only attributes it previously mutated (including degraded non-Job targets) and remains strictly read-only thereafter.
+- **Target vs effective truth**: `AgentSnapshot` reports persisted `resource_policy`, dynamically probed `resource_capabilities`, active resolved profile, and per-runner kernel-verified `runner_resource_controls` with explicit machine `reason_code`s for `OBSERVE_ONLY`, `PARTIALLY_ENFORCED` (including live child Job-attachment or attribute failures), `UNSUPPORTED`, and `REFUSED`.
 
 ## Mode precedence
 

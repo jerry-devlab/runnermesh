@@ -153,7 +153,7 @@
             disabled={!connected || busy || (!cpuSupported && !prioritySupported && !ecoQosSupported)}
             onchange={(event) => toggleEnabled(event.currentTarget.checked)}
           />
-          启用 Windows 原生资源控制（仅作用于本用户会话受管 Worker 进程树）
+          启用 Windows 原生资源控制（默认仅观察，由用户主动启用；仅作用于本用户会话受管 Worker 进程树）
         </label>
       {/if}
       <p class="muted">

@@ -36,7 +36,7 @@ impl AgentReconciler for NoopReconciler {
 
 fn test_build() -> BuildProvenance {
     BuildProvenance {
-        version: "0.2.0-rc.6".to_owned(),
+        version: "0.2.0-rc.7".to_owned(),
         commit: "0".repeat(40),
         channel: "test".to_owned(),
         target: "x86_64-pc-windows-msvc".to_owned(),
@@ -173,6 +173,10 @@ fn legacy_agent_json_without_resource_policy_loads_cleanly() {
     std::fs::write(&path, legacy_json).unwrap();
     let store = FileConfigStore::new(path);
     let loaded: AgentConfig = store.load().unwrap().expect("legacy config must load");
+    assert!(
+        !loaded.resource_policy.enabled,
+        "legacy config upgrade must default to observe-only (enabled=false)"
+    );
     assert_eq!(loaded.resource_policy, ResourcePolicyConfig::default());
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -795,7 +799,10 @@ mod windows_isolated_verification {
             managed_admission: false,
             credential_ref: None,
         };
-        let cfg = ResourcePolicyConfig::default();
+        let cfg = ResourcePolicyConfig {
+            enabled: true,
+            ..Default::default()
+        };
         let resolved = runnermesh::resolve_resource_policy(
             &cfg,
             UserMode::Gaming,
@@ -815,5 +822,168 @@ mod windows_isolated_verification {
             Some("resource-external-service-observe-only")
         );
         assert!(!statuses[0].job_object_attached);
+    }
+
+    #[test]
+    fn disabled_controller_stays_observe_only_and_restores_non_job_mutated_attributes_only() {
+        use std::ffi::c_void;
+        use windows_sys::Win32::System::Threading::{
+            ProcessPowerThrottling, SetPriorityClass, SetProcessInformation,
+            BELOW_NORMAL_PRIORITY_CLASS, IDLE_PRIORITY_CLASS,
+            PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+            PROCESS_POWER_THROTTLING_STATE, PROCESS_SET_INFORMATION,
+        };
+
+        fn set_external_priority_and_eco(pid: u32, raw_prio: u32, eco: bool) {
+            let raw = unsafe {
+                OpenProcess(
+                    PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION,
+                    0,
+                    pid,
+                )
+            };
+            assert!(!raw.is_null() && raw != INVALID_HANDLE_VALUE);
+            assert_ne!(unsafe { SetPriorityClass(raw, raw_prio) }, 0);
+            let state = PROCESS_POWER_THROTTLING_STATE {
+                Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+                ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+                StateMask: if eco {
+                    PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+                } else {
+                    0
+                },
+            };
+            assert_ne!(
+                unsafe {
+                    SetProcessInformation(
+                        raw,
+                        ProcessPowerThrottling,
+                        (&state as *const PROCESS_POWER_THROTTLING_STATE).cast::<c_void>(),
+                        std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+                    )
+                },
+                0
+            );
+            unsafe { CloseHandle(raw) };
+        }
+
+        let worker = BurnChild::spawn(1, false);
+        // Set pre-existing custom priority (BelowNormal) and EcoQoS (true) externally.
+        set_external_priority_and_eco(worker.pid, BELOW_NORMAL_PRIORITY_CLASS, true);
+
+        let mut controller = WindowsResourceController::new();
+        let gaming_no_job = ModeResourcePolicy {
+            cpu_max_percent: None, // No Job Object attached (degraded/priority+eco path)
+            priority_class: ResourcePriorityClass::Idle,
+            eco_qos: true,
+            memory_soft_budget_mib: None,
+        };
+
+        // 1. Disabled from start: must stay strictly observe-only across repeated ticks and
+        // NEVER overwrite pre-existing BelowNormal priority or EcoQoS=true.
+        for tick in 0..2 {
+            let disabled = controller.reconcile_isolated_process_tree(
+                "iso-disabled-observe",
+                worker.pid,
+                worker.creation_time_us,
+                ResourcePolicyProfileKey::Gaming,
+                &gaming_no_job,
+                false,
+                now_ms() + tick * 100,
+            );
+            assert_eq!(disabled.effective_state, ResourceEnforcementState::Disabled);
+            assert_eq!(
+                disabled.reason_code.as_ref().map(|r| r.as_str()),
+                Some("resource-control-disabled")
+            );
+            assert!(!disabled.job_object_attached);
+            assert_eq!(
+                disabled.effective_priority_class,
+                Some(ResourcePriorityClass::BelowNormal),
+                "disabled controller must not overwrite pre-existing priority"
+            );
+            assert_eq!(
+                disabled.effective_eco_qos,
+                Some(true),
+                "disabled controller must not overwrite pre-existing EcoQoS"
+            );
+        }
+
+        // 2. Enable controller on a non-Job policy (cpu_max_percent = None):
+        // Controller mutates ONLY priority (BelowNormal -> Idle); EcoQoS already matches true.
+        let enforced = controller.reconcile_isolated_process_tree(
+            "iso-disabled-observe",
+            worker.pid,
+            worker.creation_time_us,
+            ResourcePolicyProfileKey::Gaming,
+            &gaming_no_job,
+            true,
+            now_ms() + 300,
+        );
+        assert_eq!(enforced.effective_state, ResourceEnforcementState::Enforced);
+        assert!(
+            !enforced.job_object_attached,
+            "priority-only policy must exercise the non-Job degraded restore path"
+        );
+        assert_eq!(
+            enforced.effective_priority_class,
+            Some(ResourcePriorityClass::Idle)
+        );
+        assert_eq!(enforced.effective_eco_qos, Some(true));
+
+        // 3. Disable controller: must restore controller-mutated priority back to BelowNormal
+        // on the non-Job path, while preserving pre-existing EcoQoS=true untouched.
+        let after_disable = controller.reconcile_isolated_process_tree(
+            "iso-disabled-observe",
+            worker.pid,
+            worker.creation_time_us,
+            ResourcePolicyProfileKey::Gaming,
+            &gaming_no_job,
+            false,
+            now_ms() + 400,
+        );
+        assert_eq!(
+            after_disable.effective_state,
+            ResourceEnforcementState::Disabled
+        );
+        assert!(!after_disable.job_object_attached);
+        assert_eq!(
+            after_disable.effective_priority_class,
+            Some(ResourcePriorityClass::BelowNormal),
+            "non-Job mutated priority must restore to its pre-mutation original value"
+        );
+        assert_eq!(
+            after_disable.effective_eco_qos,
+            Some(true),
+            "attribute never mutated by controller must remain untouched on disable"
+        );
+
+        // 4. External mutation while disabled must remain untouched on subsequent disabled ticks.
+        set_external_priority_and_eco(worker.pid, IDLE_PRIORITY_CLASS, false);
+        let observe_again = controller.reconcile_isolated_process_tree(
+            "iso-disabled-observe",
+            worker.pid,
+            worker.creation_time_us,
+            ResourcePolicyProfileKey::Gaming,
+            &gaming_no_job,
+            false,
+            now_ms() + 500,
+        );
+        assert_eq!(
+            observe_again.effective_state,
+            ResourceEnforcementState::Disabled
+        );
+        assert_eq!(
+            observe_again.effective_priority_class,
+            Some(ResourcePriorityClass::Idle),
+            "disabled controller must stop writing priority after one-time restore"
+        );
+        assert_eq!(
+            observe_again.effective_eco_qos,
+            Some(false),
+            "disabled controller must stop writing EcoQoS after one-time restore"
+        );
+
+        worker.stop_gracefully();
     }
 }

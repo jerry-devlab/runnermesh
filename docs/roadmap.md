@@ -41,7 +41,7 @@ A single workstation may contain multiple registered official GitHub self-hosted
 
 Qualification note: `v0.2.0-rc.2` remains the latest public GitHub pre-release. `0.2.0-rc.4` underwent live workstation testing that surfaced mixed-identity observation and UTF-16LE credential defects fixed in `0.2.0-rc.5`. `0.2.0-rc.5` passed hosted CI and isolated upgrade/rollback verification, with live workstation activation and Tx-2 qualification still pending.
 
-### v0.2-B — Native Windows resource coexistence (`0.2.0-rc.6` implemented & isolated-verified on `main`)
+### v0.2-B — Native Windows resource coexistence (`0.2.0-rc.7` hardened on `main`; supersedes `0.2.0-rc.6` candidate)
 
 See [ADR 0007](adr/0007-windows-native-resource-control.md) and [resource-policy.md](resource-policy.md).
 
