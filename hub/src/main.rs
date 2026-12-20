@@ -32,7 +32,9 @@ fn print_usage() {
 commands:
   serve [--bind 127.0.0.1:8787] [--data-dir <dir>] [--config <file.json>]
   version [--json]
+  status (--data-dir <dir> | --config <file.json>) [--json]
   doctor (--data-dir <dir> | --config <file.json>) [--json]
+  backup (--data-dir <dir> | --config <file.json>) --output <file.db> [--json]
   provision-node (--data-dir <dir> | --config <file.json>) --node-id <id> [--alias <alias>] [--ttl-secs 900] [--json]
   provision-viewer (--data-dir <dir> | --config <file.json>) --label <label> [--ttl-secs <secs>] [--json]
   revoke-token (--data-dir <dir> | --config <file.json>) --token-id <id> [--json]
@@ -72,7 +74,9 @@ async fn main() {
 
     let result = match cmd {
         "version" => run_version(as_json),
+        "status" => run_status(rest, as_json),
         "doctor" => run_doctor(rest, as_json),
+        "backup" => run_backup(rest, as_json),
         "provision-node" => run_provision_node(rest, as_json),
         "provision-viewer" => run_provision_viewer(rest, as_json),
         "revoke-token" => run_revoke_token(rest, as_json),
@@ -128,6 +132,57 @@ fn resolve_store_config(args: &[String]) -> Result<(PathBuf, HubPolicyBounds), S
         return Ok((parsed.data_dir, parsed.bounds));
     }
     Err("missing required --data-dir <dir> or --config <file.json>".to_owned())
+}
+
+fn run_status(args: &[String], as_json: bool) -> Result<(), String> {
+    let (dir, _bounds) = resolve_store_config(args)?;
+    let status = HubStore::inspect_readonly(&dir).map_err(|e| e.to_string())?;
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&status).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "status read_only={} db_exists={} schema_v={:?} compatible={} nodes={} active_credentials={} history_rows={}",
+            status.read_only,
+            status.db_exists,
+            status.schema_version,
+            status.schema_compatible,
+            status.registered_nodes,
+            status.active_credentials,
+            status.history_rows
+        );
+    }
+    Ok(())
+}
+
+fn run_backup(args: &[String], as_json: bool) -> Result<(), String> {
+    let (dir, bounds) = resolve_store_config(args)?;
+    let out = flag_value(args, "--output")?
+        .ok_or_else(|| "missing required --output <absolute-path>".to_owned())?;
+    let store = HubStore::open(&dir, bounds).map_err(|e| e.to_string())?;
+    let receipt = store
+        .backup_to(&PathBuf::from(out))
+        .map_err(|e| e.to_string())?;
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&receipt).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "backup ok={} path={} bytes={} integrity={} nodes={} credentials={} history_rows={}",
+            receipt.ok,
+            receipt.output_path,
+            receipt.size_bytes,
+            receipt.integrity_check,
+            receipt.registered_nodes,
+            receipt.active_credentials,
+            receipt.history_rows
+        );
+    }
+    Ok(())
 }
 
 fn run_doctor(args: &[String], as_json: bool) -> Result<(), String> {
@@ -306,7 +361,20 @@ async fn run_serve(args: &[String]) -> Result<(), String> {
         .parse()
         .map_err(|_| format!("invalid bind socket address: {}", cfg.bind))?;
     let store = Arc::new(HubStore::open(&cfg.data_dir, cfg.bounds).map_err(|e| e.to_string())?);
-    let state = HubAppState::new(store);
+    // Initial bounded retention sweep so offline/idle nodes expire stale history on startup.
+    let _ = store.prune_expired_history(now_unix_ms(), 5_000);
+
+    let sweep_store = Arc::clone(&store);
+    let sweep_task = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(600));
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            let _ = sweep_store.prune_expired_history(now_unix_ms(), 5_000);
+        }
+    });
+
+    let state = HubAppState::new(Arc::clone(&store));
     let router = build_router(state);
 
     let listener = tokio::net::TcpListener::bind(addr)
@@ -319,10 +387,34 @@ async fn run_serve(args: &[String]) -> Result<(), String> {
         "runnermesh-hub {HUB_VERSION} listening on http://{local_addr} (headless observation API v{MESH_PROTOCOL_SCHEMA_VERSION})"
     );
 
-    axum::serve(listener, router)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
+    let serve_res = axum::serve(listener, router)
+        .with_graceful_shutdown(shutdown_signal())
         .await
-        .map_err(|e| format!("hub server error: {e}"))
+        .map_err(|e| format!("hub server error: {e}"));
+
+    sweep_task.abort();
+    let _ = store.checkpoint_wal();
+    serve_res
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                if let Some(ref mut s) = sigterm {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }

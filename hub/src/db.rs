@@ -17,7 +17,7 @@ use runnermesh_protocol::{
     DEFAULT_STALE_AFTER_SECS, MAX_HISTORY_LIMIT, MAX_NODES_PAGE_LIMIT,
     MESH_PROTOCOL_SCHEMA_VERSION,
 };
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
@@ -212,6 +212,33 @@ pub struct HubDoctorReport {
     pub history_rows: usize,
 }
 
+/// Strictly read-only preflight status of `runnermesh-hub status`.
+/// Never creates directories, never opens read-write, never runs migrations.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HubReadOnlyStatus {
+    pub read_only: bool,
+    pub db_exists: bool,
+    pub schema_version: Option<u32>,
+    pub expected_schema_version: u32,
+    pub schema_compatible: bool,
+    pub registered_nodes: usize,
+    pub active_credentials: usize,
+    pub history_rows: usize,
+}
+
+/// Receipt emitted by `runnermesh-hub backup` using the SQLite Online Backup API.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HubBackupReceipt {
+    pub ok: bool,
+    pub output_path: String,
+    pub size_bytes: u64,
+    pub integrity_check: String,
+    pub schema_version: u32,
+    pub registered_nodes: usize,
+    pub active_credentials: usize,
+    pub history_rows: usize,
+}
+
 /// Typed storage/authorization errors mapped cleanly to HTTP status codes.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum HubStoreError {
@@ -331,6 +358,196 @@ impl HubStore {
 
     pub fn db_path(&self) -> &Path {
         &self.db_path
+    }
+
+    /// Strictly read-only inspection for external lifecycle preflight (`runnermesh-hub status`).
+    /// Opens SQLite with `SQLITE_OPEN_READ_ONLY`; never creates files, mutates WAL, or runs migrations.
+    pub fn inspect_readonly(data_dir: &Path) -> Result<HubReadOnlyStatus, HubStoreError> {
+        let db_path = data_dir.join("hub.db");
+        if !db_path.is_file() {
+            return Ok(HubReadOnlyStatus {
+                read_only: true,
+                db_exists: false,
+                schema_version: None,
+                expected_schema_version: HUB_DB_SCHEMA_VERSION,
+                schema_compatible: false,
+                registered_nodes: 0,
+                active_credentials: 0,
+                history_rows: 0,
+            });
+        }
+        let conn = Connection::open_with_flags(
+            &db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|e| HubStoreError::Internal(format!("read-only sqlite open failed: {e}")))?;
+        let schema_version: Option<u32> = conn
+            .query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
+                row.get::<_, Option<u32>>(0)
+            })
+            .ok()
+            .flatten();
+        let registered_nodes: i64 = conn
+            .query_row("SELECT COUNT(*) FROM nodes", [], |row| row.get(0))
+            .unwrap_or(0);
+        let active_credentials: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM credentials WHERE revoked_at_ms IS NULL",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
+        let history_rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM snapshot_history", [], |row| {
+                row.get(0)
+            })
+            .unwrap_or(0);
+        Ok(HubReadOnlyStatus {
+            read_only: true,
+            db_exists: true,
+            schema_version,
+            expected_schema_version: HUB_DB_SCHEMA_VERSION,
+            schema_compatible: schema_version == Some(HUB_DB_SCHEMA_VERSION),
+            registered_nodes: registered_nodes.max(0) as usize,
+            active_credentials: active_credentials.max(0) as usize,
+            history_rows: history_rows.max(0) as usize,
+        })
+    }
+
+    /// Runs a bounded global history retention sweep across ALL nodes (including offline/idle nodes).
+    /// Preserves `nodes.latest_snapshot_json` so last-known state remains explicitly STALE/OFFLINE.
+    /// Logical row deletion does not claim physical SQLite file shrink.
+    pub fn prune_expired_history(
+        &self,
+        now_ms: u64,
+        max_delete_rows: usize,
+    ) -> Result<usize, HubStoreError> {
+        let cutoff_ms = now_ms.saturating_sub(
+            self.bounds
+                .history_retention_hours
+                .saturating_mul(3_600_000),
+        );
+        let limit = max_delete_rows.clamp(1, 10_000) as i64;
+        let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+        let deleted = tx
+            .execute(
+                "DELETE FROM snapshot_history
+                 WHERE id IN (
+                     SELECT id FROM snapshot_history WHERE received_at_ms < ?1 LIMIT ?2
+                 )",
+                params![cutoff_ms as i64, limit],
+            )
+            .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+        tx.commit()
+            .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+        Ok(deleted)
+    }
+
+    /// Flushes and truncates the SQLite WAL cleanly during graceful shutdown.
+    pub fn checkpoint_wal(&self) -> Result<(), HubStoreError> {
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .map_err(|e| HubStoreError::Internal(format!("wal checkpoint failed: {e}")))
+    }
+
+    /// Creates a consistent, verified SQLite snapshot using the Online Backup API without
+    /// exporting raw credentials (DB contains verification hashes only).
+    pub fn backup_to(&self, output_path: &Path) -> Result<HubBackupReceipt, HubStoreError> {
+        if !output_path.is_absolute() {
+            return Err(HubStoreError::BadRequest(
+                "hub-backup-path-must-be-absolute",
+            ));
+        }
+        if output_path == self.db_path {
+            return Err(HubStoreError::BadRequest(
+                "hub-backup-cannot-overwrite-live-db",
+            ));
+        }
+        if let Some(parent) = output_path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| HubStoreError::Internal(format!("create backup dir failed: {e}")))?;
+        }
+        let tmp_path = output_path.with_extension(format!("db.tmp.{}", std::process::id()));
+        if tmp_path.exists() {
+            let _ = fs::remove_file(&tmp_path);
+        }
+
+        {
+            let src = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+            let mut dst = Connection::open(&tmp_path)
+                .map_err(|e| HubStoreError::Internal(format!("open backup target failed: {e}")))?;
+            restrict_file_permissions(&tmp_path)?;
+            let backup = rusqlite::backup::Backup::new(&src, &mut dst)
+                .map_err(|e| HubStoreError::Internal(format!("sqlite backup init failed: {e}")))?;
+            backup
+                .run_to_completion(256, std::time::Duration::from_millis(5), None)
+                .map_err(|e| HubStoreError::Internal(format!("sqlite backup run failed: {e}")))?;
+        }
+
+        // Verify the freshly created backup copy independently before atomic commit.
+        let verify_conn = Connection::open_with_flags(
+            &tmp_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            HubStoreError::Internal(format!("open backup verify failed: {e}"))
+        })?;
+        let integrity: String = verify_conn
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .map_err(|e| {
+                let _ = fs::remove_file(&tmp_path);
+                HubStoreError::Internal(e.to_string())
+            })?;
+        let schema_version: u32 = verify_conn
+            .query_row(
+                "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let registered_nodes: i64 = verify_conn
+            .query_row("SELECT COUNT(*) FROM nodes", [], |r| r.get(0))
+            .unwrap_or(0);
+        let active_credentials: i64 = verify_conn
+            .query_row(
+                "SELECT COUNT(*) FROM credentials WHERE revoked_at_ms IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let history_rows: i64 = verify_conn
+            .query_row("SELECT COUNT(*) FROM snapshot_history", [], |r| r.get(0))
+            .unwrap_or(0);
+        drop(verify_conn);
+
+        if integrity != "ok" || schema_version != HUB_DB_SCHEMA_VERSION {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(HubStoreError::Internal(format!(
+                "backup verification failed: integrity={integrity} schema={schema_version}"
+            )));
+        }
+
+        fs::rename(&tmp_path, output_path).map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            HubStoreError::Internal(format!("commit backup file failed: {e}"))
+        })?;
+        restrict_file_permissions(output_path)?;
+        let size_bytes = fs::metadata(output_path).map(|m| m.len()).unwrap_or(0);
+
+        Ok(HubBackupReceipt {
+            ok: true,
+            output_path: output_path.display().to_string(),
+            size_bytes,
+            integrity_check: integrity,
+            schema_version,
+            registered_nodes: registered_nodes.max(0) as usize,
+            active_credentials: active_credentials.max(0) as usize,
+            history_rows: history_rows.max(0) as usize,
+        })
     }
 
     /// Runs integrity and schema verification for `runnermesh-hub doctor`.
@@ -1153,9 +1370,17 @@ impl HubStore {
         }
 
         let mut points = Vec::new();
-        let since = since_ms
+        let retention_cutoff_ms = server_now_ms.saturating_sub(
+            self.bounds
+                .history_retention_hours
+                .saturating_mul(3_600_000),
+        );
+        let requested_since = since_ms
             .map(|v| i64::try_from(v).unwrap_or(i64::MAX))
             .unwrap_or(0);
+        // Enforce age retention on reads too, so offline/idle nodes never surface expired rows.
+        let effective_since =
+            requested_since.max(i64::try_from(retention_cutoff_ms).unwrap_or(i64::MAX));
         let mut stmt = conn
             .prepare(
                 "SELECT point_json FROM snapshot_history
@@ -1164,9 +1389,10 @@ impl HubStore {
             )
             .map_err(|e| HubStoreError::Internal(e.to_string()))?;
         let rows = stmt
-            .query_map(params![node_id, since, bounded_limit as i64], |row| {
-                row.get::<_, String>(0)
-            })
+            .query_map(
+                params![node_id, effective_since, bounded_limit as i64],
+                |row| row.get::<_, String>(0),
+            )
             .map_err(|e| HubStoreError::Internal(e.to_string()))?;
         for r in rows {
             let raw = r.map_err(|e| HubStoreError::Internal(e.to_string()))?;
@@ -1181,6 +1407,9 @@ impl HubStore {
             schema_version: MESH_PROTOCOL_SCHEMA_VERSION,
             node_id: node_id.to_owned(),
             server_time_unix_ms: server_now_ms,
+            retention_hours: Some(self.bounds.history_retention_hours),
+            max_history_per_node: Some(self.bounds.max_history_per_node),
+            history_sample_interval_secs: Some(self.bounds.history_sample_interval_secs),
             points,
         })
     }

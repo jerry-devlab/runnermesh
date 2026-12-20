@@ -345,7 +345,7 @@ async fn two_synthetic_nodes_loopback_e2e_clock_skew_coalescing_retention_and_re
 
     // 5. Retention cap (`max_history_per_node = 3`): push 3 more spaced samples -> total stays <= 3!
     for seq in 4..=6 {
-        clock_ms.fetch_add(65_000, Ordering::SeqCst);
+        clock_ms.fetch_add(110_000, Ordering::SeqCst);
         let s = build_snap(
             "node-e2e-0001",
             1,
@@ -479,4 +479,123 @@ async fn two_synthetic_nodes_loopback_e2e_clock_skew_coalescing_retention_and_re
     let _ = srv2.await;
     drop(store2);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn readonly_status_offline_retention_prune_and_online_backup_restore() {
+    let dir = temp_dir("retention-backup");
+    let uninit_dir = dir.join("uninitialized-sub");
+    // 1. Strictly read-only status on non-existent dir MUST NOT create dir or hub.db.
+    let pre = HubStore::inspect_readonly(&uninit_dir).unwrap();
+    assert!(pre.read_only);
+    assert!(!pre.db_exists);
+    assert!(
+        !uninit_dir.exists(),
+        "inspect_readonly must never create data_dir"
+    );
+
+    let bounds = HubPolicyBounds {
+        history_retention_hours: 24,
+        max_history_per_node: 12_000,
+        ..HubPolicyBounds::default()
+    };
+    let store = HubStore::open(&dir, bounds.clone()).unwrap();
+    let t0: u64 = 1_780_000_000_000;
+
+    let boot = store
+        .provision_node_bootstrap("node-offline-0001", Some("offline-box".to_owned()), 600, t0)
+        .unwrap();
+    let viewer = store
+        .provision_viewer("ops-viewer", Some(86_400 * 30), t0)
+        .unwrap();
+    let reg = store
+        .register_node(
+            &boot.bootstrap_token,
+            &NodeRegisterRequest {
+                schema_version: MESH_PROTOCOL_SCHEMA_VERSION,
+                node_id: "node-offline-0001".to_owned(),
+                display_alias: Some("offline-box".to_owned()),
+                agent_version: "0.4.0-rc.2".to_owned(),
+            },
+            t0,
+        )
+        .unwrap();
+
+    let node_principal = store.authenticate(&reg.node_token, t0).unwrap();
+    let viewer_principal = store.authenticate(&viewer.viewer_token, t0).unwrap();
+    let snap = build_snap("node-offline-0001", 1, 1, t0, true, "scope-off", 9);
+    store
+        .ingest_snapshot(&node_principal, "node-offline-0001", &snap, t0)
+        .unwrap();
+
+    // Read-only status after init reflects exact counts without mutating.
+    let mid = HubStore::inspect_readonly(&dir).unwrap();
+    assert!(mid.read_only);
+    assert!(mid.db_exists);
+    assert!(mid.schema_compatible);
+    assert_eq!(mid.registered_nodes, 1);
+    assert_eq!(mid.history_rows, 1);
+
+    // 2. Online SQLite backup -> restore into fresh dir preserves nodes, credentials (hashes only), and history.
+    let backup_file = temp_dir("backup-out").join("hub-backup.db");
+    let receipt = store.backup_to(&backup_file).unwrap();
+    assert!(receipt.ok);
+    assert_eq!(receipt.integrity_check, "ok");
+    assert_eq!(receipt.registered_nodes, 1);
+    assert_eq!(receipt.history_rows, 1);
+    // Raw secret tokens MUST NEVER appear in the backup file bytes.
+    let backup_bytes = std::fs::read(&backup_file).unwrap();
+    assert!(
+        !backup_bytes
+            .windows(reg.node_token.len())
+            .any(|w| w == reg.node_token.as_bytes()),
+        "raw node token must never exist in backup DB"
+    );
+    assert!(
+        !backup_bytes
+            .windows(viewer.viewer_token.len())
+            .any(|w| w == viewer.viewer_token.as_bytes()),
+        "raw viewer token must never exist in backup DB"
+    );
+
+    let restore_dir = temp_dir("restore-in");
+    std::fs::create_dir_all(&restore_dir).unwrap();
+    std::fs::copy(&backup_file, restore_dir.join("hub.db")).unwrap();
+    let restored = HubStore::open(&restore_dir, bounds.clone()).unwrap();
+    assert!(restored.doctor().unwrap().ok);
+    // Existing tokens remain valid against restored DB!
+    assert!(restored.authenticate(&reg.node_token, t0 + 1000).is_ok());
+    assert!(restored
+        .authenticate(&viewer.viewer_token, t0 + 1000)
+        .is_ok());
+
+    // 3. Offline node history expiration: advance clock 25h (> 24h retention) without any new upload.
+    let t_expired = t0 + 25 * 3_600_000;
+    let hist_before_sweep = store
+        .get_node_history(&viewer_principal, "node-offline-0001", 100, None, t_expired)
+        .unwrap();
+    assert!(
+        hist_before_sweep.points.is_empty(),
+        "read path must enforce retention even for offline nodes before sweep"
+    );
+    assert_eq!(hist_before_sweep.retention_hours, Some(24));
+    assert_eq!(hist_before_sweep.max_history_per_node, Some(12_000));
+
+    let pruned = store.prune_expired_history(t_expired, 1000).unwrap();
+    assert_eq!(pruned, 1);
+    // Last-known snapshot MUST still be preserved and explicitly marked OFFLINE!
+    let view = store
+        .get_node(&viewer_principal, "node-offline-0001", t_expired)
+        .unwrap();
+    assert_eq!(view.presence, MeshPresenceState::Offline);
+    assert!(view.latest_snapshot.is_some());
+
+    // Clean WAL checkpoint on shutdown.
+    store.checkpoint_wal().unwrap();
+
+    drop(restored);
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(backup_file.parent().unwrap());
+    let _ = std::fs::remove_dir_all(&restore_dir);
 }

@@ -186,9 +186,9 @@ jobs:
 
           $pkgOut = Join-Path $PWD 'target\artifacts\lrm-rc'
           New-Item -ItemType Directory -Force -Path $pkgOut | Out-Null
-          Remove-Item -Force (Join-Path $pkgOut 'runnermesh-0.4.0-rc.1-windows-x64.zip') -ErrorAction SilentlyContinue
-          Remove-Item -Force (Join-Path $pkgOut 'runnermesh-desktop-0.4.0-rc.1-windows-x64-dist.zip') -ErrorAction SilentlyContinue
-          Remove-Item -Force (Join-Path $pkgOut 'runnermesh-desktop-0.4.0-rc.1-windows-x64-dist.zip.sha256') -ErrorAction SilentlyContinue
+          Remove-Item -Force (Join-Path $pkgOut 'runnermesh-0.4.0-rc.2-windows-x64.zip') -ErrorAction SilentlyContinue
+          Remove-Item -Force (Join-Path $pkgOut 'runnermesh-desktop-0.4.0-rc.2-windows-x64-dist.zip') -ErrorAction SilentlyContinue
+          Remove-Item -Force (Join-Path $pkgOut 'runnermesh-desktop-0.4.0-rc.2-windows-x64-dist.zip.sha256') -ErrorAction SilentlyContinue
           $pkgExe = Join-Path $binaryRoot 'runnermesh-package.exe'
           $cliExe = Join-Path $binaryRoot 'runnermesh.exe'
           $agentExe = Join-Path $binaryRoot 'runnermesh-agent.exe'
@@ -196,19 +196,19 @@ jobs:
           $channel = $env:RUNNERMESH_BUILD_CHANNEL
           $operatorIdentity = (& $pkgExe identity | ConvertFrom-Json)
           if ($LASTEXITCODE -ne 0 `
-              -or $operatorIdentity.provenance.version -cne '0.4.0-rc.1' `
+              -or $operatorIdentity.provenance.version -cne '0.4.0-rc.2' `
               -or $operatorIdentity.provenance.commit -cne '${{ needs.classify.outputs.head_sha }}' `
               -or $operatorIdentity.provenance.channel -cne $channel `
               -or $operatorIdentity.provenance.target -cne 'x86_64-pc-windows-msvc') {
-            throw 'operator helper provenance does not match unified 0.4.0-rc.1 build identity'
+            throw 'operator helper provenance does not match unified 0.4.0-rc.2 build identity'
           }
-          & $pkgExe create $pkgOut '0.4.0-rc.1' '${{ needs.classify.outputs.head_sha }}' $channel `
+          & $pkgExe create $pkgOut '0.4.0-rc.2' '${{ needs.classify.outputs.head_sha }}' $channel `
             $cliExe $agentExe $manifest $desktopExe
           if ($LASTEXITCODE -ne 0) { throw 'LRM paired package creation failed' }
-          $zipPathRc5 = Join-Path $pkgOut 'runnermesh-0.4.0-rc.1-windows-x64.zip'
+          $zipPathRc5 = Join-Path $pkgOut 'runnermesh-0.4.0-rc.2-windows-x64.zip'
           $verified = & $pkgExe verify $zipPathRc5 | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0) { throw 'LRM paired package verification failed' }
-          if ($verified.provenance.version -cne '0.4.0-rc.1' `
+          if ($verified.provenance.version -cne '0.4.0-rc.2' `
               -or $verified.provenance.commit -cne '${{ needs.classify.outputs.head_sha }}' `
               -or $verified.provenance.channel -cne $channel `
               -or $verified.provenance.target -cne 'x86_64-pc-windows-msvc') {
@@ -223,7 +223,7 @@ jobs:
           if ($env:TRUSTED_RC -eq 'true') {
             $distStage = Join-Path $env:RUNNER_TEMP ("runnermesh-dist-stage-" + [guid]::NewGuid().ToString('N'))
             New-Item -ItemType Directory -Force -Path $distStage | Out-Null
-            Copy-Item -LiteralPath $zipPathRc5 -Destination (Join-Path $distStage 'runnermesh-0.4.0-rc.1-windows-x64.zip')
+            Copy-Item -LiteralPath $zipPathRc5 -Destination (Join-Path $distStage 'runnermesh-0.4.0-rc.2-windows-x64.zip')
             Copy-Item -LiteralPath $pkgExe -Destination (Join-Path $distStage 'runnermesh-package.exe')
             foreach ($scriptFile in @('Install.cmd', 'Uninstall.cmd', 'Launch-Desktop.cmd', 'README-FIRST-USE.md')) {
               $srcFile = Join-Path $PWD (Join-Path 'packaging\windows' $scriptFile)
@@ -234,27 +234,27 @@ jobs:
             }
 
             $utf8NoBom = [Text.UTF8Encoding]::new($false)
-            $sumsContent = "$archiveSha  runnermesh-0.4.0-rc.1-windows-x64.zip`n$helperSha  runnermesh-package.exe`n"
+            $sumsContent = "$archiveSha  runnermesh-0.4.0-rc.2-windows-x64.zip`n$helperSha  runnermesh-package.exe`n"
             [IO.File]::WriteAllText((Join-Path $distStage 'SHA256SUMS'), $sumsContent, $utf8NoBom)
             [IO.File]::WriteAllText((Join-Path $pkgOut 'SHA256SUMS'), $sumsContent, $utf8NoBom)
             Copy-Item -LiteralPath $pkgExe -Destination (Join-Path $pkgOut 'runnermesh-package.exe') -Force
 
             $provenanceObj = [ordered]@{
               schema_version = 1
-              archive = 'runnermesh-0.4.0-rc.1-windows-x64.zip'
+              archive = 'runnermesh-0.4.0-rc.2-windows-x64.zip'
               archive_sha256 = $archiveSha
               operator_helper = 'runnermesh-package.exe'
               operator_helper_sha256 = $helperSha
               provenance = $verified.provenance
             } | ConvertTo-Json -Depth 5
             $provenanceText = ($provenanceObj -replace "`r`n", "`n") + "`n"
-            [IO.File]::WriteAllText((Join-Path $distStage 'runnermesh-0.4.0-rc.1-windows-x64.provenance.json'), $provenanceText, $utf8NoBom)
-            [IO.File]::WriteAllText((Join-Path $pkgOut 'runnermesh-0.4.0-rc.1-windows-x64.provenance.json'), $provenanceText, $utf8NoBom)
+            [IO.File]::WriteAllText((Join-Path $distStage 'runnermesh-0.4.0-rc.2-windows-x64.provenance.json'), $provenanceText, $utf8NoBom)
+            [IO.File]::WriteAllText((Join-Path $pkgOut 'runnermesh-0.4.0-rc.2-windows-x64.provenance.json'), $provenanceText, $utf8NoBom)
 
-            $distZip = Join-Path $pkgOut 'runnermesh-desktop-0.4.0-rc.1-windows-x64-dist.zip'
+            $distZip = Join-Path $pkgOut 'runnermesh-desktop-0.4.0-rc.2-windows-x64-dist.zip'
             Compress-Archive -Path (Join-Path $distStage '*') -DestinationPath $distZip -CompressionLevel Optimal
             $distSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $distZip).Hash.ToLowerInvariant()
-            [IO.File]::WriteAllText("$distZip.sha256", "$distSha  runnermesh-desktop-0.4.0-rc.1-windows-x64-dist.zip`n", $utf8NoBom)
+            [IO.File]::WriteAllText("$distZip.sha256", "$distSha  runnermesh-desktop-0.4.0-rc.2-windows-x64-dist.zip`n", $utf8NoBom)
             Remove-Item -LiteralPath $distStage -Recurse -Force -ErrorAction SilentlyContinue
           }
 
@@ -287,7 +287,7 @@ jobs:
           python3 -c '
           import json, os, sys
           d = json.loads(sys.argv[1])
-          assert d["version"] == "0.4.0-rc.1", d
+          assert d["version"] == "0.4.0-rc.2", d
           assert d["commit"] == os.environ["RUNNERMESH_BUILD_COMMIT"], d
           assert d["channel"] == os.environ["RUNNERMESH_BUILD_CHANNEL"], d
           assert d["target"] == "x86_64-unknown-linux-gnu", d
@@ -303,6 +303,16 @@ jobs:
           with open(sys.argv[3], "w", encoding="utf-8") as fh:
               json.dump(cfg, fh)
           ' "$PWD/packaging/linux-hub/hub.example.json" "$smoke_dir" "$smoke_cfg"
+
+          # 1. Strictly read-only preflight before DB init: must NOT create hub.db
+          pre_status="$("$hub_bin" status --config "$smoke_cfg" --json)"
+          echo "$pre_status"
+          python3 -c '
+          import json, os, sys
+          d = json.loads(sys.argv[1])
+          assert d["read_only"] is True and d["db_exists"] is False, d
+          assert not os.path.exists(os.path.join(sys.argv[2], "hub.db"))
+          ' "$pre_status" "$smoke_dir"
 
           doc_json="$("$hub_bin" doctor --config "$smoke_cfg" --json)"
           echo "$doc_json"
@@ -329,6 +339,44 @@ jobs:
           assert d["viewer_token"].startswith("rmv_"), d
           ' "$prov_viewer"
 
+          # 2. Prove native Linux systemd SIGTERM graceful shutdown + health endpoint
+          "$hub_bin" serve --config "$smoke_cfg" --bind 127.0.0.1:18787 &
+          hub_pid=$!
+          for _ in $(seq 1 20); do
+            if curl -fsS http://127.0.0.1:18787/api/v1/health >/dev/null 2>&1; then
+              break
+            fi
+            sleep 0.25
+          done
+          health_json="$(curl -fsS http://127.0.0.1:18787/api/v1/health)"
+          python3 -c '
+          import json, sys
+          d = json.loads(sys.argv[1])
+          assert d["status"] == "ok" and d["schema_version"] == 1, d
+          ' "$health_json"
+          kill -TERM "$hub_pid"
+          wait "$hub_pid"
+
+          # 3. Prove consistent SQLite online backup & restore without secret export
+          backup_file="$smoke_dir/hub-backup.db"
+          backup_json="$("$hub_bin" backup --config "$smoke_cfg" --output "$backup_file" --json)"
+          echo "$backup_json"
+          python3 -c '
+          import json, sys
+          d = json.loads(sys.argv[1])
+          assert d["ok"] is True and d["integrity_check"] == "ok" and d["active_credentials"] == 1, d
+          ' "$backup_json"
+
+          restore_dir="$smoke_dir/restored"
+          mkdir -p "$restore_dir"
+          cp "$backup_file" "$restore_dir/hub.db"
+          post_status="$("$hub_bin" status --data-dir "$restore_dir" --json)"
+          python3 -c '
+          import json, sys
+          d = json.loads(sys.argv[1])
+          assert d["read_only"] is True and d["db_exists"] is True and d["schema_compatible"] is True and d["active_credentials"] == 1, d
+          ' "$post_status"
+
           if [[ "$TRUSTED_RC" == "true" ]]; then
             pkg_out="$PWD/target/artifacts/linux-hub-rc"
             stage_dir="$(mktemp -d "${RUNNER_TEMP}/runnermesh-hub-stage-XXXXXX")"
@@ -339,7 +387,7 @@ jobs:
               cp "$PWD/packaging/linux-hub/$f" "$stage_dir/$f"
             done
 
-            archive_name="runnermesh-hub-0.4.0-rc.1-linux-x64.tar.gz"
+            archive_name="runnermesh-hub-0.4.0-rc.2-linux-x64.tar.gz"
             archive_path="$pkg_out/$archive_name"
             tar -C "$stage_dir" -czf "$archive_path" runnermesh-hub runnermesh-hub.service hub.example.json README-HUB.md
 
@@ -363,7 +411,7 @@ jobs:
               "binary": "runnermesh-hub",
               "binary_sha256": sys.argv[3],
               "provenance": {
-                  "version": "0.4.0-rc.1",
+                  "version": "0.4.0-rc.2",
                   "commit": os.environ["RUNNERMESH_BUILD_COMMIT"],
                   "channel": os.environ["RUNNERMESH_BUILD_CHANNEL"],
                   "target": "x86_64-unknown-linux-gnu",
@@ -372,7 +420,7 @@ jobs:
           with open(sys.argv[4], "w", encoding="utf-8", newline="\n") as fh:
               json.dump(obj, fh, indent=2)
               fh.write("\n")
-          ' "$archive_name" "$archive_sha" "$binary_sha" "$pkg_out/runnermesh-hub-0.4.0-rc.1-linux-x64.provenance.json"
+          ' "$archive_name" "$archive_sha" "$binary_sha" "$pkg_out/runnermesh-hub-0.4.0-rc.2-linux-x64.provenance.json"
             rm -rf "$stage_dir"
           fi
       - run: cargo test --all-targets
@@ -404,12 +452,12 @@ jobs:
           )
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: runnermesh-desktop-0.4.0-rc.1-windows-x64-${{ needs.classify.outputs.head_sha }}
+          name: runnermesh-desktop-0.4.0-rc.2-windows-x64-${{ needs.classify.outputs.head_sha }}
           path: |
-            target/artifacts/lrm-rc/runnermesh-desktop-0.4.0-rc.1-windows-x64-dist.zip
-            target/artifacts/lrm-rc/runnermesh-desktop-0.4.0-rc.1-windows-x64-dist.zip.sha256
-            target/artifacts/lrm-rc/runnermesh-0.4.0-rc.1-windows-x64.zip
-            target/artifacts/lrm-rc/runnermesh-0.4.0-rc.1-windows-x64.provenance.json
+            target/artifacts/lrm-rc/runnermesh-desktop-0.4.0-rc.2-windows-x64-dist.zip
+            target/artifacts/lrm-rc/runnermesh-desktop-0.4.0-rc.2-windows-x64-dist.zip.sha256
+            target/artifacts/lrm-rc/runnermesh-0.4.0-rc.2-windows-x64.zip
+            target/artifacts/lrm-rc/runnermesh-0.4.0-rc.2-windows-x64.provenance.json
             target/artifacts/lrm-rc/runnermesh-package.exe
             target/artifacts/lrm-rc/SHA256SUMS
           if-no-files-found: error
@@ -424,10 +472,10 @@ jobs:
           )
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: runnermesh-hub-0.4.0-rc.1-linux-x64-${{ needs.classify.outputs.head_sha }}
+          name: runnermesh-hub-0.4.0-rc.2-linux-x64-${{ needs.classify.outputs.head_sha }}
           path: |
-            target/artifacts/linux-hub-rc/runnermesh-hub-0.4.0-rc.1-linux-x64.tar.gz
-            target/artifacts/linux-hub-rc/runnermesh-hub-0.4.0-rc.1-linux-x64.provenance.json
+            target/artifacts/linux-hub-rc/runnermesh-hub-0.4.0-rc.2-linux-x64.tar.gz
+            target/artifacts/linux-hub-rc/runnermesh-hub-0.4.0-rc.2-linux-x64.provenance.json
             target/artifacts/linux-hub-rc/SHA256SUMS
           if-no-files-found: error
           retention-days: 30

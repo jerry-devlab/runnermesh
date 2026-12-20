@@ -1,4 +1,4 @@
-# RunnerMesh Headless Hub `0.4.0-rc.1` (Linux x64 Preview)
+# RunnerMesh Headless Hub `0.4.0-rc.2` (Linux x64 Preview)
 
 Pure server-side headless observation Hub for RunnerMesh `v0.4-A`.
 
@@ -13,18 +13,18 @@ Pure server-side headless observation Hub for RunnerMesh `v0.4-A`.
 - `hub.example.json` — Default loopback configuration (`127.0.0.1:8787`, `/var/lib/runnermesh-hub`).
 - `README-HUB.md` — Operator setup, TLS boundary, provisioning, backup/restore, and upgrade guide.
 
-Outer release distribution also includes `SHA256SUMS` and `runnermesh-hub-0.4.0-rc.1-linux-x64.provenance.json`.
+Outer release distribution also includes `SHA256SUMS` and `runnermesh-hub-0.4.0-rc.2-linux-x64.provenance.json`.
 
 ## 1. Verify Checksums and Provenance
 
 ```bash
 sha256sum -c SHA256SUMS
-cat runnermesh-hub-0.4.0-rc.1-linux-x64.provenance.json
-tar -xzf runnermesh-hub-0.4.0-rc.1-linux-x64.tar.gz
+cat runnermesh-hub-0.4.0-rc.2-linux-x64.provenance.json
+tar -xzf runnermesh-hub-0.4.0-rc.2-linux-x64.tar.gz
 ./runnermesh-hub version
 ```
 
-Confirm that `version`, `commit` (40-character SHA), `channel`, and `target` (`x86_64-unknown-linux-gnu`) match `runnermesh-hub-0.4.0-rc.1-linux-x64.provenance.json`.
+Confirm that `version`, `commit` (40-character SHA), `channel`, and `target` (`x86_64-unknown-linux-gnu`) match `runnermesh-hub-0.4.0-rc.2-linux-x64.provenance.json`.
 
 ## 2. TLS and Network Boundary
 
@@ -87,14 +87,15 @@ SQLite runs in WAL mode at `<data_dir>/hub.db`.
 ### Online or offline backup
 
 ```bash
-# Clean offline backup (recommended before binary upgrades):
-sudo systemctl stop runnermesh-hub.service
-sudo cp -a /var/lib/runnermesh-hub/hub.db /var/backups/runnermesh-hub-$(date -u +%Y%m%dT%H%M%SZ).sqlite3
-sudo systemctl start runnermesh-hub.service
+# Built-in consistent SQLite Online Backup API (safe under WAL, verifies integrity, zero raw secrets):
+sudo -u runnermesh-hub /usr/local/bin/runnermesh-hub backup \
+  --config /etc/runnermesh-hub/hub.json \
+  --output /var/backups/runnermesh-hub-$(date -u +%Y%m%dT%H%M%SZ).db \
+  --json
 
-# Or consistent online backup with sqlite3:
-sudo -u runnermesh-hub sqlite3 /var/lib/runnermesh-hub/hub.db \
-  ".backup '/var/lib/runnermesh-hub/hub-backup.sqlite3'"
+# Strictly read-only preflight status (never creates files or runs migrations):
+sudo -u runnermesh-hub /usr/local/bin/runnermesh-hub status \
+  --config /etc/runnermesh-hub/hub.json --json
 ```
 
 ### Restore and verify
@@ -116,9 +117,10 @@ sudo systemctl start runnermesh-hub.service
 
 ## 6. External Deployment-Manager Contract
 
-`runnermesh-hub` is structured for standard declarative or automated Linux service deployment managers:
+`runnermesh-hub` is structured for standard declarative or automated Linux service deployment managers (such as JIT/JIC `native-files` lifecycle adapters; do not use ad hoc manual `/usr/local/bin` installs on managed hosts):
 
-- **Single self-contained binary** (`runnermesh-hub`), explicit `--config <path>` and `--data-dir <path>` flags, deterministic exit codes, and JSON output on `version` and `doctor`.
-- **Idempotent schema migrations** run automatically at startup and during `doctor` (`PRAGMA integrity_check` + schema version verification).
+- **Single self-contained binary** (`runnermesh-hub`), explicit `--config <path>` and `--data-dir <path>` flags, deterministic exit codes, graceful `SIGTERM` + `SIGINT` shutdown with WAL `TRUNCATE` checkpoint, and JSON output on `version`, read-only `status`, `doctor`, and `backup`.
+- **Read-only preflight vs migration**: `status` opens SQLite with `SQLITE_OPEN_READ_ONLY` and never creates files or mutates schema; `doctor` initializes/verifies schema migrations and `PRAGMA integrity_check`.
+- **Bounded small-fleet retention**: defaults to `30s` heartbeat / `90s` stale / `300s` offline, `60s` history sampling, `168h` (7d) retention, `12,000` max rows per node (~3–4 MiB/node; material change bursts may hit the row cap earlier; logical pruning does not imply physical DB shrink). Periodic & read-path sweeps expire idle/offline node history while preserving last-known snapshots as explicitly `STALE`/`OFFLINE`.
 - **Zero hidden global state**: all mutable state lives inside `data_dir` and all configuration in the explicit config JSON file.
 - **Non-privileged runtime**: runs as an unprivileged service user listening on loopback behind any externally managed TLS proxy.

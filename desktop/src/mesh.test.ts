@@ -1,4 +1,5 @@
 import {
+  classifyMeshError,
   filterMeshNodes,
   formatOptionalMetric,
   looksLikeRawSecret,
@@ -78,5 +79,10 @@ const nodes: MeshNodeView[] = [
 ]
 assert(filterMeshNodes(nodes, 'ONLINE', '').length === 1, 'presence filter separates ONLINE from STALE')
 assert(filterMeshNodes(nodes, 'ALL', 'lab-b').length === 1, 'alias search matches case-insensitively')
+
+assert(classifyMeshError('http 401 hub-token-revoked', 'en').kind === 'auth-revoked-or-expired', '401 maps to revoked/expired')
+assert(classifyMeshError('mesh-credential-not-found', 'zh').kind === 'credential-missing', 'missing vault key maps cleanly')
+assert(classifyMeshError('mesh-winhttp-send-failed', 'en').kind === 'hub-offline', 'transport error maps to hub-offline')
+assert(classifyMeshError('expected-viewer-read-token-rmv', 'en').kind === 'wrong-scope', 'wrong token prefix maps cleanly')
 
 console.log('mesh helper tests passed')

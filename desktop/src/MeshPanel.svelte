@@ -1,10 +1,15 @@
 <script lang="ts">
   import { onMount } from 'svelte'
   import {
+    meshDisconnectViewer,
     meshHealth,
     meshNodeDetail,
     meshNodeHistory,
     meshNodes,
+    meshPrepareNodeIdentity,
+    meshPromptImportViewer,
+    meshPromptRegisterNode,
+    meshTestConnection,
     meshViewerConfig,
     saveMeshViewerConfig,
   } from './bridge'
@@ -13,20 +18,26 @@
     HubHealthResponse,
     MeshConnectorConfig,
     MeshHistoryPoint,
+    MeshNodeHistoryResponse,
     MeshNodeView,
     MeshNodesListResponse,
     MeshPresenceState,
     MeshViewerConfig,
+    NodeEnrollmentReceipt,
+    PreparedNodeIdentity,
     Snapshot,
+    ViewerConnectionCheck,
   } from './bridge'
   import { resolveUiLocale } from './autoPolicy'
   import {
+    classifyMeshError,
     connectorStateLabels,
     filterMeshNodes,
     formatOptionalMetric,
     meshHealthLabels,
     presenceLabels,
     reachabilityLabels,
+    validateHubUrl,
     validatePublishConfig,
     validateViewerConfig,
   } from './mesh'
@@ -52,20 +63,28 @@
   let viewerValidation = $state('')
   let viewerBusy = $state(false)
   let viewerError = $state('')
+  let viewerNotice = $state('')
+  let deleteLocalCredOnDisconnect = $state(false)
   let healthInfo = $state<HubHealthResponse | null>(null)
+  let connCheck = $state<ViewerConnectionCheck | null>(null)
   let fleet = $state<MeshNodesListResponse | null>(null)
   let presenceFilter = $state<MeshPresenceState | 'ALL'>('ALL')
   let search = $state('')
   let selectedNodeId = $state('')
   let selectedNode = $state<MeshNodeView | null>(null)
   let selectedHistory = $state<MeshHistoryPoint[]>([])
+  let selectedHistoryMeta = $state<Pick<MeshNodeHistoryResponse, 'retention_hours' | 'max_history_per_node' | 'history_sample_interval_secs'> | null>(null)
   let detailError = $state('')
 
-  // Separate local Agent outbound publish configuration (opt-in, default disabled).
+  // Separate local Agent outbound publish configuration & guided enrollment state (opt-in, default disabled).
   let publishDraft = $state<MeshConnectorConfig | null>(null)
   let publishDirty = $state(false)
   let publishValidation = $state('')
   let publishError = $state('')
+  let publishNotice = $state('')
+  let onboardingBusy = $state(false)
+  let preparedId = $state<PreparedNodeIdentity | null>(null)
+  let lastEnrollReceipt = $state<NodeEnrollmentReceipt | null>(null)
 
   const filteredNodes = $derived(filterMeshNodes(fleet?.nodes ?? [], presenceFilter, search))
   const activeNode = $derived(
@@ -95,13 +114,91 @@
 
   async function testHubHealth() {
     viewerError = ''
+    viewerNotice = ''
     viewerValidation = ''
     viewerBusy = true
     try {
       healthInfo = await meshHealth(viewerCfg.hub_url.trim(), viewerCfg.allow_insecure_loopback)
+      if (viewerCfg.credential_key.trim()) {
+        connCheck = await meshTestConnection(
+          viewerCfg.hub_url.trim(),
+          viewerCfg.credential_key.trim(),
+          viewerCfg.allow_insecure_loopback,
+        )
+      } else {
+        connCheck = null
+      }
     } catch (err) {
+      connCheck = null
+      viewerError = classifyMeshError(err instanceof Error ? err.message : String(err), locale).message
+    } finally {
+      viewerBusy = false
+    }
+  }
+
+  async function importViewerWithOsPrompt() {
+    const urlErr = validateHubUrl(viewerCfg.hub_url, viewerCfg.allow_insecure_loopback, locale)
+    if (urlErr) {
+      viewerValidation = urlErr
+      return
+    }
+    viewerValidation = ''
+    viewerError = ''
+    viewerNotice = ''
+    viewerBusy = true
+    try {
+      const key = viewerCfg.credential_key.trim() || 'runnermesh-mesh-viewer'
+      const receipt = await meshPromptImportViewer(
+        viewerCfg.hub_url.trim(),
+        key,
+        viewerCfg.allow_insecure_loopback,
+      )
+      viewerCfg = {
+        hub_url: receipt.hub_url,
+        credential_key: receipt.credential_key,
+        allow_insecure_loopback: viewerCfg.allow_insecure_loopback,
+      }
+      connCheck = {
+        health_status: 'ok',
+        hub_version: receipt.hub_version,
+        hub_commit: receipt.hub_commit,
+        protocol_schema_version: receipt.protocol_schema_version,
+        total_nodes: receipt.total_nodes,
+      }
+      viewerNotice = isEn
+        ? `Verified & imported viewer token into Windows Credential Manager key "${receipt.credential_key}" (Hub ${receipt.hub_version}, ${receipt.total_nodes} nodes).`
+        : `已通过 Hub 校验并将只读令牌存入系统凭据键「${receipt.credential_key}」（Hub ${receipt.hub_version}，共 ${receipt.total_nodes} 个节点）。`
+      await refreshFleetInternal()
+    } catch (e) {
+      viewerError = classifyMeshError(e instanceof Error ? e.message : String(e), locale).message
+    } finally {
+      viewerBusy = false
+    }
+  }
+
+  async function disconnectLocalViewer() {
+    viewerError = ''
+    viewerNotice = ''
+    viewerValidation = ''
+    viewerBusy = true
+    try {
+      const receipt = await meshDisconnectViewer(
+        viewerCfg.credential_key.trim() || null,
+        deleteLocalCredOnDisconnect,
+      )
+      viewerCfg = { hub_url: '', credential_key: '', allow_insecure_loopback: false }
       healthInfo = null
-      viewerError = err instanceof Error ? err.message : String(err)
+      connCheck = null
+      fleet = null
+      selectedNodeId = ''
+      selectedNode = null
+      selectedHistory = []
+      selectedHistoryMeta = null
+      viewerNotice = isEn
+        ? `Disconnected local viewer (local credential deleted: ${receipt.deleted_local_credential ? 'yes' : 'no'}). Remote Hub token was NOT revoked; Hub admin can run "runnermesh-hub revoke-token" if needed.`
+        : `已断开本机查看连接（已删除本机凭据：${receipt.deleted_local_credential ? '是' : '否'}）。此操作不会吊销 Hub 远端令牌；如需远端吊销请由 Hub 管理员执行 revoke-token。`
+    } catch (e) {
+      viewerError = classifyMeshError(e instanceof Error ? e.message : String(e), locale).message
     } finally {
       viewerBusy = false
     }
@@ -124,7 +221,7 @@
       })
       await refreshFleetInternal()
     } catch (e) {
-      viewerError = e instanceof Error ? e.message : String(e)
+      viewerError = classifyMeshError(e instanceof Error ? e.message : String(e), locale).message
     } finally {
       viewerBusy = false
     }
@@ -142,7 +239,7 @@
     try {
       await refreshFleetInternal()
     } catch (e) {
-      viewerError = e instanceof Error ? e.message : String(e)
+      viewerError = classifyMeshError(e instanceof Error ? e.message : String(e), locale).message
     } finally {
       viewerBusy = false
     }
@@ -191,8 +288,79 @@
       ])
       selectedNode = detail
       selectedHistory = [...hist.points].reverse()
+      selectedHistoryMeta = {
+        retention_hours: hist.retention_hours,
+        max_history_per_node: hist.max_history_per_node,
+        history_sample_interval_secs: hist.history_sample_interval_secs,
+      }
     } catch (e) {
-      detailError = e instanceof Error ? e.message : String(e)
+      detailError = classifyMeshError(e instanceof Error ? e.message : String(e), locale).message
+    }
+  }
+
+  async function generateOrReuseNodeId() {
+    if (!publishDraft) return
+    publishError = ''
+    publishNotice = ''
+    onboardingBusy = true
+    try {
+      const prep = await meshPrepareNodeIdentity(
+        publishDraft.node_id ?? null,
+        publishDraft.node_salt ?? null,
+        publishDraft.display_alias ?? null,
+      )
+      preparedId = prep
+      publishDraft = {
+        ...publishDraft,
+        node_id: prep.node_id,
+        node_salt: prep.node_salt,
+        credential_key: publishDraft.credential_key?.trim() || prep.default_credential_key,
+      }
+      publishDirty = true
+    } catch (e) {
+      publishError = e instanceof Error ? e.message : String(e)
+    } finally {
+      onboardingBusy = false
+    }
+  }
+
+  async function registerNodeWithOsPrompt() {
+    if (!publishDraft) return
+    const url = publishDraft.hub_url?.trim() || viewerCfg.hub_url.trim()
+    const urlErr = validateHubUrl(url, publishDraft.allow_insecure_loopback, locale)
+    if (urlErr) {
+      publishValidation = urlErr
+      return
+    }
+    publishValidation = ''
+    publishError = ''
+    publishNotice = ''
+    onboardingBusy = true
+    try {
+      const prep = preparedId ?? await meshPrepareNodeIdentity(
+        publishDraft.node_id ?? null,
+        publishDraft.node_salt ?? null,
+        publishDraft.display_alias ?? null,
+      )
+      preparedId = prep
+      const receipt = await meshPromptRegisterNode(
+        url,
+        prep.node_id,
+        prep.node_salt,
+        publishDraft.display_alias?.trim() || null,
+        publishDraft.credential_key?.trim() || prep.default_credential_key,
+        publishDraft.allow_insecure_loopback,
+      )
+      lastEnrollReceipt = receipt
+      publishDirty = false
+      publishNotice = isEn
+        ? `Node ${receipt.node_id} registered (epoch ${receipt.session_epoch}, Hub ${receipt.hub_version}). Credential saved in Windows Credential Manager key "${receipt.credential_key}". Outbound publishing remains OFF until you explicitly enable it below.`
+        : `节点 ${receipt.node_id} 注册成功（纪元 ${receipt.session_epoch}，Hub ${receipt.hub_version}）。凭据已存入系统凭据键「${receipt.credential_key}」。出站上报默认保持关闭，确认无误后请在下方主动勾选启用。`
+      await onRun({ action: 'snapshot' }, isEn ? 'Refresh Agent Snapshot' : '刷新本机快照', 'accepted')
+    } catch (e) {
+      publishError = classifyMeshError(e instanceof Error ? e.message : String(e), locale).message
+    } finally {
+      onboardingBusy = false
     }
   }
 
@@ -262,11 +430,17 @@
   <header class="card-head">
     <h2>{isEn ? 'Hub Viewer Connection (Read-Only)' : 'Hub 只读观测连接（独立于本机上报凭据）'}</h2>
     <div class="actions">
+      <button disabled={viewerBusy || !viewerCfg.hub_url.trim()} onclick={importViewerWithOsPrompt}>
+        {isEn ? 'Import Viewer Token (OS Prompt)' : '系统安全导入只读令牌'}
+      </button>
       <button disabled={viewerBusy || !viewerCfg.hub_url.trim()} onclick={testHubHealth}>
-        {isEn ? 'Check Health' : '检测健康'}
+        {isEn ? 'Test Auth & Version' : '校验认证与版本'}
       </button>
       <button class="primary" disabled={viewerBusy} onclick={saveAndRefreshFleet}>
         {viewerBusy ? (isEn ? 'Loading…' : '读取中…') : (isEn ? 'Save & Refresh Fleet' : '保存并刷新节点')}
+      </button>
+      <button disabled={viewerBusy} onclick={disconnectLocalViewer}>
+        {isEn ? 'Disconnect Local' : '断开本机连接'}
       </button>
     </div>
   </header>
@@ -274,11 +448,11 @@
     <div class="sim-grid">
       <label>
         {isEn ? 'Hub URL (HTTPS required off-loopback)' : 'Hub 地址（非回环强制 HTTPS）'}
-        <input type="url" placeholder="https://hub.internal.example:8443" bind:value={viewerCfg.hub_url} />
+        <input type="url" placeholder="https://hub.internal.example" bind:value={viewerCfg.hub_url} />
       </label>
       <label>
-        {isEn ? 'Viewer Credential Key (OS Credential Manager)' : '只读查看凭据键名（系统凭据管理器）'}
-        <input type="text" placeholder="runnermesh-hub-viewer" bind:value={viewerCfg.credential_key} />
+        {isEn ? 'Viewer Credential Key (runnermesh-mesh-*)' : '只读查看凭据键名（runnermesh-mesh-*）'}
+        <input type="text" placeholder="runnermesh-mesh-viewer" bind:value={viewerCfg.credential_key} />
       </label>
     </div>
     <label class="check">
@@ -287,14 +461,25 @@
         ? 'Allow plain HTTP strictly on localhost / 127.0.0.1 (isolated loopback test only)'
         : '仅允许 localhost / 127.0.0.1 明文 HTTP（隔离回环测试专用）'}
     </label>
+    <label class="check">
+      <input type="checkbox" bind:checked={deleteLocalCredOnDisconnect} />
+      {isEn
+        ? 'Also delete local owned credential on Disconnect (does not revoke remote Hub token)'
+        : '断开连接时同时删除本机自有凭据（不会吊销 Hub 远端令牌）'}
+    </label>
     <small class="muted">
       {isEn
-        ? 'Viewer tokens are resolved exclusively in the Rust backend; the GUI renderer never receives raw secrets.'
-        : '只读 Token 仅在 Rust 后端读取，前端界面与日志绝不接触明文密钥。'}
+        ? 'First-use: click "Import Viewer Token (OS Prompt)" to enter an rmv_ token directly into the OS security dialog. Raw secrets never enter the WebView renderer.'
+        : '首次使用：点击「系统安全导入只读令牌」在 Windows 原生安全框中输入 rmv_ 令牌；明文密钥绝不进入前端界面或日志。'}
     </small>
-    {#if healthInfo}
+    {#if connCheck}
+      <p class="muted">
+        Hub: <strong>{connCheck.hub_version}</strong> (<code>{connCheck.hub_commit.slice(0, 8)}</code> · protocol v{connCheck.protocol_schema_version} · {connCheck.total_nodes} {isEn ? 'nodes' : '节点'})
+      </p>
+    {:else if healthInfo}
       <p class="muted">Hub Health: <strong>{healthInfo.status}</strong> (protocol v{healthInfo.schema_version})</p>
     {/if}
+    {#if viewerNotice}<p class="muted">{viewerNotice}</p>{/if}
     {#if viewerValidation}<p class="notice" role="alert">{viewerValidation}</p>{/if}
     {#if viewerError}<p class="notice" role="alert">{viewerError}</p>{/if}
   </div>
@@ -411,7 +596,14 @@
           </div>
         {/if}
 
-        <h3 class="subsection-title">{isEn ? 'Bounded Node History' : '节点有限历史采样'} ({selectedHistory.length})</h3>
+        <h3 class="subsection-title">
+          {isEn ? 'Bounded Node History' : '节点有限历史采样'} ({selectedHistory.length})
+          {#if selectedHistoryMeta?.retention_hours && selectedHistoryMeta?.max_history_per_node}
+            <small class="muted">
+              · {Math.round(selectedHistoryMeta.retention_hours / 24)}d / max {selectedHistoryMeta.max_history_per_node} {isEn ? 'rows (logical pruning)' : '条（逻辑裁剪）'}
+            </small>
+          {/if}
+        </h3>
         {#if selectedHistory.length}
           {#each selectedHistory.slice(0, 20) as pt (`${pt.session_epoch}-${pt.sequence}`)}
             <div class="history">
@@ -444,12 +636,30 @@
           {connectorStateLabels[locale][snapshot.mesh_status.state]}
         </span>
       {/if}
-      <button disabled={!connected || busy} onclick={resetPublishConfig}>{isEn ? 'Disable & Reset' : '关闭并重置'}</button>
-      <button class="primary" disabled={!connected || busy || !publishDraft || !!publishValidation} onclick={applyPublishConfig}>{isEn ? 'Save Publish Settings' : '保存上报配置'}</button>
+      <button disabled={!connected || busy || onboardingBusy || !publishDraft} onclick={generateOrReuseNodeId}>
+        {isEn ? '1. Prepare Node ID' : '1. 生成/复用节点 ID'}
+      </button>
+      <button disabled={!connected || busy || onboardingBusy || !publishDraft} onclick={registerNodeWithOsPrompt}>
+        {isEn ? '2. Register Node (OS Prompt)' : '2. 安全注册节点'}
+      </button>
+      <button disabled={!connected || busy || onboardingBusy} onclick={resetPublishConfig}>{isEn ? 'Disable & Reset' : '关闭并重置'}</button>
+      <button class="primary" disabled={!connected || busy || onboardingBusy || !publishDraft || !!publishValidation} onclick={applyPublishConfig}>{isEn ? 'Save Publish Settings' : '保存上报配置'}</button>
     </div>
   </header>
   <div class="detail settings">
     {#if connected && publishDraft}
+      {#if preparedId}
+        <div class="notice">
+          <strong>{isEn ? 'Hub Admin Provision Command (mint one-time rmb_ bootstrap):' : '请由 Hub 管理员签发单节点一次性引导令牌（rmb_）：'}</strong>
+          <div><code>{preparedId.admin_provision_hint}</code></div>
+        </div>
+      {/if}
+      {#if publishNotice}<p class="muted">{publishNotice}</p>{/if}
+      {#if lastEnrollReceipt}
+        <small class="muted">
+          {isEn ? 'Last enrolled' : '最近注册'}: <code>{lastEnrollReceipt.node_id}</code> · epoch {lastEnrollReceipt.session_epoch} · key <code>{lastEnrollReceipt.credential_key}</code>
+        </small>
+      {/if}
       <label class="check">
         <input type="checkbox" checked={publishDraft.enabled} disabled={busy}
           onchange={(e) => { if (publishDraft) { publishDraft.enabled = e.currentTarget.checked; markPublishDirty() } }} />

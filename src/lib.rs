@@ -20,6 +20,7 @@ mod ipc;
 mod lrm_integration;
 mod mesh_client;
 mod mesh_connector;
+mod mesh_onboarding;
 mod model;
 mod node_snapshot;
 mod observability;
@@ -166,6 +167,18 @@ pub use mesh_client::{
 };
 pub use mesh_connector::{
     BackgroundMeshConnector, MeshConnectorConfig, MeshConnectorState, MeshConnectorStatus,
+};
+pub use mesh_onboarding::{
+    clear_viewer_config_file, default_viewer_config_path, enroll_node, import_viewer_credential,
+    load_viewer_config_file, prepare_node_identity, read_secret_from_reader,
+    save_viewer_config_file, validate_owned_mesh_credential_key, InMemoryMeshCredentialStore,
+    MeshCredentialStore, MeshOnboardingError, MeshViewerConfig, NodeEnrollmentReceipt,
+    NodeEnrollmentRequest, PreparedNodeIdentity, ViewerConnectionCheck, ViewerImportReceipt,
+    DEFAULT_MESH_VIEWER_CREDENTIAL_KEY, MESH_CREDENTIAL_KEY_PREFIX,
+};
+#[cfg(windows)]
+pub use mesh_onboarding::{
+    prompt_windows_os_secret, read_secret_from_console_or_stdin, WindowsMeshCredentialStore,
 };
 pub use model::{NodeState, ParseUserModeError, UserMode};
 pub use node_snapshot::{
