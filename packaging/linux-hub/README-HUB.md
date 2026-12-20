@@ -33,7 +33,7 @@ Confirm that `version`, `commit` (40-character SHA), `channel`, and `target` (`x
 - **Off-loopback clients require valid HTTPS/TLS.** RunnerMesh Agents, Desktop, and CLI reject plain `http://` for any non-loopback endpoint and never disable TLS certificate validation.
 - Terminate TLS in front of `127.0.0.1:8787` using a standard reverse proxy (for example Caddy, nginx, or Envoy) with a valid certificate trusted by the client OS trust store.
 - Do not pass tokens in query strings; `runnermesh-hub` rejects `?token=`, `?access_token=`, `?bearer=`, and `?auth=` with HTTP `400`.
-- Unauthenticated `GET /api/v1/health` returns only minimal non-identifying liveness JSON (`status`, `schema_version`, `hub_version`). All node and fleet endpoints require `Authorization: Bearer <token>`.
+- Unauthenticated `GET /api/v1/health` returns only minimal non-identifying liveness JSON (`status`, `schema_version`). All node and fleet endpoints require `Authorization: Bearer <token>`.
 
 ## 3. Install Service & Verify Health
 
@@ -82,18 +82,18 @@ sudo -u runnermesh-hub /usr/local/bin/runnermesh-hub revoke-node \
 
 ## 5. SQLite Backup, Restore, Upgrade, and Rollback
 
-SQLite runs in WAL mode at `<data_dir>/hub.sqlite3`.
+SQLite runs in WAL mode at `<data_dir>/hub.db`.
 
 ### Online or offline backup
 
 ```bash
 # Clean offline backup (recommended before binary upgrades):
 sudo systemctl stop runnermesh-hub.service
-sudo cp -a /var/lib/runnermesh-hub/hub.sqlite3 /var/backups/runnermesh-hub-$(date -u +%Y%m%dT%H%M%SZ).sqlite3
+sudo cp -a /var/lib/runnermesh-hub/hub.db /var/backups/runnermesh-hub-$(date -u +%Y%m%dT%H%M%SZ).sqlite3
 sudo systemctl start runnermesh-hub.service
 
 # Or consistent online backup with sqlite3:
-sudo -u runnermesh-hub sqlite3 /var/lib/runnermesh-hub/hub.sqlite3 \
+sudo -u runnermesh-hub sqlite3 /var/lib/runnermesh-hub/hub.db \
   ".backup '/var/lib/runnermesh-hub/hub-backup.sqlite3'"
 ```
 
@@ -101,8 +101,8 @@ sudo -u runnermesh-hub sqlite3 /var/lib/runnermesh-hub/hub.sqlite3 \
 
 ```bash
 sudo systemctl stop runnermesh-hub.service
-sudo rm -f /var/lib/runnermesh-hub/hub.sqlite3-wal /var/lib/runnermesh-hub/hub.sqlite3-shm
-sudo install -o runnermesh-hub -g runnermesh-hub -m 0640 /var/backups/<backup>.sqlite3 /var/lib/runnermesh-hub/hub.sqlite3
+sudo rm -f /var/lib/runnermesh-hub/hub.db-wal /var/lib/runnermesh-hub/hub.db-shm
+sudo install -o runnermesh-hub -g runnermesh-hub -m 0640 /var/backups/<backup>.sqlite3 /var/lib/runnermesh-hub/hub.db
 sudo -u runnermesh-hub /usr/local/bin/runnermesh-hub doctor --config /etc/runnermesh-hub/hub.json
 sudo systemctl start runnermesh-hub.service
 ```
@@ -110,7 +110,7 @@ sudo systemctl start runnermesh-hub.service
 ### Upgrade & Rollback
 
 1. Verify checksums/provenance of the new tarball and keep a copy of the previous `/usr/local/bin/runnermesh-hub` binary.
-2. Back up `/var/lib/runnermesh-hub/hub.sqlite3`.
+2. Back up `/var/lib/runnermesh-hub/hub.db`.
 3. Stop `runnermesh-hub.service`, replace `/usr/local/bin/runnermesh-hub`, run `doctor`, and start the service.
 4. Rollback: stop service, restore previous binary and pre-upgrade SQLite backup, run `doctor`, and restart.
 

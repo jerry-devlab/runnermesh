@@ -213,8 +213,10 @@
       const exact = records.find((r) => r.local_runner_key === item.local_runner_key)
       if (exact) return exact.expected_runner_name
     }
-    const matching = records.filter((r) => r.runner_id === item.runner_id)
-    if (matching.length === 1) return matching[0].expected_runner_name
+    if (!item.scope_fingerprint) {
+      const matching = records.filter((r) => r.runner_id === item.runner_id)
+      if (matching.length === 1) return matching[0].expected_runner_name
+    }
     const suffix = item.scope_fingerprint ? ` · ${item.scope_fingerprint.slice(0, 8)}` : ''
     return `Runner #${item.runner_id}${suffix}`
   }

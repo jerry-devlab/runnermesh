@@ -130,7 +130,7 @@ pub struct MeshPolicySummary {
 }
 
 /// Portable summary of host resource enforcement capabilities.
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct MeshResourceCapabilitiesSummary {
     pub job_object_cpu_rate: String,
@@ -138,6 +138,18 @@ pub struct MeshResourceCapabilitiesSummary {
     pub eco_qos: String,
     pub memory_monitoring: String,
     pub requires_elevation: bool,
+}
+
+impl Default for MeshResourceCapabilitiesSummary {
+    fn default() -> Self {
+        Self {
+            job_object_cpu_rate: "UNKNOWN".to_owned(),
+            process_priority: "UNKNOWN".to_owned(),
+            eco_qos: "UNKNOWN".to_owned(),
+            memory_monitoring: "UNKNOWN".to_owned(),
+            requires_elevation: false,
+        }
+    }
 }
 
 /// Sanitized per-runner summary identified strictly by node-scoped opaque `runner_key`.
@@ -629,7 +641,11 @@ impl MeshNodeSnapshotUpload {
         }
         validate_node_id(&self.node_id)?;
         validate_display_alias(&self.display_alias)?;
-        if self.session_epoch == 0 || self.sequence == 0 {
+        if self.session_epoch == 0
+            || self.session_epoch > i64::MAX as u64
+            || self.sequence == 0
+            || self.sequence > i64::MAX as u64
+        {
             return Err("mesh-sequence-invalid");
         }
         validate_short_token(&self.agent_version, 48, "mesh-agent-version-invalid")?;
@@ -642,13 +658,68 @@ impl MeshNodeSnapshotUpload {
         if self.host.cpu_utilization_percent.is_some_and(|p| p > 100) {
             return Err("mesh-host-field-invalid");
         }
+        validate_short_token(
+            &self.activity.engine_mode,
+            48,
+            "mesh-activity-field-invalid",
+        )?;
+        validate_short_token(
+            &self.activity.effective_activity,
+            48,
+            "mesh-activity-field-invalid",
+        )?;
+        validate_short_token(
+            &self.activity.power_context,
+            48,
+            "mesh-activity-field-invalid",
+        )?;
+        validate_short_token(
+            &self.activity.session_context,
+            48,
+            "mesh-activity-field-invalid",
+        )?;
         if self.activity.battery_percent.is_some_and(|p| p > 100) {
             return Err("mesh-activity-field-invalid");
         }
+        validate_short_token(&self.policy.user_mode, 48, "mesh-policy-field-invalid")?;
+        validate_short_token(&self.policy.zen, 48, "mesh-policy-field-invalid")?;
+        validate_short_token(
+            &self.policy.desired_node_state,
+            48,
+            "mesh-policy-field-invalid",
+        )?;
+        if let Some(achieved) = &self.policy.achieved_node_state {
+            validate_short_token(achieved, 48, "mesh-policy-field-invalid")?;
+        }
+        validate_short_token(
+            &self.policy.active_resource_profile,
+            48,
+            "mesh-policy-field-invalid",
+        )?;
         validate_short_token(
             &self.policy.reason_code,
             MAX_REASON_CODE_LEN,
             "mesh-reason-code-invalid",
+        )?;
+        validate_short_token(
+            &self.resource_capabilities.job_object_cpu_rate,
+            48,
+            "mesh-capability-field-invalid",
+        )?;
+        validate_short_token(
+            &self.resource_capabilities.process_priority,
+            48,
+            "mesh-capability-field-invalid",
+        )?;
+        validate_short_token(
+            &self.resource_capabilities.eco_qos,
+            48,
+            "mesh-capability-field-invalid",
+        )?;
+        validate_short_token(
+            &self.resource_capabilities.memory_monitoring,
+            48,
+            "mesh-capability-field-invalid",
         )?;
         if self.runners.len() > MAX_RUNNERS_PER_NODE {
             return Err("mesh-too-many-runners");
@@ -665,6 +736,12 @@ impl MeshNodeSnapshotUpload {
                 32,
                 "mesh-runner-field-invalid",
             )?;
+            if let Some(profile) = &runner.resource_target_profile {
+                validate_short_token(profile, 48, "mesh-runner-field-invalid")?;
+            }
+            if let Some(state) = &runner.resource_effective_state {
+                validate_short_token(state, 48, "mesh-runner-field-invalid")?;
+            }
             if runner.effective_cpu_max_percent.is_some_and(|p| p > 100) {
                 return Err("mesh-runner-field-invalid");
             }
@@ -819,5 +896,15 @@ mod tests {
         // Only the fresh Online node contributes positive runner & CPU capacity!
         assert_eq!(summary.fresh_admitted_idle_runners, 1);
         assert_eq!(summary.fresh_online_logical_cpus, 8);
+
+        // B2: sequence/epoch exceeding i64::MAX must be rejected before SQLite wraparound.
+        let mut wrap_seq = snap.clone();
+        wrap_seq.sequence = (i64::MAX as u64) + 1;
+        assert_eq!(wrap_seq.validate(), Err("mesh-sequence-invalid"));
+
+        // M4: oversized enum/token string fields must be rejected to prevent history bloat.
+        let mut bloated = snap.clone();
+        bloated.activity.effective_activity = "A".repeat(128);
+        assert_eq!(bloated.validate(), Err("mesh-activity-field-invalid"));
     }
 }

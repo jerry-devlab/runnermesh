@@ -316,7 +316,12 @@ impl MeshHttpClient {
         }
         let code = serde_json::from_slice::<serde_json::Value>(&resp_bytes)
             .ok()
-            .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_owned))
+            .and_then(|v| {
+                v.get("error")
+                    .or_else(|| v.get("error_code"))
+                    .and_then(|e| e.as_str())
+                    .map(str::to_owned)
+            })
             .unwrap_or_else(|| format!("http-{status}"));
         Err(MeshClientError::HttpStatus { status, code })
     }
@@ -352,7 +357,7 @@ fn execute_loopback_http(
 
     let payload = body.unwrap_or(&[]);
     let mut header = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {host}:{port}\r\nUser-Agent: RunnerMesh/0.4\r\nAccept: application/json\r\nConnection: close\r\n"
+        "{method} {path} HTTP/1.1\r\nHost: {host_for_addr}\r\nUser-Agent: RunnerMesh/0.4\r\nAccept: application/json\r\nConnection: close\r\n"
     );
     if let Some(lease) = bearer {
         let token_str = std::str::from_utf8(lease.expose_for_transport())
@@ -367,9 +372,10 @@ fn execute_loopback_http(
     }
     header.push_str("\r\n");
 
-    stream
-        .write_all(header.as_bytes())
-        .map_err(|_| MeshClientError::TransportUnavailable("mesh-write-failed"))?;
+    let mut header_bytes = header.into_bytes();
+    let write_res = stream.write_all(&header_bytes);
+    crate::admission::secure_zero_bytes(&mut header_bytes);
+    write_res.map_err(|_| MeshClientError::TransportUnavailable("mesh-write-failed"))?;
     if !payload.is_empty() {
         stream
             .write_all(payload)
@@ -426,7 +432,16 @@ fn parse_http1_response(raw: &[u8]) -> Result<(u16, Vec<u8>), MeshClientError> {
             {
                 is_chunked = true;
             } else if k.eq_ignore_ascii_case("content-length") {
-                content_length = v.trim().parse::<usize>().ok();
+                let parsed = v
+                    .trim()
+                    .parse::<usize>()
+                    .map_err(|_| MeshClientError::InvalidResponse("hub-invalid-content-length"))?;
+                if content_length.is_some() {
+                    return Err(MeshClientError::InvalidResponse(
+                        "hub-invalid-content-length",
+                    ));
+                }
+                content_length = Some(parsed);
             }
         }
     }
@@ -449,6 +464,7 @@ fn parse_http1_response(raw: &[u8]) -> Result<(u16, Vec<u8>), MeshClientError> {
 
 fn decode_chunked(mut data: &[u8]) -> Result<Vec<u8>, MeshClientError> {
     let mut out = Vec::new();
+    let mut saw_zero_chunk = false;
     while let Some(pos) = data.windows(2).position(|w| w == b"\r\n") {
         let len_str = std::str::from_utf8(&data[..pos])
             .map_err(|_| MeshClientError::InvalidResponse("hub-malformed-chunk"))?
@@ -460,9 +476,10 @@ fn decode_chunked(mut data: &[u8]) -> Result<Vec<u8>, MeshClientError> {
             .map_err(|_| MeshClientError::InvalidResponse("hub-malformed-chunk"))?;
         data = &data[pos + 2..];
         if len == 0 {
+            saw_zero_chunk = true;
             break;
         }
-        if data.len() < len + 2 {
+        if data.len() < len + 2 || &data[len..len + 2] != b"\r\n" {
             return Err(MeshClientError::InvalidResponse("hub-truncated-chunk"));
         }
         if out.len().saturating_add(len) > MAX_HUB_RESPONSE_BYTES {
@@ -470,6 +487,9 @@ fn decode_chunked(mut data: &[u8]) -> Result<Vec<u8>, MeshClientError> {
         }
         out.extend_from_slice(&data[..len]);
         data = &data[len + 2..];
+    }
+    if !saw_zero_chunk {
+        return Err(MeshClientError::InvalidResponse("hub-truncated-chunk"));
     }
     Ok(out)
 }
@@ -486,15 +506,69 @@ fn execute_windows_https(
 ) -> Result<(u16, Vec<u8>), MeshClientError> {
     use std::ffi::c_void;
     use windows_sys::Win32::Networking::WinHttp::{
-        WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen,
-        WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData,
-        WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
-        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_ADDREQ_FLAG_REPLACE,
-        WINHTTP_FLAG_SECURE, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+        WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
+        WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
+        WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
+        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_OPTION_REDIRECT_POLICY,
+        WINHTTP_OPTION_REDIRECT_POLICY_NEVER, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
     };
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    struct SensitiveWide(Vec<u16>);
+    impl SensitiveWide {
+        fn build(
+            has_body: bool,
+            bearer: Option<&CredentialLease>,
+        ) -> Result<Self, MeshClientError> {
+            let mut out = Vec::with_capacity(256);
+            out.extend(
+                b"Accept: application/json\r\n"
+                    .iter()
+                    .map(|b| u16::from(*b)),
+            );
+            if has_body {
+                out.extend(
+                    b"Content-Type: application/json\r\n"
+                        .iter()
+                        .map(|b| u16::from(*b)),
+                );
+            }
+            if let Some(lease) = bearer {
+                let raw = lease.expose_for_transport();
+                if std::str::from_utf8(raw).is_err() {
+                    return Err(MeshClientError::CredentialUnavailable(
+                        "mesh-credential-invalid",
+                    ));
+                }
+                out.extend(b"Authorization: Bearer ".iter().map(|b| u16::from(*b)));
+                out.extend(raw.iter().map(|b| u16::from(*b)));
+                out.extend(b"\r\n".iter().map(|b| u16::from(*b)));
+            }
+            out.push(0);
+            Ok(Self(out))
+        }
+
+        fn as_ptr(&self) -> *const u16 {
+            self.0.as_ptr()
+        }
+
+        fn len_without_nul(&self) -> u32 {
+            self.0.len().saturating_sub(1) as u32
+        }
+    }
+    impl Drop for SensitiveWide {
+        fn drop(&mut self) {
+            let bytes = unsafe {
+                std::slice::from_raw_parts_mut(
+                    self.0.as_mut_ptr().cast::<u8>(),
+                    std::mem::size_of_val(self.0.as_slice()),
+                )
+            };
+            crate::admission::secure_zero_bytes(bytes);
+        }
     }
 
     struct WinHttpHandle(*mut c_void);
@@ -559,32 +633,23 @@ fn execute_windows_https(
     }
     let req = WinHttpHandle(req);
 
-    let mut headers = String::from("Accept: application/json\r\n");
-    if body.is_some() {
-        headers.push_str("Content-Type: application/json\r\n");
-    }
-    if let Some(lease) = bearer {
-        let token_str = std::str::from_utf8(lease.expose_for_transport())
-            .map_err(|_| MeshClientError::CredentialUnavailable("mesh-credential-invalid"))?;
-        headers.push_str("Authorization: Bearer ");
-        headers.push_str(token_str);
-        headers.push_str("\r\n");
-    }
-    let headers_w = wide(&headers);
-    let add_ok = unsafe {
-        WinHttpAddRequestHeaders(
+    // Refuse redirects to prevent Bearer token forwarding across redirect targets.
+    let redirect_policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+    let opt_ok = unsafe {
+        WinHttpSetOption(
             req.0,
-            headers_w.as_ptr(),
-            (headers_w.len() - 1) as u32,
-            WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE,
+            WINHTTP_OPTION_REDIRECT_POLICY,
+            (&redirect_policy as *const u32).cast::<c_void>(),
+            std::mem::size_of::<u32>() as u32,
         )
     };
-    if add_ok == 0 {
+    if opt_ok == 0 {
         return Err(MeshClientError::TransportUnavailable(
-            "mesh-winhttp-headers-failed",
+            "mesh-winhttp-redirect-policy-failed",
         ));
     }
 
+    let headers_w = SensitiveWide::build(body.is_some(), bearer)?;
     let payload = body.unwrap_or(&[]);
     let body_ptr = if payload.is_empty() {
         std::ptr::null()
@@ -594,14 +659,15 @@ fn execute_windows_https(
     let sent = unsafe {
         WinHttpSendRequest(
             req.0,
-            std::ptr::null(),
-            0,
+            headers_w.as_ptr(),
+            headers_w.len_without_nul(),
             body_ptr as *mut c_void,
             payload.len() as u32,
             payload.len() as u32,
             0,
         )
     };
+    drop(headers_w);
     if sent == 0 {
         return Err(MeshClientError::TransportUnavailable(
             "mesh-winhttp-send-failed",
@@ -636,7 +702,12 @@ fn execute_windows_https(
     loop {
         let mut avail: u32 = 0;
         let ok = unsafe { WinHttpQueryDataAvailable(req.0, &mut avail) };
-        if ok == 0 || avail == 0 {
+        if ok == 0 {
+            return Err(MeshClientError::TransportUnavailable(
+                "mesh-winhttp-query-data-failed",
+            ));
+        }
+        if avail == 0 {
             break;
         }
         let to_read = (avail as usize).min(16_384);
@@ -666,4 +737,32 @@ fn execute_windows_https(
     }
 
     Ok((status as u16, out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn http1_parser_rejects_duplicate_content_length_and_truncated_chunks() {
+        let dup = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}";
+        assert!(matches!(
+            parse_http1_response(dup),
+            Err(MeshClientError::InvalidResponse(
+                "hub-invalid-content-length"
+            ))
+        ));
+
+        let trunc_chunk = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n";
+        assert!(matches!(
+            parse_http1_response(trunc_chunk),
+            Err(MeshClientError::InvalidResponse("hub-truncated-chunk"))
+        ));
+
+        let valid_chunk =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n";
+        let (st, body) = parse_http1_response(valid_chunk).unwrap();
+        assert_eq!(st, 200);
+        assert_eq!(body, b"{}");
+    }
 }

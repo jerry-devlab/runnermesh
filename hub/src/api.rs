@@ -174,9 +174,30 @@ pub fn build_router(state: Arc<HubAppState>) -> Router {
         .with_state(state)
 }
 
+fn looks_like_secret_value(val: &str) -> bool {
+    let trimmed = val.trim();
+    [
+        "rmb_",
+        "rmn_",
+        "rmv_",
+        "ghp_",
+        "github_pat_",
+        "gho_",
+        "ghs_",
+        "ghu_",
+    ]
+    .iter()
+    .any(|prefix| trimmed.starts_with(prefix))
+}
+
 fn reject_query_secrets(query: &HashMap<String, String>) -> Result<(), ApiError> {
-    for forbidden in ["token", "access_token", "auth", "bearer", "key", "secret"] {
-        if query.contains_key(forbidden) {
+    for (k, v) in query {
+        let lower = k.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "token" | "access_token" | "auth" | "bearer" | "key" | "secret"
+        ) || looks_like_secret_value(v)
+        {
             return Err(ApiError {
                 status: StatusCode::BAD_REQUEST,
                 code: "hub-query-string-credentials-forbidden",
@@ -218,6 +239,34 @@ fn check_rate(state: &HubAppState, bucket_key: &str) -> Result<(), ApiError> {
     }
 }
 
+fn authenticate_with_rate_limit(
+    state: &HubAppState,
+    token: &str,
+    now: u64,
+) -> Result<crate::db::AuthenticatedPrincipal, ApiError> {
+    // Rate-limit per hashed token prefix BEFORE hitting SQLite so floods of fake or
+    // repeated tokens cannot saturate the global SQLite mutex.
+    let pre_key = {
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(token.as_bytes());
+        format!(
+            "pre:{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+            digest[0], digest[1], digest[2], digest[3], digest[4], digest[5]
+        )
+    };
+    check_rate(state, &pre_key)?;
+    match state.store.authenticate(token, now) {
+        Ok(principal) => {
+            check_rate(state, &principal.token_id)?;
+            Ok(principal)
+        }
+        Err(err) => {
+            check_rate(state, "unauth-failures")?;
+            Err(ApiError::from(err))
+        }
+    }
+}
+
 /// Minimal non-identifying health probe.
 async fn health() -> Json<HubHealthResponse> {
     Json(HubHealthResponse {
@@ -235,8 +284,7 @@ async fn version(
     reject_query_secrets(&raw_q)?;
     let token = extract_bearer(&headers)?;
     let now = (state.clock)();
-    let principal = state.store.authenticate(token, now)?;
-    check_rate(&state, &principal.token_id)?;
+    let _principal = authenticate_with_rate_limit(&state, token, now)?;
     Ok(Json(HubVersionResponse {
         version: HUB_VERSION.to_owned(),
         commit: HUB_COMMIT.to_owned(),
@@ -270,8 +318,7 @@ async fn post_snapshot(
     reject_query_secrets(&raw_q)?;
     let token = extract_bearer(&headers)?;
     let now = (state.clock)();
-    let principal = state.store.authenticate(token, now)?;
-    check_rate(&state, &principal.token_id)?;
+    let principal = authenticate_with_rate_limit(&state, token, now)?;
     let resp = state
         .store
         .ingest_snapshot(&principal, &id, &snapshot, now)?;
@@ -293,8 +340,7 @@ async fn list_nodes(
     reject_query_secrets(&raw_q)?;
     let token = extract_bearer(&headers)?;
     let now = (state.clock)();
-    let principal = state.store.authenticate(token, now)?;
-    check_rate(&state, &principal.token_id)?;
+    let principal = authenticate_with_rate_limit(&state, token, now)?;
     let limit = q.limit.unwrap_or(100).min(MAX_NODES_PAGE_LIMIT);
     let offset = q.offset.unwrap_or(0);
     let resp = state.store.list_nodes(&principal, limit, offset, now)?;
@@ -310,8 +356,7 @@ async fn get_node(
     reject_query_secrets(&raw_q)?;
     let token = extract_bearer(&headers)?;
     let now = (state.clock)();
-    let principal = state.store.authenticate(token, now)?;
-    check_rate(&state, &principal.token_id)?;
+    let principal = authenticate_with_rate_limit(&state, token, now)?;
     let resp = state.store.get_node(&principal, &id, now)?;
     Ok(Json(resp))
 }
@@ -332,8 +377,7 @@ async fn get_node_history(
     reject_query_secrets(&raw_q)?;
     let token = extract_bearer(&headers)?;
     let now = (state.clock)();
-    let principal = state.store.authenticate(token, now)?;
-    check_rate(&state, &principal.token_id)?;
+    let principal = authenticate_with_rate_limit(&state, token, now)?;
     let limit = q.limit.unwrap_or(100).min(MAX_HISTORY_LIMIT);
     let resp = state
         .store
@@ -743,6 +787,36 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::OK);
         assert!(body.contains("node-alpha-0001"));
+
+        // 13. M2/B2: case-insensitive query secrets, secret-shaped values, and i64::MAX+1 sequence rejected.
+        let (st, _) = send_json(
+            &reopened_app,
+            Method::GET,
+            &format!("/api/v1/nodes?TOKEN={}", viewer.viewer_token),
+            Some(&viewer.viewer_token),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        let (st, _) = send_json(
+            &reopened_app,
+            Method::GET,
+            &format!("/api/v1/nodes?foo={}", viewer.viewer_token),
+            Some(&viewer.viewer_token),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        let wrap_snap = sample_snapshot("node-alpha-0001", 1, (i64::MAX as u64) + 1, "scope-a", 2);
+        let (st, _) = send_json(
+            &reopened_app,
+            Method::POST,
+            "/api/v1/nodes/node-alpha-0001/snapshot",
+            Some(&reg_a_resp.node_token),
+            Some(serde_json::to_string(&wrap_snap).unwrap()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

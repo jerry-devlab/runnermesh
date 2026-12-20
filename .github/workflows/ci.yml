@@ -164,6 +164,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'desktop npm ci failed' }
           npm run check
           if ($LASTEXITCODE -ne 0) { throw 'desktop svelte-check failed' }
+          npx --yes tsx --test src/fleet.test.ts src/resourcePolicy.test.ts src/autoPolicy.test.ts src/mesh.test.ts
+          if ($LASTEXITCODE -ne 0) { throw 'desktop unit tests failed' }
           npm run build
           if ($LASTEXITCODE -ne 0) { throw 'desktop frontend build failed' }
           Pop-Location

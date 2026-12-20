@@ -445,9 +445,36 @@ fn connector_and_client_loopback_wire_contract_handles_accept_conflict_and_auth_
                 break;
             };
             let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-            let mut buf = [0u8; 8192];
-            let n = stream.read(&mut buf).unwrap_or(0);
-            let req = String::from_utf8_lossy(&buf[..n]);
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let mut content_len: Option<usize> = None;
+            let mut header_end: Option<usize> = None;
+            loop {
+                let n = stream.read(&mut chunk).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&chunk[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(pos + 4);
+                        let head = String::from_utf8_lossy(&raw[..pos]);
+                        for line in head.lines() {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.eq_ignore_ascii_case("content-length") {
+                                    content_len = v.trim().parse().ok();
+                                }
+                            }
+                        }
+                    }
+                }
+                if let (Some(h_end), Some(c_len)) = (header_end, content_len) {
+                    if raw.len() >= h_end + c_len {
+                        break;
+                    }
+                }
+            }
+            let req = String::from_utf8_lossy(&raw);
             assert!(
                 req.contains("POST /api/v1/nodes/node-wire11223344/snapshot HTTP/1.1"),
                 "unexpected request line: {req}"
@@ -519,4 +546,150 @@ fn connector_and_client_loopback_wire_contract_handles_accept_conflict_and_auth_
 
     let _ = server.join();
     assert_eq!(calls.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn connector_preserves_monotonic_sequence_and_honors_heartbeat_on_steady_state() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::Mutex;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen_sequences: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::new()));
+    let seq_srv = Arc::clone(&seen_sequences);
+
+    let server = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let mut content_len: Option<usize> = None;
+            let mut header_end: Option<usize> = None;
+            loop {
+                let n = stream.read(&mut chunk).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&chunk[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(pos + 4);
+                        let head = String::from_utf8_lossy(&raw[..pos]);
+                        for line in head.lines() {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.eq_ignore_ascii_case("content-length") {
+                                    content_len = v.trim().parse().ok();
+                                }
+                            }
+                        }
+                    }
+                }
+                if let (Some(h_end), Some(c_len)) = (header_end, content_len) {
+                    if raw.len() >= h_end + c_len {
+                        break;
+                    }
+                }
+            }
+            let h_end = header_end.unwrap_or(raw.len());
+            let parsed: serde_json::Value =
+                serde_json::from_slice(&raw[h_end..]).unwrap_or_default();
+            let seq = parsed["sequence"].as_u64().unwrap_or(0);
+            seq_srv.lock().unwrap().push(seq);
+            let body = format!(
+                r#"{{"schema_version":1,"node_id":"node-b1m100001111","session_epoch":1,"sequence":{seq},"received_at_unix_ms":1770000020000,"history_recorded":true}}"#
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+    });
+
+    let cfg = MeshConnectorConfig {
+        enabled: true,
+        hub_url: Some(format!("http://{addr}")),
+        node_id: Some("node-b1m100001111".to_owned()),
+        node_salt: Some("salt-b1".to_owned()),
+        display_alias: Some("b1-node".to_owned()),
+        credential_key: Some("synthetic-b1".to_owned()),
+        session_epoch: 1,
+        heartbeat_interval_secs: 60,
+        allow_insecure_loopback: true,
+    };
+    let tok: Arc<dyn runnermesh::MeshTokenSource> = Arc::new(SyntheticMeshTokenSource::new(
+        format!("rmn_{}", "b".repeat(64)),
+    ));
+    let agent_snap = AgentCore::new(
+        StaticObserver(AgentObservation::unobserved()),
+        NoopReconciler,
+        MemoryConfigStore::default(),
+        test_build(),
+    )
+    .unwrap()
+    .snapshot();
+    let upload1 = build_mesh_snapshot_upload(
+        &agent_snap,
+        &[],
+        &[],
+        "node-b1m100001111",
+        "salt-b1",
+        Some("b1-node".to_owned()),
+        1,
+        1,
+        1_770_000_000_000,
+    );
+
+    let conn1 = runnermesh::BackgroundMeshConnector::spawn(cfg.clone(), Arc::clone(&tok)).unwrap();
+    conn1.submit_snapshot(upload1.clone(), false);
+
+    // Wait for initial publish.
+    for _ in 0..40 {
+        if conn1.status().last_published_sequence > 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let first_seq = conn1.status().last_published_sequence;
+    assert!(
+        first_seq > 1,
+        "initial sequence must be monotonically seeded"
+    );
+
+    // M1: submitting identical semantic snapshots with urgent=false MUST NOT trigger extra publishes inside 60s heartbeat!
+    let mut upload_same = upload1.clone();
+    upload_same.observed_at_unix_ms += 1_000;
+    conn1.submit_snapshot(upload_same, false);
+    std::thread::sleep(Duration::from_millis(120));
+    assert_eq!(
+        seen_sequences.lock().unwrap().len(),
+        1,
+        "steady-state identical snapshot must honor heartbeat_interval_secs"
+    );
+
+    // B1: replacing connector with next_sequence_floor() (simulating SetMeshConfig/restart) strictly increases sequence!
+    let floor = conn1.next_sequence_floor();
+    drop(conn1);
+    let conn2 =
+        runnermesh::BackgroundMeshConnector::spawn_with_initial_sequence(cfg, tok, floor).unwrap();
+    conn2.submit_snapshot(upload1, false);
+    for _ in 0..40 {
+        if conn2.status().last_published_sequence > 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let second_seq = conn2.status().last_published_sequence;
+    assert!(
+        second_seq > first_seq,
+        "reconfigured/restarted connector sequence ({second_seq}) must exceed previous ({first_seq})"
+    );
+    drop(conn2);
+    let _ = server.join();
 }

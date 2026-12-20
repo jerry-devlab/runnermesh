@@ -17,7 +17,7 @@ use runnermesh_protocol::{
     DEFAULT_STALE_AFTER_SECS, MAX_HISTORY_LIMIT, MAX_NODES_PAGE_LIMIT,
     MESH_PROTOCOL_SCHEMA_VERSION,
 };
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
@@ -39,6 +39,7 @@ type CredentialRow = (
     String,
     Option<String>,
     String,
+    Option<i64>,
     Option<i64>,
     Option<i64>,
 );
@@ -500,7 +501,7 @@ impl HubStore {
         validate_node_id(node_id).map_err(HubStoreError::BadRequest)?;
         let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
         let tx = conn
-            .transaction()
+            .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| HubStoreError::Internal(e.to_string()))?;
         let updated = tx
             .execute(
@@ -596,7 +597,7 @@ impl HubStore {
         let candidate_hash = sha256_hex(bootstrap_token);
         let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
         let tx = conn
-            .transaction()
+            .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| HubStoreError::Internal(e.to_string()))?;
 
         let row: Option<BootstrapRow> = tx
@@ -676,6 +677,12 @@ impl HubStore {
                 next
             }
             None => {
+                let node_count: i64 = tx
+                    .query_row("SELECT COUNT(*) FROM nodes", [], |r| r.get(0))
+                    .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+                if (node_count as usize) >= self.bounds.max_nodes {
+                    return Err(HubStoreError::Conflict("hub-max-nodes-reached"));
+                }
                 tx.execute(
                     "INSERT INTO nodes (node_id, display_alias, created_at_ms, last_registered_at_ms, current_session_epoch, last_sequence)
                      VALUES (?1, ?2, ?3, ?3, 1, 0)",
@@ -735,7 +742,7 @@ impl HubStore {
         let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
         let row: Option<CredentialRow> = conn
             .query_row(
-                "SELECT token_id, scope, node_id, token_hash, expires_at_ms, revoked_at_ms
+                "SELECT token_id, scope, node_id, token_hash, expires_at_ms, revoked_at_ms, last_used_at_ms
                  FROM credentials WHERE token_hash = ?1",
                 params![candidate_hash],
                 |r| {
@@ -746,13 +753,16 @@ impl HubStore {
                         r.get(3)?,
                         r.get(4)?,
                         r.get(5)?,
+                        r.get(6)?,
                     ))
                 },
             )
             .optional()
             .map_err(|e| HubStoreError::Internal(e.to_string()))?;
 
-        let Some((token_id, scope_str, node_id, stored_hash, expires_at, revoked_at)) = row else {
+        let Some((token_id, scope_str, node_id, stored_hash, expires_at, revoked_at, last_used)) =
+            row
+        else {
             return Err(HubStoreError::Unauthorized("hub-token-invalid"));
         };
         if !ct_eq_hex(&candidate_hash, &stored_hash) {
@@ -769,10 +779,15 @@ impl HubStore {
         let Some(scope) = CredentialScope::from_db_str(&scope_str) else {
             return Err(HubStoreError::Unauthorized("hub-token-scope-invalid"));
         };
-        let _ = conn.execute(
-            "UPDATE credentials SET last_used_at_ms = ?1 WHERE token_id = ?2",
-            params![now_ms as i64, token_id],
-        );
+        let should_touch_last_used = last_used
+            .map(|prev| (now_ms as i64).saturating_sub(prev) >= 60_000)
+            .unwrap_or(true);
+        if should_touch_last_used {
+            let _ = conn.execute(
+                "UPDATE credentials SET last_used_at_ms = ?1 WHERE token_id = ?2",
+                params![now_ms as i64, token_id],
+            );
+        }
         Ok(AuthenticatedPrincipal {
             token_id,
             scope,
@@ -794,6 +809,10 @@ impl HubStore {
             return Err(HubStoreError::Forbidden("hub-node-write-scope-required"));
         }
         snapshot.validate().map_err(HubStoreError::BadRequest)?;
+        let seq_i64 = i64::try_from(snapshot.sequence)
+            .map_err(|_| HubStoreError::BadRequest("mesh-sequence-invalid"))?;
+        let epoch_i64 = i64::try_from(snapshot.session_epoch)
+            .map_err(|_| HubStoreError::BadRequest("mesh-sequence-invalid"))?;
         if path_node_id != snapshot.node_id {
             return Err(HubStoreError::Forbidden("hub-node-path-mismatch"));
         }
@@ -806,7 +825,7 @@ impl HubStore {
 
         let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
         let tx = conn
-            .transaction()
+            .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| HubStoreError::Internal(e.to_string()))?;
 
         let node_row: Option<(i64, i64, Option<i64>)> = tx
@@ -846,7 +865,7 @@ impl HubStore {
              WHERE node_id = ?5",
             params![
                 snapshot.display_alias,
-                snapshot.sequence as i64,
+                seq_i64,
                 received_at_ms as i64,
                 snapshot_json,
                 path_node_id,
@@ -893,8 +912,8 @@ impl HubStore {
                 params![
                     path_node_id,
                     received_at_ms as i64,
-                    snapshot.session_epoch as i64,
-                    snapshot.sequence as i64,
+                    epoch_i64,
+                    seq_i64,
                     point_json,
                 ],
             )
@@ -1134,7 +1153,9 @@ impl HubStore {
         }
 
         let mut points = Vec::new();
-        let since = since_ms.unwrap_or(0) as i64;
+        let since = since_ms
+            .map(|v| i64::try_from(v).unwrap_or(i64::MAX))
+            .unwrap_or(0);
         let mut stmt = conn
             .prepare(
                 "SELECT point_json FROM snapshot_history

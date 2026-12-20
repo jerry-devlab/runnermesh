@@ -109,13 +109,13 @@ fn run_version(as_json: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn require_data_dir(args: &[String]) -> Result<PathBuf, String> {
+fn resolve_store_config(args: &[String]) -> Result<(PathBuf, HubPolicyBounds), String> {
     if let Some(raw) = flag_value(args, "--data-dir")? {
         let p = PathBuf::from(raw);
         if !p.is_absolute() {
             return Err("--data-dir must be an absolute path".to_owned());
         }
-        return Ok(p);
+        return Ok((p, HubPolicyBounds::default()));
     }
     if let Some(cfg_path) = flag_value(args, "--config")? {
         let raw = fs::read_to_string(&cfg_path)
@@ -125,14 +125,14 @@ fn require_data_dir(args: &[String]) -> Result<PathBuf, String> {
         if !parsed.data_dir.is_absolute() {
             return Err("config data_dir must be an absolute path".to_owned());
         }
-        return Ok(parsed.data_dir);
+        return Ok((parsed.data_dir, parsed.bounds));
     }
     Err("missing required --data-dir <dir> or --config <file.json>".to_owned())
 }
 
 fn run_doctor(args: &[String], as_json: bool) -> Result<(), String> {
-    let dir = require_data_dir(args)?;
-    let store = HubStore::open(&dir, HubPolicyBounds::default()).map_err(|e| e.to_string())?;
+    let (dir, bounds) = resolve_store_config(args)?;
+    let store = HubStore::open(&dir, bounds).map_err(|e| e.to_string())?;
     let report = store.doctor().map_err(|e| e.to_string())?;
     if as_json {
         println!(
@@ -157,7 +157,7 @@ fn run_doctor(args: &[String], as_json: bool) -> Result<(), String> {
 }
 
 fn run_provision_node(args: &[String], as_json: bool) -> Result<(), String> {
-    let dir = require_data_dir(args)?;
+    let (dir, bounds) = resolve_store_config(args)?;
     let node_id = flag_value(args, "--node-id")?
         .ok_or_else(|| "missing required --node-id <id>".to_owned())?;
     let alias = flag_value(args, "--alias")?;
@@ -168,7 +168,7 @@ fn run_provision_node(args: &[String], as_json: bool) -> Result<(), String> {
         })
         .transpose()?
         .unwrap_or(900);
-    let store = HubStore::open(&dir, HubPolicyBounds::default()).map_err(|e| e.to_string())?;
+    let store = HubStore::open(&dir, bounds).map_err(|e| e.to_string())?;
     let res = store
         .provision_node_bootstrap(&node_id, alias, ttl_secs, now_unix_ms())
         .map_err(|e| e.to_string())?;
@@ -187,7 +187,7 @@ fn run_provision_node(args: &[String], as_json: bool) -> Result<(), String> {
 }
 
 fn run_provision_viewer(args: &[String], as_json: bool) -> Result<(), String> {
-    let dir = require_data_dir(args)?;
+    let (dir, bounds) = resolve_store_config(args)?;
     let label = flag_value(args, "--label")?
         .ok_or_else(|| "missing required --label <label>".to_owned())?;
     let ttl_secs: Option<u64> = flag_value(args, "--ttl-secs")?
@@ -196,7 +196,7 @@ fn run_provision_viewer(args: &[String], as_json: bool) -> Result<(), String> {
                 .map_err(|_| "invalid --ttl-secs".to_owned())
         })
         .transpose()?;
-    let store = HubStore::open(&dir, HubPolicyBounds::default()).map_err(|e| e.to_string())?;
+    let store = HubStore::open(&dir, bounds).map_err(|e| e.to_string())?;
     let res = store
         .provision_viewer(&label, ttl_secs, now_unix_ms())
         .map_err(|e| e.to_string())?;
@@ -215,10 +215,10 @@ fn run_provision_viewer(args: &[String], as_json: bool) -> Result<(), String> {
 }
 
 fn run_revoke_token(args: &[String], as_json: bool) -> Result<(), String> {
-    let dir = require_data_dir(args)?;
+    let (dir, bounds) = resolve_store_config(args)?;
     let token_id = flag_value(args, "--token-id")?
         .ok_or_else(|| "missing required --token-id <id>".to_owned())?;
-    let store = HubStore::open(&dir, HubPolicyBounds::default()).map_err(|e| e.to_string())?;
+    let store = HubStore::open(&dir, bounds).map_err(|e| e.to_string())?;
     let revoked = store
         .revoke_token(&token_id, now_unix_ms())
         .map_err(|e| e.to_string())?;
@@ -234,10 +234,10 @@ fn run_revoke_token(args: &[String], as_json: bool) -> Result<(), String> {
 }
 
 fn run_revoke_node(args: &[String], as_json: bool) -> Result<(), String> {
-    let dir = require_data_dir(args)?;
+    let (dir, bounds) = resolve_store_config(args)?;
     let node_id = flag_value(args, "--node-id")?
         .ok_or_else(|| "missing required --node-id <id>".to_owned())?;
-    let store = HubStore::open(&dir, HubPolicyBounds::default()).map_err(|e| e.to_string())?;
+    let store = HubStore::open(&dir, bounds).map_err(|e| e.to_string())?;
     let revoked = store
         .revoke_node(&node_id, now_unix_ms())
         .map_err(|e| e.to_string())?;
@@ -253,8 +253,8 @@ fn run_revoke_node(args: &[String], as_json: bool) -> Result<(), String> {
 }
 
 fn run_list_tokens(args: &[String], as_json: bool) -> Result<(), String> {
-    let dir = require_data_dir(args)?;
-    let store = HubStore::open(&dir, HubPolicyBounds::default()).map_err(|e| e.to_string())?;
+    let (dir, bounds) = resolve_store_config(args)?;
+    let store = HubStore::open(&dir, bounds).map_err(|e| e.to_string())?;
     let list = store.list_tokens().map_err(|e| e.to_string())?;
     if as_json {
         println!(
@@ -285,7 +285,7 @@ async fn run_serve(args: &[String]) -> Result<(), String> {
     } else {
         HubFileConfig {
             bind: default_bind(),
-            data_dir: require_data_dir(args)?,
+            data_dir: resolve_store_config(args)?.0,
             bounds: HubPolicyBounds::default(),
         }
     };

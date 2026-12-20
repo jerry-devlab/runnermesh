@@ -172,9 +172,25 @@ pub struct MeshConnectorStatus {
 
 struct ConnectorShared {
     pending_snapshot: Option<MeshNodeSnapshotUpload>,
+    last_published_semantic: Option<MeshNodeSnapshotUpload>,
     force_send: bool,
     status: MeshConnectorStatus,
     next_sequence: u64,
+}
+
+fn normalized_semantic_snapshot(snapshot: &MeshNodeSnapshotUpload) -> MeshNodeSnapshotUpload {
+    let mut normalized = snapshot.clone();
+    normalized.sequence = 0;
+    normalized.observed_at_unix_ms = 0;
+    normalized
+}
+
+fn monotonic_initial_sequence(min_sequence: u64) -> u64 {
+    let wall_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(1);
+    wall_ms.max(min_sequence).max(1).min(i64::MAX as u64)
 }
 
 /// Non-blocking, bounded-coalescing background publisher for v0.4-A Mesh observation.
@@ -190,6 +206,16 @@ impl BackgroundMeshConnector {
         config: MeshConnectorConfig,
         token_source: Arc<dyn MeshTokenSource>,
     ) -> Result<Self, ReasonCode> {
+        Self::spawn_with_initial_sequence(config, token_source, 1)
+    }
+
+    /// Spawns one background outbound publisher thread seeded with a monotonic sequence floor
+    /// so Agent restarts and live `SetMeshConfig` edits never replay prior sequence numbers.
+    pub fn spawn_with_initial_sequence(
+        config: MeshConnectorConfig,
+        token_source: Arc<dyn MeshTokenSource>,
+        min_sequence: u64,
+    ) -> Result<Self, ReasonCode> {
         config.validate()?;
         if !config.enabled {
             return Err(static_reason("mesh-connector-disabled"));
@@ -201,6 +227,7 @@ impl BackgroundMeshConnector {
         let client = MeshHttpClient::new(&hub_url, config.allow_insecure_loopback)
             .map_err(|_| static_reason("mesh-hub-url-invalid"))?;
 
+        let initial_sequence = monotonic_initial_sequence(min_sequence);
         let initial_status = MeshConnectorStatus {
             enabled: true,
             state: MeshConnectorState::Connecting,
@@ -215,9 +242,10 @@ impl BackgroundMeshConnector {
         let shared = Arc::new((
             Mutex::new(ConnectorShared {
                 pending_snapshot: None,
+                last_published_semantic: None,
                 force_send: false,
                 status: initial_status,
-                next_sequence: 1,
+                next_sequence: initial_sequence,
             }),
             Condvar::new(),
         ));
@@ -250,16 +278,31 @@ impl BackgroundMeshConnector {
     }
 
     /// Coalesces the latest sanitized node snapshot into the 1-slot buffer (non-blocking, <1ms).
-    /// Returns the assigned monotonic sequence number if queued.
+    /// Only wakes immediate publishing when `urgent` is true or semantic node/policy/runner state
+    /// changed since the last published upload; steady-state ticks honor `heartbeat_interval_secs`.
     pub fn submit_snapshot(&self, mut snapshot: MeshNodeSnapshotUpload, urgent: bool) {
         let (lock, cv) = &*self.shared;
         let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        let semantic_changed = guard
+            .last_published_semantic
+            .as_ref()
+            .map(|prev| prev != &normalized_semantic_snapshot(&snapshot))
+            .unwrap_or(true);
         snapshot.sequence = guard.next_sequence;
         guard.pending_snapshot = Some(snapshot);
-        if urgent {
+        if urgent || semantic_changed {
             guard.force_send = true;
             cv.notify_one();
         }
+    }
+
+    /// Returns a safe monotonic sequence floor to seed a replacement connector after live reconfigure.
+    pub fn next_sequence_floor(&self) -> u64 {
+        let guard = self.shared.0.lock().unwrap_or_else(|p| p.into_inner());
+        guard
+            .next_sequence
+            .max(guard.status.last_published_sequence.saturating_add(1))
+            .min(i64::MAX as u64)
     }
 
     /// Triggers an immediate publish attempt on the latest buffered snapshot (non-blocking).
@@ -348,7 +391,8 @@ fn publisher_loop(
         let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
         match publish_result {
             Ok(accepted) => {
-                guard.next_sequence = accepted.sequence.saturating_add(1);
+                guard.next_sequence = accepted.sequence.saturating_add(1).min(i64::MAX as u64);
+                guard.last_published_semantic = Some(normalized_semantic_snapshot(&candidate));
                 guard.status.state = MeshConnectorState::Connected;
                 guard.status.last_published_sequence = accepted.sequence;
                 guard.status.last_published_unix_ms = Some(now_unix);
@@ -371,12 +415,30 @@ fn publisher_loop(
                     + Duration::from_millis(jitter_ms);
                 backoff_secs = (backoff_secs * 2).min(60);
             }
-            Err(MeshClientError::HttpStatus { status: 409, .. }) => {
-                guard.status.state = MeshConnectorState::SessionSuperseded;
-                guard.status.consecutive_failures =
-                    guard.status.consecutive_failures.saturating_add(1);
-                guard.status.reason_code = Some(static_reason("mesh-session-superseded"));
-                next_attempt_at = Instant::now() + Duration::from_secs(60);
+            Err(MeshClientError::HttpStatus {
+                status: 409,
+                ref code,
+            }) => {
+                if code == "hub-sequence-replay-or-stale" {
+                    // Recover monotonically after a clock step or rapid restart without wedging.
+                    guard.next_sequence = guard
+                        .next_sequence
+                        .max(now_unix)
+                        .saturating_add(1_000)
+                        .min(i64::MAX as u64);
+                    guard.status.state = MeshConnectorState::Disconnected;
+                    guard.status.consecutive_failures =
+                        guard.status.consecutive_failures.saturating_add(1);
+                    guard.status.reason_code = Some(static_reason("mesh-sequence-resyncing"));
+                    next_attempt_at = Instant::now() + Duration::from_secs(backoff_secs);
+                    backoff_secs = (backoff_secs * 2).min(30);
+                } else {
+                    guard.status.state = MeshConnectorState::SessionSuperseded;
+                    guard.status.consecutive_failures =
+                        guard.status.consecutive_failures.saturating_add(1);
+                    guard.status.reason_code = Some(static_reason("mesh-session-superseded"));
+                    next_attempt_at = Instant::now() + Duration::from_secs(60);
+                }
             }
             Err(MeshClientError::CredentialUnavailable(_)) => {
                 guard.status.state = MeshConnectorState::AuthFailed;

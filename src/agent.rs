@@ -2288,6 +2288,11 @@ where
     }
 
     fn reconfigure_mesh_connector(&mut self) {
+        let prev_seq_floor = self
+            .mesh_connector
+            .as_ref()
+            .map(|c| c.next_sequence_floor())
+            .unwrap_or(1);
         let old = self.mesh_connector.take();
         drop(old);
         self.mesh_connector_error = None;
@@ -2298,7 +2303,11 @@ where
             self.mesh_connector_error = Some(static_reason("mesh-credential-store-unavailable"));
             return;
         };
-        match crate::BackgroundMeshConnector::spawn(self.config.mesh.clone(), token_source) {
+        match crate::BackgroundMeshConnector::spawn_with_initial_sequence(
+            self.config.mesh.clone(),
+            token_source,
+            prev_seq_floor,
+        ) {
             Ok(connector) => {
                 self.mesh_connector = Some(connector);
             }
@@ -2327,7 +2336,7 @@ where
             1,
             wall_unix_ms,
         );
-        connector.submit_snapshot(upload, true);
+        connector.submit_snapshot(upload, false);
     }
 
     /// Seeds inventory without enabling the discovery override used by enroll fixtures.
