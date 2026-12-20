@@ -1,7 +1,7 @@
 # RunnerMesh v0.3–v0.5 delivery roadmap and development checklist
 
-Status: **Owner-approved roadmap; v0.3 source train approved; v0.4/v0.5 planned.**
-Baseline: authoritative product `main` at `2b1e3d62d88b09cad70cd717f363df5c5de333d0` (rc.7, PR #82; post-merge CI 50498803322 passed). The containing docs-only merge is the next source-train starting point; refresh main before work and do not assume this historical SHA is current.
+Status: **Owner-approved roadmap; v0.3 source accepted, bounded rc.1 live transaction and v0.4-A source train approved; v0.4-B/v0.5 planned.**
+Baseline: authoritative product `main` at `8548ea262a0f495987928ed24a2b149f20c56057` (0.3.0-rc.1, PR #84; post-merge CI 50517446776 passed). Start the [next combined train](RM-V03-LIVE-AND-V04A-MESH-TRAIN-001.md) from its containing protected planning merge; verify current main rather than assuming a historical SHA.
 
 This plan supersedes the v0.3–v0.5 scheduling and estimate portions of the
 [historical portfolio plan](RM-END-TO-END-DELIVERY-PLAN.md). v0.1 safety
@@ -13,8 +13,9 @@ and [ADR 0008](../docs/adr/0008-headless-mesh-monorepo.md).
 
 | Goal | Target | Source scope / exit | Active estimate |
 |---|---|---|---:|
-| RM-V03-INTELLIGENT-LOCAL-POLICY-001 | 0.3.0-rc.1 | Smart local activity, policy, UI, responsiveness; hosted verified candidate | 6–10 h; 12 h cap |
-| RM-V04A-MESH-OBSERVATION-001 | 0.4.0-rc.1 | Headless Hub, opt-in telemetry, Desktop Mesh view, CLI, simulated multi-node evidence | 6–10 h |
+| RM-V03-INTELLIGENT-LOCAL-POLICY-001 | 0.3.0-rc.1 | Source accepted, P1 deferred; exact candidate verified | completed |
+| [RM-V03-LIVE-ACTIVATION-001](RM-V03-LIVE-ACTIVATION-001.md) | 0.3.0-rc.1 | One guarded optional live activation and first-use; defer safely if blocked | 15–30 min |
+| [RM-V04A-MESH-OBSERVATION-001](RM-V04A-MESH-OBSERVATION-001.md) | 0.4.0-rc.1 | Headless Hub, opt-in telemetry, Desktop Mesh view, CLI, simulated multi-node evidence | 6–10 h; 12 h cap |
 | RM-V04B-MESH-REMOTE-MANAGEMENT-001 | later 0.4.0 candidate | Typed authorized remote intents, receipts, Hub package and deployment readiness | 4–8 h |
 | RM-V05-MESH-CAPACITY-ORCHESTRATION-001 | v0.5 | Design and tests for bounded capacity coordination after real v0.4 use | re-estimate later |
 
@@ -37,17 +38,17 @@ compatible components may be upgraded independently. No dependency of Hub
 on Windows resource control or Tauri. No remote arbitrary Shell or PAT
 collection. GitHub remains scheduler.
 
-## v0.3: intelligent local policy (approved next source train)
+## v0.3: intelligent local policy (source acceptance complete)
 
 The executable Goal is [RM-V03-INTELLIGENT-LOCAL-POLICY-001](RM-V03-INTELLIGENT-LOCAL-POLICY-001.md).
-All checklist entries are TODO until evidence is recorded.
+P0 source/CI/isolated acceptance: PR #84 and exact main hosted CI 50517446776; P1 pressure/GPU deferred. The historical checklist is closed for source scope, not a claim of live qualification.
 
-- [ ] G00: refresh main, prior CI, read-only host safety, rc.7 and current strategy/config/probe/IPC map, risk vector and isolated worktree.
-- [ ] G01: typed normalized user activity, foreground app, Steam and user-defined non-Steam rules, AC/battery, session lock/unlock and resume/freshness.
-- [ ] G02: pure deterministic activity classifier, precedence, hysteresis, cooldown, goal admission vs resource profile separated; conservative unknown and pressure semantics; enhanced-policy opt-in/migration.
-- [ ] G03: Desktop automatic policy settings, custom rules, mode/decision/effective outcomes/reasons, bounded redacted event history, local dry-run simulation, CN/EN.
-- [ ] G04: local decision and resource response not stalled by GitHub I/O; bounded reconcile/coalescing, revision-aware stale response, typed local node snapshot boundary.
-- [ ] G05: focused tests, independent changed-risk review, public privacy audit, protected-main PR, hosted full code CI and verified immutable paired candidate; update ledger/notes, stop before real activation.
+- [x] G00: refresh main, prior CI, read-only host safety, rc.7 and current strategy/config/probe/IPC map, risk vector and isolated worktree.
+- [x] G01: typed normalized user activity, foreground app, Steam and user-defined non-Steam rules, AC/battery, session lock/unlock and resume/freshness.
+- [x] G02: pure deterministic activity classifier, precedence, hysteresis, cooldown, goal admission vs resource profile separated; conservative unknown and pressure semantics; enhanced-policy opt-in/migration.
+- [x] G03: Desktop automatic policy settings, custom rules, mode/decision/effective outcomes/reasons, bounded redacted event history, local dry-run simulation, CN/EN.
+- [x] G04: local decision and resource response not stalled by GitHub I/O; bounded reconcile/coalescing, revision-aware stale response, typed local node snapshot boundary.
+- [x] G05: focused tests, independent changed-risk review, public privacy audit, protected-main PR, hosted full code CI and verified immutable paired candidate; update ledger/notes, stop before real activation.
 
 P0: reliable activity, foreground/game, power, session freshness, deterministic
 Auto, config/UI and IPC reliability. P1 only when low-cost and defensible:
@@ -58,7 +59,9 @@ Defaults are recommendations, not measurements or mandatory new restrictions.
 Existing user configuration shall not silently opt in to enhanced policy or
 resource writes.
 
-## v0.4-A: Mesh observation (planned, independent future Goal)
+## v0.4-A: Mesh observation (approved next source Goal)
+
+Detailed executable contract: [RM-V04A-MESH-OBSERVATION-001](RM-V04A-MESH-OBSERVATION-001.md). It adds exact scoped Runner identity association and stable opaque node/Runner identity, same numeric ID across scopes regression, versioned schema, explicit auth/retention bounds and independent artifacts. The [optional live transaction](RM-V03-LIVE-ACTIVATION-001.md) may safely defer without blocking source if the prestate is healthy; unresolved post-mutation drift stops the train.
 
 - [ ] G00: freeze ADR 0008 scope; define portable versioned schema, size/scope limits, identity/capability/health, session epoch/sequence and received-at freshness; compatibility fixtures; avoid moving existing source.
 - [ ] G01: standalone Rust/Axum Hub and SQLite schema/migrations, explicit service/data directories, bounded storage and retention, health/version/doctor, restart recovery.
@@ -126,6 +129,6 @@ components; isolated client/Hub changes do not automatically redeploy the
 other. CI paths may be optimized only when required gate coverage is
 preserved. Public release/tag authority is separate from source merge.
 
-Status: rc.7 source accepted; v0.3 source execution NEXT; v0.4-A/B and v0.5
-design approved, implementation not started. No new Hub source, installed
-runtime, server, runner or publication mutation in this planning PR.
+Status: v0.3 source accepted; rc.1 activation decision and v0.4-A source
+execution NEXT; v0.4-B/v0.5 planned. No new Hub source, live runtime,
+server, runner or publication mutation in this planning PR.

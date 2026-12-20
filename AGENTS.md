@@ -2,7 +2,7 @@
 
 RunnerMesh uses evidence-first, risk-based development governance inspired by the proven focused-Goal/Fast-Lane pattern. `dev_governance_files/QUALITY_GATES.md` is authoritative for gate selection; `FAST_LANE.md` is the compact execution reference; `AUTONOMOUS_TRAINS.md` governs long unattended runs.
 
-The authoritative active product sequence is [the v0.3–v0.5 delivery plan](goals/RM-V03-V05-DELIVERY-PLAN.md), with [the v0.3 Goal](goals/RM-V03-INTELLIGENT-LOCAL-POLICY-001.md) next. Every agent must read `goals/RM-V0_1-EXECUTION-STATUS.md` before planning work. Historical v0.1 roadmaps are preserved evidence, not instructions to restart a retired release track. The headless Mesh architecture is [ADR 0008](docs/adr/0008-headless-mesh-monorepo.md); no Hub development in v0.3.
+The authoritative active product sequence is [the v0.3–v0.5 delivery plan](goals/RM-V03-V05-DELIVERY-PLAN.md), with [the v0.3 activation + v0.4-A train](goals/RM-V03-LIVE-AND-V04A-MESH-TRAIN-001.md) next. v0.3 source is accepted at rc.1; the bounded activation has its own authority, while v0.4-A development is source-only and may proceed after a safe activation deferral. Every agent must read `goals/RM-V0_1-EXECUTION-STATUS.md` before planning work. Historical v0.1 roadmaps are preserved evidence, not instructions to restart a retired release track. The headless Mesh architecture is [ADR 0008](docs/adr/0008-headless-mesh-monorepo.md); no Hub development in v0.3.
 
 ## 1. Writer model
 
