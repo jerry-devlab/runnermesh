@@ -21,7 +21,9 @@ use runnermesh_protocol::{
     NodeRegisterResponse, SnapshotAcceptedResponse, MAX_HISTORY_LIMIT, MAX_NODES_PAGE_LIMIT,
 };
 
-use crate::{CredentialLease, CredentialProvider};
+use crate::CredentialLease;
+#[cfg(windows)]
+use crate::CredentialProvider;
 
 /// Maximum response body size accepted from the Hub (1 MiB).
 const MAX_HUB_RESPONSE_BYTES: usize = 1024 * 1024;
