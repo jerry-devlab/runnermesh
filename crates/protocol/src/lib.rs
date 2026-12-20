@@ -34,19 +34,21 @@ pub const MAX_HISTORY_LIMIT: usize = 500;
 pub const MAX_NODES_PAGE_LIMIT: usize = 200;
 
 /// Default timing & retention policy constants (seconds / hours).
-pub const DEFAULT_HEARTBEAT_INTERVAL_SECS: u64 = 15;
+pub const DEFAULT_HEARTBEAT_INTERVAL_SECS: u64 = 30;
 pub const MIN_HEARTBEAT_INTERVAL_SECS: u64 = 5;
 pub const MAX_HEARTBEAT_INTERVAL_SECS: u64 = 120;
-/// Node becomes `Stale` after 3 missed default heartbeats (45s).
-pub const DEFAULT_STALE_AFTER_SECS: u64 = 45;
-/// Node becomes `Offline` after 120s without a verified receipt.
-pub const DEFAULT_OFFLINE_AFTER_SECS: u64 = 120;
+/// Node becomes `Stale` after 3 missed default heartbeats (90s).
+pub const DEFAULT_STALE_AFTER_SECS: u64 = 90;
+/// Node becomes `Offline` after 300s without a verified receipt.
+pub const DEFAULT_OFFLINE_AFTER_SECS: u64 = 300;
 /// Minimum interval between persisted steady-state history samples per node (60s).
 pub const DEFAULT_HISTORY_SAMPLE_INTERVAL_SECS: u64 = 60;
-/// Default history retention window (7 days).
+/// Default history retention window (7 days = 168h).
 pub const DEFAULT_HISTORY_RETENTION_HOURS: u64 = 168;
 /// Default maximum history samples retained per node.
-pub const DEFAULT_MAX_HISTORY_PER_NODE: usize = 2_000;
+/// Covers 7 days at 60s steady-state sampling (10,080 points) plus ~1,920 change-triggered bursts.
+/// Material state changes can reach this cap earlier; pruning is logical (does not imply physical DB shrink).
+pub const DEFAULT_MAX_HISTORY_PER_NODE: usize = 12_000;
 
 /// Hub-computed presence classification driven exclusively by Hub receipt time.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -324,6 +326,12 @@ pub struct MeshNodeHistoryResponse {
     pub schema_version: u32,
     pub node_id: String,
     pub server_time_unix_ms: u64,
+    #[serde(default)]
+    pub retention_hours: Option<u64>,
+    #[serde(default)]
+    pub max_history_per_node: Option<usize>,
+    #[serde(default)]
+    pub history_sample_interval_secs: Option<u64>,
     pub points: Vec<MeshHistoryPoint>,
 }
 

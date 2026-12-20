@@ -1,6 +1,6 @@
 [package]
 name = "runnermesh-hub"
-version = "0.4.0-rc.1"
+version = "0.4.0-rc.2"
 edition = "2021"
 build = "build.rs"
 license = "MIT"
@@ -10,7 +10,7 @@ description = "Pure headless observation Hub for RunnerMesh v0.4-A (Rust/Axum + 
 axum = "0.8.4"
 getrandom = "0.3.3"
 runnermesh-protocol = { path = "../crates/protocol" }
-rusqlite = { version = "0.32.1", features = ["bundled"] }
+rusqlite = { version = "0.32.1", features = ["bundled", "backup"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 sha2 = "0.10.9"

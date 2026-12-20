@@ -37,21 +37,43 @@ pub enum CliCommand {
     },
     Mesh {
         subcommand: MeshCliSubcommand,
-        hub_url: String,
+        hub_url: Option<String>,
         credential_key: Option<String>,
         allow_insecure_loopback: bool,
         json: bool,
     },
 }
 
-/// Explicit read-only Mesh Hub observation subcommands (v0.4-A).
+/// Explicit Mesh Hub observation & first-use onboarding subcommands (v0.4-A).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum MeshCliSubcommand {
     Health,
     Version,
-    Nodes { limit: usize, offset: usize },
-    NodeDetail { node_id: String },
-    NodeHistory { node_id: String, limit: usize },
+    Nodes {
+        limit: usize,
+        offset: usize,
+    },
+    NodeDetail {
+        node_id: String,
+    },
+    NodeHistory {
+        node_id: String,
+        limit: usize,
+    },
+    InitIdentity {
+        alias: Option<String>,
+    },
+    Register {
+        node_id: Option<String>,
+        alias: Option<String>,
+        bootstrap_stdin: bool,
+    },
+    ViewerSetup {
+        token_stdin: bool,
+    },
+    Enable,
+    Disable,
+    DeleteCredential,
 }
 
 /// Parses arguments after the executable name into the stable G05 command set.
@@ -142,6 +164,10 @@ fn parse_mesh_cli(arguments: &[String]) -> Result<CliCommand, CliError> {
     let mut allow_insecure_loopback = false;
     let mut hub_url: Option<String> = None;
     let mut credential_key: Option<String> = None;
+    let mut node_id: Option<String> = None;
+    let mut alias: Option<String> = None;
+    let mut bootstrap_stdin = false;
+    let mut token_stdin = false;
     let mut limit: usize = 100;
     let mut offset: usize = 0;
     let mut positional: Vec<&str> = Vec::new();
@@ -157,8 +183,24 @@ fn parse_mesh_cli(arguments: &[String]) -> Result<CliCommand, CliError> {
                 allow_insecure_loopback = true;
                 i += 1;
             }
+            "--bootstrap-stdin" => {
+                bootstrap_stdin = true;
+                i += 1;
+            }
+            "--token-stdin" => {
+                token_stdin = true;
+                i += 1;
+            }
             "--hub-url" => {
                 hub_url = Some(arguments.get(i + 1).ok_or(CliError::Usage)?.clone());
+                i += 2;
+            }
+            "--node-id" => {
+                node_id = Some(arguments.get(i + 1).ok_or(CliError::Usage)?.clone());
+                i += 2;
+            }
+            "--alias" => {
+                alias = Some(arguments.get(i + 1).ok_or(CliError::Usage)?.clone());
                 i += 2;
             }
             "--credential-key" => {
@@ -187,8 +229,10 @@ fn parse_mesh_cli(arguments: &[String]) -> Result<CliCommand, CliError> {
                     .map_err(|_| CliError::Usage)?;
                 i += 2;
             }
-            // Reject any plaintext --token flag so secrets never appear in process argv.
-            "--token" => return Err(CliError::Usage),
+            // Reject any plaintext secret flags so raw tokens never appear in process argv or shell history.
+            "--token" | "--bootstrap-token" | "--viewer-token" | "--secret" => {
+                return Err(CliError::Usage);
+            }
             val if !val.starts_with("--") => {
                 positional.push(val);
                 i += 1;
@@ -197,18 +241,42 @@ fn parse_mesh_cli(arguments: &[String]) -> Result<CliCommand, CliError> {
         }
     }
 
-    let hub_url = hub_url.ok_or(CliError::Usage)?;
     let subcommand = match positional.as_slice() {
         ["health"] => MeshCliSubcommand::Health,
         ["version"] => MeshCliSubcommand::Version,
         ["nodes"] => MeshCliSubcommand::Nodes { limit, offset },
-        ["node", node_id] | ["nodes", "detail", node_id] => MeshCliSubcommand::NodeDetail {
-            node_id: (*node_id).to_owned(),
+        ["node", id] | ["nodes", "detail", id] => MeshCliSubcommand::NodeDetail {
+            node_id: (*id).to_owned(),
         },
-        ["history", node_id] | ["nodes", "history", node_id] => MeshCliSubcommand::NodeHistory {
-            node_id: (*node_id).to_owned(),
+        ["history", id] | ["nodes", "history", id] => MeshCliSubcommand::NodeHistory {
+            node_id: (*id).to_owned(),
             limit,
         },
+        ["init-identity"] => MeshCliSubcommand::InitIdentity { alias },
+        ["register"] => {
+            if hub_url.is_none() {
+                return Err(CliError::Usage);
+            }
+            MeshCliSubcommand::Register {
+                node_id,
+                alias,
+                bootstrap_stdin,
+            }
+        }
+        ["viewer-setup"] => {
+            if hub_url.is_none() {
+                return Err(CliError::Usage);
+            }
+            MeshCliSubcommand::ViewerSetup { token_stdin }
+        }
+        ["enable"] => MeshCliSubcommand::Enable,
+        ["disable"] => MeshCliSubcommand::Disable,
+        ["delete-credential"] => {
+            if credential_key.is_none() {
+                return Err(CliError::Usage);
+            }
+            MeshCliSubcommand::DeleteCredential
+        }
         _ => return Err(CliError::Usage),
     };
     Ok(CliCommand::Mesh {
@@ -442,57 +510,270 @@ pub fn execute_cli(
             json,
         } => execute_mesh_cli(
             subcommand,
-            &hub_url,
+            hub_url.as_deref(),
             credential_key.as_deref(),
             allow_insecure_loopback,
             json,
+            transport,
+            version,
         ),
     }
+}
+
+fn load_saved_viewer_defaults() -> crate::MeshViewerConfig {
+    crate::default_viewer_config_path()
+        .ok()
+        .and_then(|p| crate::load_viewer_config_file(&p).ok())
+        .unwrap_or_default()
 }
 
 fn resolve_mesh_cli_viewer_token(
     credential_key: Option<&str>,
 ) -> Result<crate::CredentialLease, CliError> {
-    if let Some(key) = credential_key {
-        #[cfg(windows)]
-        {
-            use crate::MeshTokenSource;
-            return crate::WindowsMeshTokenSource
-                .resolve_token(key)
-                .map_err(CliError::Mesh);
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = key;
-            return Err(CliError::Mesh(
-                crate::MeshClientError::CredentialUnavailable("mesh-credential-store-unavailable"),
-            ));
-        }
+    let saved = load_saved_viewer_defaults();
+    let effective_key = credential_key
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .or_else(|| {
+            let k = saved.credential_key.trim();
+            if k.is_empty() {
+                None
+            } else {
+                Some(k)
+            }
+        });
+    let Some(key) = effective_key else {
+        return Err(CliError::Mesh(
+            crate::MeshClientError::CredentialUnavailable("mesh-viewer-credential-required"),
+        ));
+    };
+    #[cfg(windows)]
+    {
+        use crate::MeshTokenSource;
+        crate::WindowsMeshTokenSource
+            .resolve_token(key)
+            .map_err(CliError::Mesh)
     }
-    if let Ok(env_tok) = std::env::var("RUNNERMESH_MESH_VIEWER_TOKEN") {
-        let trimmed = env_tok.trim();
-        if !trimmed.is_empty() {
-            return crate::CredentialLease::from_secret(trimmed.as_bytes()).map_err(|_| {
-                CliError::Mesh(crate::MeshClientError::CredentialUnavailable(
-                    "mesh-credential-invalid",
-                ))
-            });
-        }
+    #[cfg(not(windows))]
+    {
+        let _ = key;
+        Err(CliError::Mesh(
+            crate::MeshClientError::CredentialUnavailable("mesh-credential-store-unavailable"),
+        ))
     }
-    Err(CliError::Mesh(
-        crate::MeshClientError::CredentialUnavailable("mesh-viewer-credential-required"),
-    ))
 }
 
 fn execute_mesh_cli(
     subcommand: MeshCliSubcommand,
-    hub_url: &str,
+    hub_url: Option<&str>,
     credential_key: Option<&str>,
     allow_insecure_loopback: bool,
     json: bool,
+    transport: &impl AgentTransport,
+    version: &str,
 ) -> Result<String, CliError> {
+    match subcommand {
+        MeshCliSubcommand::InitIdentity { alias } => {
+            let existing = request_snapshot(transport, AgentCommand::GetSnapshot).ok();
+            let existing_id = existing
+                .as_ref()
+                .and_then(|s| s.mesh_config.node_id.as_deref());
+            let existing_salt = existing
+                .as_ref()
+                .and_then(|s| s.mesh_config.node_salt.as_deref());
+            let prepared =
+                crate::prepare_node_identity(existing_id, existing_salt, alias.as_deref())
+                    .map_err(|code| {
+                        CliError::Onboarding(crate::MeshOnboardingError::InvalidInput(code))
+                    })?;
+            if json {
+                return render_json(&prepared);
+            }
+            return Ok(format!(
+                "node_id={}\nreused_existing={}\ndefault_credential_key={}\nhub_admin_command={}",
+                prepared.node_id,
+                prepared.reused_existing,
+                prepared.default_credential_key,
+                prepared.admin_provision_hint
+            ));
+        }
+        MeshCliSubcommand::Register {
+            node_id,
+            alias,
+            bootstrap_stdin,
+        } => {
+            let url = hub_url.ok_or(CliError::Usage)?;
+            let existing_snap = request_snapshot(transport, AgentCommand::GetSnapshot)?;
+            let prepared = crate::prepare_node_identity(
+                node_id
+                    .as_deref()
+                    .or(existing_snap.mesh_config.node_id.as_deref()),
+                existing_snap.mesh_config.node_salt.as_deref(),
+                alias.as_deref(),
+            )
+            .map_err(|code| CliError::Onboarding(crate::MeshOnboardingError::InvalidInput(code)))?;
+            let effective_key = credential_key
+                .map(str::trim)
+                .filter(|k| !k.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| prepared.default_credential_key.clone());
+
+            #[cfg(windows)]
+            let bootstrap_lease = crate::read_secret_from_console_or_stdin(
+                "Enter one-time Hub bootstrap token (rmb_..., input hidden): ",
+                bootstrap_stdin,
+            )
+            .map_err(CliError::Onboarding)?;
+            #[cfg(not(windows))]
+            let bootstrap_lease = {
+                let _ = bootstrap_stdin;
+                let stdin = std::io::stdin();
+                crate::read_secret_from_reader(stdin.lock()).map_err(CliError::Onboarding)?
+            };
+
+            let req = crate::NodeEnrollmentRequest {
+                hub_url: url.to_owned(),
+                node_id: prepared.node_id,
+                node_salt: prepared.node_salt,
+                display_alias: alias,
+                credential_key: effective_key,
+                agent_version: version.to_owned(),
+                allow_insecure_loopback,
+            };
+
+            #[cfg(windows)]
+            let store = crate::WindowsMeshCredentialStore;
+            #[cfg(not(windows))]
+            let store = crate::InMemoryMeshCredentialStore::with_write_failure();
+
+            let receipt = crate::enroll_node(&req, &bootstrap_lease, &store, |mesh_cfg| {
+                request_snapshot(transport, AgentCommand::SetMeshConfig { config: mesh_cfg })
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            })
+            .map_err(CliError::Onboarding)?;
+
+            if json {
+                return render_json(&receipt);
+            }
+            return Ok(format!(
+                "enrolled node_id={} epoch={} credential_key={} enabled={} hub_version={}\nNext: run `runnermesh mesh enable` or enable publishing in Desktop when ready.",
+                receipt.node_id,
+                receipt.session_epoch,
+                receipt.credential_key,
+                receipt.enabled,
+                receipt.hub_version
+            ));
+        }
+        MeshCliSubcommand::ViewerSetup { token_stdin } => {
+            let url = hub_url.ok_or(CliError::Usage)?;
+            let effective_key = credential_key
+                .map(str::trim)
+                .filter(|k| !k.is_empty())
+                .unwrap_or(crate::DEFAULT_MESH_VIEWER_CREDENTIAL_KEY);
+
+            #[cfg(windows)]
+            let viewer_lease = crate::read_secret_from_console_or_stdin(
+                "Enter read-only Hub viewer token (rmv_..., input hidden): ",
+                token_stdin,
+            )
+            .map_err(CliError::Onboarding)?;
+            #[cfg(not(windows))]
+            let viewer_lease = {
+                let _ = token_stdin;
+                let stdin = std::io::stdin();
+                crate::read_secret_from_reader(stdin.lock()).map_err(CliError::Onboarding)?
+            };
+
+            #[cfg(windows)]
+            let store = crate::WindowsMeshCredentialStore;
+            #[cfg(not(windows))]
+            let store = crate::InMemoryMeshCredentialStore::with_write_failure();
+
+            let cfg_path = crate::default_viewer_config_path().map_err(|code| {
+                CliError::Onboarding(crate::MeshOnboardingError::InvalidInput(code))
+            })?;
+            let receipt = crate::import_viewer_credential(
+                url,
+                effective_key,
+                allow_insecure_loopback,
+                &viewer_lease,
+                &store,
+                |cfg| crate::save_viewer_config_file(&cfg_path, cfg),
+            )
+            .map_err(CliError::Onboarding)?;
+
+            if json {
+                return render_json(&receipt);
+            }
+            return Ok(format!(
+                "viewer_configured hub_url={} credential_key={} hub_version={} nodes={}",
+                receipt.hub_url, receipt.credential_key, receipt.hub_version, receipt.total_nodes
+            ));
+        }
+        MeshCliSubcommand::Enable | MeshCliSubcommand::Disable => {
+            let enable = matches!(subcommand, MeshCliSubcommand::Enable);
+            let snap = request_snapshot(transport, AgentCommand::GetSnapshot)?;
+            let mut next = snap.mesh_config.clone();
+            next.enabled = enable;
+            let updated =
+                request_snapshot(transport, AgentCommand::SetMeshConfig { config: next })?;
+            if json {
+                return render_json(&updated.mesh_status);
+            }
+            let note = if enable {
+                "Outbound Mesh publishing enabled."
+            } else {
+                "Outbound Mesh publishing disabled locally (remote Hub credential is NOT revoked; Hub admin may run `runnermesh-hub revoke-node` if revoking access)."
+            };
+            return Ok(format!(
+                "mesh_enabled={} state={:?} node_id={}\n{note}",
+                updated.mesh_config.enabled,
+                updated.mesh_status.state,
+                updated.mesh_config.node_id.as_deref().unwrap_or("-")
+            ));
+        }
+        MeshCliSubcommand::DeleteCredential => {
+            let key = credential_key.ok_or(CliError::Usage)?;
+            crate::validate_owned_mesh_credential_key(key).map_err(|code| {
+                CliError::Onboarding(crate::MeshOnboardingError::InvalidInput(code))
+            })?;
+            #[cfg(windows)]
+            let deleted = {
+                use crate::MeshCredentialStore;
+                crate::WindowsMeshCredentialStore
+                    .delete_secret(key)
+                    .map_err(|code| {
+                        CliError::Onboarding(crate::MeshOnboardingError::InvalidInput(code))
+                    })?
+            };
+            #[cfg(not(windows))]
+            let deleted = false;
+            if json {
+                return render_json(&serde_json::json!({
+                    "credential_key": key,
+                    "deleted_local": deleted,
+                    "remote_revoked": false,
+                }));
+            }
+            return Ok(format!(
+                "credential_key={key} deleted_local={deleted} remote_revoked=false\nNote: deleting the local Windows credential does not revoke the token on the Hub. Ask the Hub administrator to run `runnermesh-hub revoke-token` or `revoke-node`."
+            ));
+        }
+        _ => {}
+    }
+
+    let saved = load_saved_viewer_defaults();
+    let effective_url = hub_url
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .unwrap_or(saved.hub_url.trim());
+    if effective_url.is_empty() {
+        return Err(CliError::Usage);
+    }
+    let effective_loopback = allow_insecure_loopback || saved.allow_insecure_loopback;
     let client =
-        crate::MeshHttpClient::new(hub_url, allow_insecure_loopback).map_err(CliError::Mesh)?;
+        crate::MeshHttpClient::new(effective_url, effective_loopback).map_err(CliError::Mesh)?;
     match subcommand {
         MeshCliSubcommand::Health => {
             let health = client.health().map_err(CliError::Mesh)?;
@@ -578,9 +859,11 @@ fn execute_mesh_cli(
                 render_json(&hist)
             } else {
                 let mut lines = vec![format!(
-                    "node={} history_points={}",
+                    "node={} history_points={} retention_h={:?} max_rows={:?}",
                     hist.node_id,
-                    hist.points.len()
+                    hist.points.len(),
+                    hist.retention_hours,
+                    hist.max_history_per_node
                 )];
                 for pt in &hist.points {
                     lines.push(format!(
@@ -598,6 +881,12 @@ fn execute_mesh_cli(
                 Ok(lines.join("\n"))
             }
         }
+        MeshCliSubcommand::InitIdentity { .. }
+        | MeshCliSubcommand::Register { .. }
+        | MeshCliSubcommand::ViewerSetup { .. }
+        | MeshCliSubcommand::Enable
+        | MeshCliSubcommand::Disable
+        | MeshCliSubcommand::DeleteCredential => unreachable!(),
     }
 }
 
@@ -614,13 +903,14 @@ pub enum CliError {
     UnexpectedResponse(&'static str),
     Json(serde_json::Error),
     Mesh(crate::MeshClientError),
+    Onboarding(crate::MeshOnboardingError),
 }
 
 impl fmt::Display for CliError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Usage => formatter.write_str(
-                "usage: status [--json] | doctor [--json] | mode <mode> | zen <on|off> | probe <list|enable|disable> | runner status | runners <list|discover|inspect|enroll|enable|disable|reconcile|forget|status> | mesh <health|version|nodes|node|history> --hub-url <url> [--credential-key <key>] [--json] | version",
+                "usage: status [--json] | doctor [--json] | mode <mode> | zen <on|off> | probe <list|enable|disable> | runner status | runners <list|discover|inspect|enroll|enable|disable|reconcile|forget|status> | mesh <init-identity|register|viewer-setup|enable|disable|delete-credential|health|version|nodes|node|history> [--hub-url <url>] [--credential-key <key>] [--json] | version",
             ),
             Self::InvalidMode(error) => write!(formatter, "invalid mode: {error}"),
             Self::InvalidProbeId(error) => write!(formatter, "invalid probe ID: {error}"),
@@ -632,6 +922,7 @@ impl fmt::Display for CliError {
             Self::UnexpectedResponse(expected) => write!(formatter, "Agent returned {expected}"),
             Self::Json(error) => write!(formatter, "could not render JSON: {error}"),
             Self::Mesh(error) => write!(formatter, "Mesh Hub request failed: {error}"),
+            Self::Onboarding(error) => write!(formatter, "Mesh onboarding failed: {error}"),
         }
     }
 }
@@ -643,6 +934,7 @@ impl std::error::Error for CliError {
             Self::Transport(error) => Some(error),
             Self::Json(error) => Some(error),
             Self::Mesh(error) => Some(error),
+            Self::Onboarding(error) => Some(error),
             Self::Usage
             | Self::InvalidProbeId(_)
             | Self::AgentRejected(_)

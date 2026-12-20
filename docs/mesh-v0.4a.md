@@ -1,6 +1,6 @@
 # RunnerMesh v0.4-A — Headless Mesh Observation Protocol & Threat Model
 
-Status: **Implemented & CI / synthetic-sandbox verified (`0.4.0-rc.1` source candidate)**
+Status: **Implemented & CI / synthetic-sandbox verified (`0.4.0-rc.2` source candidate)**
 Real production Hub deployment and multi-device enrollment remain **UNPROVEN** until separately authorized.
 
 ## 1. Architecture Summary (ADR 0008)
@@ -55,9 +55,15 @@ Strictly **no** remote command, mode mutation, drain, upgrade, shell, or Runner 
 6. **Non-blocking Agent isolation**:
    - Outbound publishing runs in a single background thread outside `Mutex<AgentCore>` with a 1-slot coalescing buffer, exponential backoff + jitter, bounded timeouts, and non-blocking `Drop`. Hub outages or slow networks never stall local IPC, probes, admission, or resource control.
 7. **Bounded resource & storage growth**:
-   - Request bodies capped at 128 KiB, per-principal in-memory token-bucket rate limiter, bounded page/history limits, minimum history sampling interval, age retention pruning, and per-node row caps enforced in SQLite.
+   - Request bodies capped at 128 KiB, per-principal & pre-auth in-memory rate limiter, bounded page/history limits, `30s` heartbeat / `90s` stale / `300s` offline defaults, `60s` history sampling, `168h` (7d) age retention, and `12,000` max rows/node (covering 10,080 nominal 60s samples over 7 days plus ~1,920 change-event bursts; logical pruning does not imply physical DB shrink).
+   - Both `get_node_history` reads and a bounded global startup/periodic retention sweep enforce expiration for idle/offline nodes while keeping last-known snapshots explicitly `STALE`/`OFFLINE`.
+8. **First-use secure onboarding (`0.4.0-rc.2`)**:
+   - Owned `runnermesh-mesh-*` Windows Generic Credential Store write/delete (never touches GitHub PATs or unrelated entries).
+   - Native Windows OS secure prompt (`CredUIPromptForWindowsCredentialsW`) for Desktop and no-echo console / explicit `--*-stdin` for CLI (`runnermesh mesh init-identity|register|viewer-setup|enable|disable|delete-credential`); zero raw tokens ever enter WebView JS, argv, environment variables, URLs, or logs.
+   - Registration verifies authenticated readback, leaves outbound publishing `enabled = false` until explicit opt-in, and fails closed with owned vault cleanup and Hub admin `revoke-node` guidance if local persistence fails after bootstrap consumption.
+   - `runnermesh-hub` handles Unix `SIGTERM` gracefully with WAL `TRUNCATE` checkpoint, exposes strictly read-only `status` preflight distinct from `doctor`, and provides consistent online SQLite `backup`.
 
 ## 5. Qualification Boundary
 
-- **Verified (`0.4.0-rc.1`)**: Protocol crate, standalone Linux Hub binary/packaging, Windows Node + Desktop + CLI, scoped duplicate-numeric-ID tests, auth/revocation/replay negative matrix, two-node synthetic loopback E2E, Hub restart recovery, non-blocking stalled-Hub resilience, and public privacy audit.
+- **Verified (`0.4.0-rc.2`)**: Protocol crate, standalone Linux Hub binary/packaging, Windows Node + Desktop + CLI, scoped duplicate-numeric-ID tests, auth/revocation/replay negative matrix, two-node synthetic loopback E2E, Hub restart recovery, non-blocking stalled-Hub resilience, and public privacy audit.
 - **Unproven**: Live Linux server deployment, real multi-workstation enrollment, and `v0.4-B` remote management (not started).

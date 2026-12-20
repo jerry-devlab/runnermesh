@@ -396,7 +396,7 @@ async fn agent(
 }
 
 impl DesktopConnection {
-    fn resolve_endpoint(&self) -> Result<IpcEndpoint, String> {
+    pub(crate) fn resolve_endpoint(&self) -> Result<IpcEndpoint, String> {
         self.endpoint.clone().map_or_else(
             || IpcEndpoint::for_current_user().map_err(|error| error.to_string()),
             Ok,
@@ -404,7 +404,7 @@ impl DesktopConnection {
     }
 }
 
-fn request_agent(
+pub(crate) fn request_agent(
     endpoint: &IpcEndpoint,
     command: AgentCommand,
     timeout: Duration,
@@ -507,6 +507,11 @@ fn main() {
             mesh::mesh_viewer_config,
             mesh::save_mesh_viewer_config,
             mesh::mesh_health,
+            mesh::mesh_test_connection,
+            mesh::mesh_prompt_import_viewer,
+            mesh::mesh_disconnect_viewer,
+            mesh::mesh_prepare_node_identity,
+            mesh::mesh_prompt_register_node,
             mesh::mesh_nodes,
             mesh::mesh_node_detail,
             mesh::mesh_node_history

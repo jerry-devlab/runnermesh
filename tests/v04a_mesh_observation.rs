@@ -693,3 +693,281 @@ fn connector_preserves_monotonic_sequence_and_honors_heartbeat_on_steady_state()
     drop(conn2);
     let _ = server.join();
 }
+
+#[test]
+fn first_use_onboarding_enrollment_viewer_import_and_fail_closed_cleanup() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Reject plaintext secret CLI flags across all onboarding subcommands.
+    for flag in ["--token", "--bootstrap-token", "--viewer-token", "--secret"] {
+        let bad = vec![
+            "mesh".to_owned(),
+            "register".to_owned(),
+            "--hub-url".to_owned(),
+            "https://hub.example".to_owned(),
+            flag.to_owned(),
+            format!("rmb_{}", "a".repeat(64)),
+        ];
+        assert!(parse_cli(&bad).is_err(), "CLI must reject {flag}");
+    }
+
+    // Spawn a minimal synthetic loopback Hub server supporting register, version, and nodes list.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let reg_calls = Arc::new(AtomicUsize::new(0));
+    let reg_calls_srv = Arc::clone(&reg_calls);
+    let issued_node_token = format!("rmn_{}", "c".repeat(64));
+    let issued_viewer_token = format!("rmv_{}", "d".repeat(64));
+    let nt_srv = issued_node_token.clone();
+    let vt_srv = issued_viewer_token.clone();
+
+    let server = std::thread::spawn(move || {
+        // Expect: 3x (register + version) + 1x (viewer version + viewer list_nodes) = 8 requests
+        for _ in 0..8 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let mut content_len: Option<usize> = None;
+            let mut header_end: Option<usize> = None;
+            loop {
+                let n = stream.read(&mut chunk).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&chunk[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(pos + 4);
+                        let head = String::from_utf8_lossy(&raw[..pos]);
+                        for line in head.lines() {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.eq_ignore_ascii_case("content-length") {
+                                    content_len = v.trim().parse().ok();
+                                }
+                            }
+                        }
+                    }
+                }
+                if let (Some(h_end), Some(c_len)) = (header_end, content_len) {
+                    if raw.len() >= h_end + c_len {
+                        break;
+                    }
+                } else if header_end.is_some() && content_len.is_none() {
+                    break;
+                }
+            }
+            let req = String::from_utf8_lossy(&raw);
+            let (status, body) = if req.starts_with("POST /api/v1/nodes/register ") {
+                let epoch = reg_calls_srv.fetch_add(1, Ordering::SeqCst) as u64 + 1;
+                (
+                    "200 OK",
+                    format!(
+                        r#"{{"schema_version":1,"node_id":"node-onboard000001","session_epoch":{epoch},"node_token":"{nt_srv}","heartbeat_interval_secs":30}}"#
+                    ),
+                )
+            } else if req.starts_with("GET /api/v1/version ") {
+                assert!(
+                    req.contains(&format!("Authorization: Bearer {nt_srv}"))
+                        || req.contains(&format!("Authorization: Bearer {vt_srv}"))
+                );
+                (
+                    "200 OK",
+                    r#"{"version":"0.4.0-rc.2","commit":"1111111111111111111111111111111111111111","protocol_schema_version":1}"#
+                        .to_owned(),
+                )
+            } else if req.starts_with("GET /api/v1/nodes?") {
+                assert!(req.contains(&format!("Authorization: Bearer {vt_srv}")));
+                (
+                    "200 OK",
+                    r#"{"schema_version":1,"server_time_unix_ms":1780000000000,"summary":{"total_nodes":1,"online_nodes":1,"stale_nodes":0,"offline_nodes":0,"unknown_nodes":0,"fresh_total_runners":0,"fresh_admitted_idle_runners":0,"fresh_busy_runners":0,"fresh_unknown_runners":0,"fresh_online_logical_cpus":8},"nodes":[],"total":1,"limit":1,"offset":0}"#
+                        .to_owned(),
+                )
+            } else {
+                ("404 Not Found", r#"{"error":"not-found"}"#.to_owned())
+            };
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+    });
+
+    let hub_url = format!("http://{addr}");
+    let boot_lease =
+        runnermesh::CredentialLease::from_secret(format!("rmb_{}", "e".repeat(64))).unwrap();
+    let viewer_lease = runnermesh::CredentialLease::from_secret(issued_viewer_token).unwrap();
+
+    // 1. Wrong role tokens MUST be rejected before touching network or vault.
+    let bad_req = runnermesh::NodeEnrollmentRequest {
+        hub_url: hub_url.clone(),
+        node_id: "node-onboard000001".to_owned(),
+        node_salt: "salt-onboard-123456".to_owned(),
+        display_alias: Some("dev-box".to_owned()),
+        credential_key: "runnermesh-mesh-node-onboard000001".to_owned(),
+        agent_version: "0.4.0-rc.2".to_owned(),
+        allow_insecure_loopback: true,
+    };
+    let mem_store = runnermesh::InMemoryMeshCredentialStore::default();
+    let wrong_role = runnermesh::enroll_node(&bad_req, &viewer_lease, &mem_store, |_| Ok(()));
+    assert!(matches!(
+        wrong_role,
+        Err(runnermesh::MeshOnboardingError::WrongTokenScope(_))
+    ));
+    let wrong_viewer = runnermesh::import_viewer_credential(
+        &hub_url,
+        runnermesh::DEFAULT_MESH_VIEWER_CREDENTIAL_KEY,
+        true,
+        &boot_lease,
+        &mem_store,
+        |_| Ok(()),
+    );
+    assert!(matches!(
+        wrong_viewer,
+        Err(runnermesh::MeshOnboardingError::WrongTokenScope(_))
+    ));
+
+    // 2. First-time node enrollment succeeds, saves owned key, keeps enabled=false, persists via AgentCore.
+    let mut core = AgentCore::new(
+        StaticObserver(AgentObservation::unobserved()),
+        NoopReconciler,
+        MemoryConfigStore::default(),
+        test_build(),
+    )
+    .unwrap();
+    let receipt = runnermesh::enroll_node(&bad_req, &boot_lease, &mem_store, |cfg| {
+        match core.handle_command(AgentCommand::SetMeshConfig { config: cfg }) {
+            Ok(AgentResponse::Accepted { .. }) => Ok(()),
+            other => Err(format!("unexpected: {other:?}")),
+        }
+    })
+    .unwrap();
+    assert!(
+        !receipt.enabled,
+        "enrollment MUST NOT auto-enable publishing"
+    );
+    assert_eq!(receipt.session_epoch, 1);
+    assert!(mem_store.contains_key(&bad_req.credential_key));
+    assert!(!core.snapshot().mesh_config.enabled);
+    assert_eq!(core.snapshot().mesh_config.session_epoch, 1);
+
+    // 3. Vault write failure after server consumption fails closed with explicit revoke-node guidance.
+    let failing_vault = runnermesh::InMemoryMeshCredentialStore::with_write_failure();
+    let vault_err =
+        runnermesh::enroll_node(&bad_req, &boot_lease, &failing_vault, |_| Ok(())).unwrap_err();
+    assert!(matches!(
+        vault_err,
+        runnermesh::MeshOnboardingError::VaultWriteFailedAfterConsume {
+            session_epoch: 2,
+            ..
+        }
+    ));
+    assert!(vault_err.to_string().contains("revoke-node"));
+
+    // 4. Config persist failure after vault write cleans up ONLY the owned newly written vault entry.
+    let cleanup_store = runnermesh::InMemoryMeshCredentialStore::default();
+    let cfg_err = runnermesh::enroll_node(&bad_req, &boot_lease, &cleanup_store, |_| {
+        Err("simulated-ipc-failure".to_owned())
+    })
+    .unwrap_err();
+    assert!(matches!(
+        cfg_err,
+        runnermesh::MeshOnboardingError::ConfigPersistFailedAfterConsume {
+            session_epoch: 3,
+            vault_cleaned: true,
+            ..
+        }
+    ));
+    assert_eq!(
+        cleanup_store.entry_count(),
+        0,
+        "owned vault entry must be deleted on config failure"
+    );
+
+    // 5. Independent viewer import verifies version + list_nodes and persists non-secret mesh-viewer.json.
+    let tmp_viewer_path = std::env::temp_dir().join(format!(
+        "runnermesh-viewer-test-{}-{}.json",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let v_receipt = runnermesh::import_viewer_credential(
+        &hub_url,
+        runnermesh::DEFAULT_MESH_VIEWER_CREDENTIAL_KEY,
+        true,
+        &viewer_lease,
+        &mem_store,
+        |cfg| runnermesh::save_viewer_config_file(&tmp_viewer_path, cfg),
+    )
+    .unwrap();
+    assert_eq!(v_receipt.total_nodes, 1);
+    let loaded = runnermesh::load_viewer_config_file(&tmp_viewer_path).unwrap();
+    assert_eq!(
+        loaded.credential_key,
+        runnermesh::DEFAULT_MESH_VIEWER_CREDENTIAL_KEY
+    );
+    let raw_file = std::fs::read_to_string(&tmp_viewer_path).unwrap();
+    assert!(
+        !raw_file.contains("rmv_"),
+        "mesh-viewer.json must never contain raw token"
+    );
+    runnermesh::clear_viewer_config_file(&tmp_viewer_path).unwrap();
+
+    let _ = server.join();
+    assert_eq!(reg_calls.load(Ordering::SeqCst), 3);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_generic_credential_store_synthetic_sandbox_roundtrip_and_cleanup() {
+    use runnermesh::{
+        MeshCredentialStore, MeshTokenSource, WindowsMeshCredentialStore, WindowsMeshTokenSource,
+    };
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let sandbox_key = format!(
+        "runnermesh-mesh-test-sandbox-{}-{nonce}",
+        std::process::id()
+    );
+    struct CleanupGuard(String);
+    impl Drop for CleanupGuard {
+        fn drop(&mut self) {
+            let _ = WindowsMeshCredentialStore.delete_secret(&self.0);
+        }
+    }
+    let _guard = CleanupGuard(sandbox_key.clone());
+
+    let synthetic = format!("rmv_{}", "9".repeat(64));
+    let lease = runnermesh::CredentialLease::from_secret(synthetic.clone()).unwrap();
+    WindowsMeshCredentialStore
+        .write_secret(&sandbox_key, &lease)
+        .expect("writing owned sandbox key to Windows Credential Manager must succeed");
+
+    let resolved = WindowsMeshTokenSource
+        .resolve_token(&sandbox_key)
+        .expect("reading back owned sandbox key must succeed with ASCII/UTF-16LE decoder");
+    assert_eq!(resolved.expose_for_transport(), synthetic.as_bytes());
+
+    let deleted = WindowsMeshCredentialStore
+        .delete_secret(&sandbox_key)
+        .expect("deleting owned sandbox key must succeed");
+    assert!(deleted);
+
+    let missing = WindowsMeshTokenSource.resolve_token(&sandbox_key);
+    assert!(
+        missing.is_err(),
+        "deleted sandbox key must no longer resolve"
+    );
+}

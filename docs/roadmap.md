@@ -78,9 +78,14 @@ single GUI in existing Desktop (Local/Mesh views). No Web Console.
 - [x] Independent Linux x64 headless Hub package (`runnermesh-hub`, hardened `systemd` unit, example config, `doctor`, SQLite backup/restore & deployment-manager contract) alongside paired Windows Node `0.4.0-rc.1`, plus synthetic multi-node loopback E2E verification.
 - [ ] Real Hub server deployment and live multi-device enrollment (unproven; requires separate Owner deployment authorization).
 
-### v0.4-A closeout — first use and managed deployment
+### v0.4-A closeout — first use and managed deployment (`0.4.0-rc.2` source candidate)
 
-[Executable Goal Train](../goals/RM-V04A-FIRST-USE-AND-DEPLOYMENT-001.md); [external lifecycle contract](../goals/RM-V04A-HUB-LIFECYCLE-HANDOFF.md). Fix supported secure enrollment/viewer setup, bounded retention and operational lifecycle gaps toward `0.4.0-rc.2`. Prepare a native headless Hub deployment under existing external service management, with exact Owner approval, no interference with neighboring services, separate verified Node activation, and actual Owner experience. Real deployment and enrollment remain UNPROVEN; Headscale deferred. No Web UI, remote commands or public Release.
+[Executable Goal Train](../goals/RM-V04A-FIRST-USE-AND-DEPLOYMENT-001.md); [external lifecycle contract](../goals/RM-V04A-HUB-LIFECYCLE-HANDOFF.md). **Status: First-use onboarding, bounded offline retention, read-only `status`, online `backup`, and `SIGTERM` lifecycle hardening implemented in `0.4.0-rc.2`; real managed Hub deployment, live multi-device enrollment, and Owner Desktop acceptance remain UNPROVEN pending separate Owner admission.**
+
+- [x] Supported first-use onboarding (`runnermesh mesh init-identity` / `register` / `viewer-setup` and Desktop native Windows OS credential prompt via `CredUIPromptForWindowsCredentialsW` writing owned `runnermesh-mesh-*` keys into Windows Generic Credential Store; zero raw tokens in WebView JS, argv, env, or logs; fail-closed post-consume cleanup; `mesh.enabled = false` default).
+- [x] Aligned `30s` / `90s` / `300s` heartbeat/stale/offline and `7d` / `12,000`-row bounded retention with global offline-node expiration preserving explicit `STALE`/`OFFLINE` last-known summaries.
+- [x] Linux headless Hub `SIGTERM` graceful stop with WAL checkpoint, strictly read-only `runnermesh-hub status`, and SQLite Online Backup API `runnermesh-hub backup --output <path>` with integrity verification.
+- [ ] Real external deployment-manager Hub deployment, live multi-device enrollment, and Owner hands-on Desktop Mesh experience (unproven; requires explicit Owner admission; Headscale deferred). No Web UI, remote commands, or public Release.
 
 ### v0.4-B — Mesh remote management
 

@@ -709,8 +709,8 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::CONFLICT);
 
-        // 10. Advance Hub clock 60s -> node-beta becomes STALE while node-alpha refreshes (seq 2 -> ONLINE).
-        clock_ms.fetch_add(60_000, Ordering::SeqCst);
+        // 10. Advance Hub clock 100s -> node-beta becomes STALE (>90s) while node-alpha refreshes (seq 2 -> ONLINE).
+        clock_ms.fetch_add(100_000, Ordering::SeqCst);
         let snap_a2 = sample_snapshot("node-alpha-0001", 1, 2, "scope-a", 2);
         let (st, _) = send_json(
             &app,

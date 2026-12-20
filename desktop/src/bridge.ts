@@ -304,7 +304,53 @@ export type MeshNodeHistoryResponse = {
   schema_version: number
   node_id: string
   server_time_unix_ms: number
+  retention_hours?: number | null
+  max_history_per_node?: number | null
+  history_sample_interval_secs?: number | null
   points: MeshHistoryPoint[]
+}
+
+export type ViewerConnectionCheck = {
+  health_status: string
+  hub_version: string
+  hub_commit: string
+  protocol_schema_version: number
+  total_nodes: number
+}
+
+export type ViewerImportReceipt = {
+  hub_url: string
+  credential_key: string
+  hub_version: string
+  hub_commit: string
+  protocol_schema_version: number
+  total_nodes: number
+}
+
+export type ViewerDisconnectReceipt = {
+  disconnected_local: boolean
+  deleted_local_credential: boolean
+  remote_revoked: boolean
+}
+
+export type PreparedNodeIdentity = {
+  node_id: string
+  node_salt: string
+  default_credential_key: string
+  reused_existing: boolean
+  admin_provision_hint: string
+}
+
+export type NodeEnrollmentReceipt = {
+  node_id: string
+  display_alias: string | null
+  hub_url: string
+  credential_key: string
+  session_epoch: number
+  heartbeat_interval_secs: number
+  enabled: boolean
+  hub_version: string
+  hub_commit: string
 }
 
 export type HubHealthResponse = {
@@ -585,6 +631,30 @@ export const meshViewerConfig = () => invoke<MeshViewerConfig>('mesh_viewer_conf
 export const saveMeshViewerConfig = (config: MeshViewerConfig) => invoke<MeshViewerConfig>('save_mesh_viewer_config', { config })
 export const meshHealth = (hubUrl: string, allowInsecureLoopback: boolean) =>
   invoke<HubHealthResponse>('mesh_health', { hubUrl, allowInsecureLoopback })
+export const meshTestConnection = (hubUrl: string, credentialKey: string, allowInsecureLoopback: boolean) =>
+  invoke<ViewerConnectionCheck>('mesh_test_connection', { hubUrl, credentialKey, allowInsecureLoopback })
+export const meshPromptImportViewer = (hubUrl: string, credentialKey: string | null, allowInsecureLoopback: boolean) =>
+  invoke<ViewerImportReceipt>('mesh_prompt_import_viewer', { hubUrl, credentialKey, allowInsecureLoopback })
+export const meshDisconnectViewer = (credentialKey: string | null, deleteLocalCredential: boolean) =>
+  invoke<ViewerDisconnectReceipt>('mesh_disconnect_viewer', { credentialKey, deleteLocalCredential })
+export const meshPrepareNodeIdentity = (existingNodeId: string | null, existingNodeSalt: string | null, displayAlias: string | null) =>
+  invoke<PreparedNodeIdentity>('mesh_prepare_node_identity', { existingNodeId, existingNodeSalt, displayAlias })
+export const meshPromptRegisterNode = (
+  hubUrl: string,
+  nodeId: string,
+  nodeSalt: string,
+  displayAlias: string | null,
+  credentialKey: string | null,
+  allowInsecureLoopback: boolean,
+) =>
+  invoke<NodeEnrollmentReceipt>('mesh_prompt_register_node', {
+    hubUrl,
+    nodeId,
+    nodeSalt,
+    displayAlias,
+    credentialKey,
+    allowInsecureLoopback,
+  })
 export const meshNodes = (hubUrl: string, credentialKey: string, allowInsecureLoopback: boolean, limit = 100, offset = 0) =>
   invoke<MeshNodesListResponse>('mesh_nodes', { hubUrl, credentialKey, allowInsecureLoopback, limit, offset })
 export const meshNodeDetail = (hubUrl: string, credentialKey: string, allowInsecureLoopback: boolean, nodeId: string) =>

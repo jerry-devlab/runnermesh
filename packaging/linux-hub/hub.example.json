@@ -7,7 +7,7 @@
     "offline_after_secs": 300,
     "history_sample_interval_secs": 60,
     "history_retention_hours": 168,
-    "max_history_per_node": 2000,
+    "max_history_per_node": 12000,
     "max_nodes": 128
   }
 }

@@ -190,3 +190,56 @@ export function formatOptionalMetric(value: number | null | undefined, unit: str
   }
   return `${value} ${unit}`
 }
+
+export type MeshErrorKind = 'cancelled' | 'credential-missing' | 'auth-revoked-or-expired' | 'wrong-scope' | 'tls-required' | 'hub-offline' | 'other'
+
+export function classifyMeshError(raw: string, locale: UiLocale = 'zh'): { kind: MeshErrorKind; message: string } {
+  const lower = raw.toLowerCase()
+  if (lower.includes('cancelled')) {
+    return {
+      kind: 'cancelled',
+      message: locale === 'en' ? 'OS secure prompt cancelled; no changes were made.' : '已取消系统安全输入框，未作任何更改。',
+    }
+  }
+  if (lower.includes('expected-viewer-read-token-rmv') || lower.includes('expected-one-time-bootstrap-token-rmb')) {
+    return {
+      kind: 'wrong-scope',
+      message: locale === 'en'
+        ? `Wrong token role (${raw}). Viewer setup requires an rmv_ token; node registration requires a one-time rmb_ bootstrap token.`
+        : `Token 角色不匹配（${raw}）。只读查看需要 rmv_ 令牌；节点注册需要一次性 rmb_ 引导令牌。`,
+    }
+  }
+  if (lower.includes('401') || lower.includes('403') || lower.includes('revoked') || lower.includes('expired') || lower.includes('unauthorized')) {
+    return {
+      kind: 'auth-revoked-or-expired',
+      message: locale === 'en'
+        ? `Hub rejected credential (${raw}). Token may be revoked, expired, or wrong scope; ask Hub admin to issue a fresh credential and re-import.`
+        : `Hub 拒绝了凭据（${raw}）。令牌可能已吊销、过期或权限不匹配，请联系 Hub 管理员签发新凭据后重新导入。`,
+    }
+  }
+  if (lower.includes('credential-not-found') || lower.includes('credential-unavailable') || lower.includes('credential-key-required')) {
+    return {
+      kind: 'credential-missing',
+      message: locale === 'en'
+        ? `Local OS credential missing (${raw}). Use "Import Viewer Token (OS Secure Prompt)" to store a read-only rmv_ token locally.`
+        : `本机 Windows 凭据不存在（${raw}）。请点击「系统安全导入只读令牌」将 rmv_ 令牌存入系统凭据管理器。`,
+    }
+  }
+  if (lower.includes('tls-required') || lower.includes('mesh-hub-url')) {
+    return {
+      kind: 'tls-required',
+      message: locale === 'en'
+        ? `TLS/URL policy rejected endpoint (${raw}). Non-loopback Hub URLs require trusted HTTPS.`
+        : `TLS/地址安全策略拒绝了该端点（${raw}）。非本机回环 Hub 必须使用受信 HTTPS。`,
+    }
+  }
+  if (lower.includes('unreachable') || lower.includes('connect-failed') || lower.includes('winhttp') || lower.includes('dns')) {
+    return {
+      kind: 'hub-offline',
+      message: locale === 'en'
+        ? `Hub unreachable or TLS handshake failed (${raw}). Local Agent policy remains unaffected.`
+        : `Hub 暂不可达或 TLS 校验失败（${raw}）。本机 Agent 策略完全不受影响。`,
+    }
+  }
+  return { kind: 'other', message: raw }
+}

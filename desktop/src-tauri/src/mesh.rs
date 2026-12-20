@@ -1,103 +1,52 @@
-//! Management-only read-only Mesh Hub viewer backend for RunnerMesh Desktop (v0.4-A G05).
+//! Management-only read-only Mesh Hub viewer & guided native-OS-prompted onboarding backend
+//! for RunnerMesh Desktop (v0.4-A G05 / A01).
 //!
 //! Security boundaries:
-//! - Independent of local Agent IPC: works even when no local Agent is running.
+//! - Independent of local Agent IPC for viewing: works even when no local Agent is running.
 //! - Separate from local Agent outbound publish credentials.
-//! - Resolves viewer-read Bearer tokens ONLY inside Rust via Windows Credential Manager
-//!   (never passes raw tokens to WebView JS renderer, config files, URLs, or logs).
-//! - Strictly read-only observation (health, nodes list, node detail, bounded history).
+//! - Resolves and prompts for Bearer / bootstrap tokens ONLY inside Rust via Windows Credential
+//!   Manager (`CredReadW`/`CredWriteW`/`CredDeleteW`) and inbox Windows OS secure dialog
+//!   (`CredUIPromptForWindowsCredentialsW`). Raw tokens NEVER enter WebView JS renderer, IPC JSON,
+//!   config files, URLs, or logs.
+//! - Strictly read-only remote observation (zero remote mode/command/drain/upgrade endpoints).
 
-use std::{fs, path::PathBuf};
+use std::time::Duration;
 
 use runnermesh::{
-    looks_like_secret_token,
+    clear_viewer_config_file, default_viewer_config_path, load_viewer_config_file,
+    looks_like_secret_token, prepare_node_identity,
     runnermesh_protocol::{
-        looks_like_secret, validate_hub_endpoint_url, HubHealthResponse, MeshNodeHistoryResponse,
-        MeshNodeView, MeshNodesListResponse,
+        looks_like_secret, HubHealthResponse, MeshNodeHistoryResponse, MeshNodeView,
+        MeshNodesListResponse,
     },
-    MeshHttpClient,
+    save_viewer_config_file, validate_owned_mesh_credential_key, AgentCommand, AgentResponse,
+    MeshHttpClient, MeshViewerConfig, NodeEnrollmentReceipt, PreparedNodeIdentity,
+    ViewerConnectionCheck, ViewerImportReceipt, DEFAULT_MESH_VIEWER_CREDENTIAL_KEY,
 };
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
-/// Non-secret local Desktop viewer connection settings (NEVER stores raw tokens).
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct MeshViewerConfig {
-    #[serde(default)]
-    pub hub_url: String,
-    #[serde(default)]
-    pub credential_key: String,
-    #[serde(default)]
-    pub allow_insecure_loopback: bool,
-}
-
-impl MeshViewerConfig {
-    pub fn validate(&self) -> Result<(), String> {
-        let url = self.hub_url.trim();
-        if !url.is_empty() {
-            validate_hub_endpoint_url(url, self.allow_insecure_loopback)
-                .map_err(|code| code.to_owned())?;
-        }
-        let key = self.credential_key.trim();
-        if !key.is_empty()
-            && (key.len() > 128 || looks_like_secret_token(key) || looks_like_secret(key))
-        {
-            return Err(
-                "credential_key must be a Windows Credential Manager key name, never a raw token"
-                    .to_owned(),
-            );
-        }
-        Ok(())
-    }
-}
-
-fn viewer_config_path() -> Result<PathBuf, String> {
-    #[cfg(windows)]
-    let base = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .ok_or_else(|| "LOCALAPPDATA unavailable".to_owned())?;
-    #[cfg(not(windows))]
-    let base = std::env::var_os("HOME")
-        .map(|h| PathBuf::from(h).join(".config"))
-        .ok_or_else(|| "HOME unavailable".to_owned())?;
-    Ok(base
-        .join("RunnerMesh")
-        .join("config")
-        .join("mesh-viewer.json"))
+#[derive(Clone, Debug, Serialize)]
+pub struct ViewerDisconnectReceipt {
+    pub disconnected_local: bool,
+    pub deleted_local_credential: bool,
+    pub remote_revoked: bool,
 }
 
 fn load_viewer_config(sandbox: bool) -> Result<MeshViewerConfig, String> {
     if sandbox {
         return Ok(MeshViewerConfig::default());
     }
-    let path = viewer_config_path()?;
-    if !path.is_file() {
-        return Ok(MeshViewerConfig::default());
-    }
-    let raw =
-        fs::read_to_string(&path).map_err(|e| format!("read mesh-viewer.json failed: {e}"))?;
-    let cfg: MeshViewerConfig =
-        serde_json::from_str(&raw).map_err(|_| "invalid mesh-viewer.json".to_owned())?;
-    cfg.validate()?;
-    Ok(cfg)
+    let path = default_viewer_config_path().map_err(|e| e.to_owned())?;
+    load_viewer_config_file(&path)
 }
 
 fn persist_viewer_config(sandbox: bool, config: &MeshViewerConfig) -> Result<(), String> {
-    config.validate()?;
+    config.validate().map_err(|e| e.to_owned())?;
     if sandbox {
         return Ok(());
     }
-    let path = viewer_config_path()?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("create mesh-viewer config dir failed: {e}"))?;
-    }
-    let tmp = path.with_extension("json.tmp");
-    let serialized = serde_json::to_string_pretty(config)
-        .map_err(|_| "serialize mesh-viewer.json failed".to_owned())?;
-    fs::write(&tmp, serialized).map_err(|e| format!("write temp mesh-viewer.json failed: {e}"))?;
-    fs::rename(&tmp, &path).map_err(|e| format!("commit mesh-viewer.json failed: {e}"))?;
-    Ok(())
+    let path = default_viewer_config_path().map_err(|e| e.to_owned())?;
+    save_viewer_config_file(&path, config)
 }
 
 fn resolve_viewer_lease(credential_key: &str) -> Result<runnermesh::CredentialLease, String> {
@@ -154,6 +103,230 @@ pub async fn mesh_health(
         let client =
             MeshHttpClient::new(&hub_url, allow_insecure_loopback).map_err(|e| e.to_string())?;
         client.health().map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn mesh_test_connection(
+    hub_url: String,
+    credential_key: String,
+    allow_insecure_loopback: bool,
+) -> Result<ViewerConnectionCheck, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let client =
+            MeshHttpClient::new(&hub_url, allow_insecure_loopback).map_err(|e| e.to_string())?;
+        let health = client.health().map_err(|e| e.to_string())?;
+        let lease = resolve_viewer_lease(&credential_key)?;
+        let version = client.version(&lease).map_err(|e| e.to_string())?;
+        let nodes = client.list_nodes(&lease, 1, 0).map_err(|e| e.to_string())?;
+        Ok(ViewerConnectionCheck {
+            health_status: health.status,
+            hub_version: version.version,
+            hub_commit: version.commit,
+            protocol_schema_version: version.protocol_schema_version,
+            total_nodes: nodes.total,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn mesh_prompt_import_viewer(
+    hub_url: String,
+    credential_key: Option<String>,
+    allow_insecure_loopback: bool,
+    connection: tauri::State<'_, super::DesktopConnection>,
+) -> Result<ViewerImportReceipt, String> {
+    let sandbox = connection.sandbox;
+    tauri::async_runtime::spawn_blocking(move || {
+        let key = credential_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+            .unwrap_or(DEFAULT_MESH_VIEWER_CREDENTIAL_KEY)
+            .to_owned();
+        validate_owned_mesh_credential_key(&key).map_err(|e| e.to_owned())?;
+
+        #[cfg(windows)]
+        {
+            if sandbox {
+                return Err("sandbox mode disables OS credential vault writes".to_owned());
+            }
+            let lease = runnermesh::prompt_windows_os_secret(
+                "RunnerMesh — Import Read-Only Hub Viewer Token",
+                "Paste the Hub viewer-read token (rmv_...) into the Password field. The token stays strictly inside Rust & Windows Credential Manager and never enters the WebView.",
+                "runnermesh-viewer",
+            )
+            .map_err(|e| e.to_string())?;
+            let cfg_path = default_viewer_config_path().map_err(|e| e.to_owned())?;
+            runnermesh::import_viewer_credential(
+                &hub_url,
+                &key,
+                allow_insecure_loopback,
+                &lease,
+                &runnermesh::WindowsMeshCredentialStore,
+                |cfg| save_viewer_config_file(&cfg_path, cfg),
+            )
+            .map_err(|e| e.to_string())
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (hub_url, allow_insecure_loopback, sandbox);
+            Err("native Windows OS credential prompt is only available on Windows".to_owned())
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn mesh_disconnect_viewer(
+    credential_key: Option<String>,
+    delete_local_credential: bool,
+    connection: tauri::State<'_, super::DesktopConnection>,
+) -> Result<ViewerDisconnectReceipt, String> {
+    let sandbox = connection.sandbox;
+    tauri::async_runtime::spawn_blocking(move || {
+        if sandbox {
+            return Ok(ViewerDisconnectReceipt {
+                disconnected_local: true,
+                deleted_local_credential: false,
+                remote_revoked: false,
+            });
+        }
+        let path = default_viewer_config_path().map_err(|e| e.to_owned())?;
+        let existing = load_viewer_config_file(&path).unwrap_or_default();
+        let target_key = if delete_local_credential {
+            let candidate = credential_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|k| !k.is_empty())
+                .unwrap_or(existing.credential_key.trim());
+            if !candidate.is_empty() {
+                validate_owned_mesh_credential_key(candidate).map_err(|e| e.to_owned())?;
+                Some(candidate.to_owned())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        clear_viewer_config_file(&path)?;
+        let mut deleted_local_credential = false;
+        if let Some(ref key_to_delete) = target_key {
+            #[cfg(windows)]
+            {
+                use runnermesh::MeshCredentialStore;
+                deleted_local_credential = runnermesh::WindowsMeshCredentialStore
+                    .delete_secret(key_to_delete)
+                    .map_err(|e| e.to_owned())?;
+            }
+        }
+        Ok(ViewerDisconnectReceipt {
+            disconnected_local: true,
+            deleted_local_credential,
+            remote_revoked: false,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn mesh_prepare_node_identity(
+    existing_node_id: Option<String>,
+    existing_node_salt: Option<String>,
+    display_alias: Option<String>,
+) -> Result<PreparedNodeIdentity, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        prepare_node_identity(
+            existing_node_id.as_deref(),
+            existing_node_salt.as_deref(),
+            display_alias.as_deref(),
+        )
+        .map_err(|e| e.to_owned())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn mesh_prompt_register_node(
+    hub_url: String,
+    node_id: String,
+    node_salt: String,
+    display_alias: Option<String>,
+    credential_key: Option<String>,
+    allow_insecure_loopback: bool,
+    connection: tauri::State<'_, super::DesktopConnection>,
+) -> Result<NodeEnrollmentReceipt, String> {
+    let sandbox = connection.sandbox;
+    let endpoint = connection.resolve_endpoint()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let prepared = prepare_node_identity(
+            Some(node_id.as_str()),
+            Some(node_salt.as_str()),
+            display_alias.as_deref(),
+        )
+        .map_err(|e| e.to_owned())?;
+        let key = credential_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| prepared.default_credential_key.clone());
+        validate_owned_mesh_credential_key(&key).map_err(|e| e.to_owned())?;
+
+        #[cfg(windows)]
+        {
+            if sandbox {
+                return Err("sandbox mode disables OS credential vault writes".to_owned());
+            }
+            let bootstrap_lease = runnermesh::prompt_windows_os_secret(
+                "RunnerMesh — Register Node with One-Time Bootstrap Token",
+                "Paste the single-node Hub bootstrap token (rmb_...) into the Password field. Registration keeps publishing OFF until you explicitly enable it.",
+                &prepared.node_id,
+            )
+            .map_err(|e| e.to_string())?;
+            let req = runnermesh::NodeEnrollmentRequest {
+                hub_url,
+                node_id: prepared.node_id,
+                node_salt: prepared.node_salt,
+                display_alias: display_alias
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+                credential_key: key,
+                agent_version: env!("CARGO_PKG_VERSION").to_owned(),
+                allow_insecure_loopback,
+            };
+            runnermesh::enroll_node(
+                &req,
+                &bootstrap_lease,
+                &runnermesh::WindowsMeshCredentialStore,
+                |mesh_cfg| match super::request_agent(
+                    &endpoint,
+                    AgentCommand::SetMeshConfig { config: mesh_cfg },
+                    Duration::from_secs(5),
+                )? {
+                    AgentResponse::Accepted { .. } | AgentResponse::Snapshot(_) => Ok(()),
+                    AgentResponse::Rejected { reason_code } => {
+                        Err(format!("agent rejected mesh config: {reason_code}"))
+                    }
+                    _ => Err("unexpected Agent response during mesh registration".to_owned()),
+                },
+            )
+            .map_err(|e| e.to_string())
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (hub_url, allow_insecure_loopback, sandbox, endpoint);
+            Err("native Windows OS credential prompt is only available on Windows".to_owned())
+        }
     })
     .await
     .map_err(|e| e.to_string())?
@@ -231,14 +404,14 @@ mod tests {
 
         let bad_http = MeshViewerConfig {
             hub_url: "http://hub.example:8787".to_owned(),
-            credential_key: "runnermesh-viewer-key".to_owned(),
+            credential_key: "runnermesh-mesh-viewer".to_owned(),
             allow_insecure_loopback: true,
         };
         assert!(bad_http.validate().is_err());
 
         let good = MeshViewerConfig {
             hub_url: "https://hub.example:8443".to_owned(),
-            credential_key: "runnermesh-viewer-key".to_owned(),
+            credential_key: "runnermesh-mesh-viewer".to_owned(),
             allow_insecure_loopback: false,
         };
         assert!(good.validate().is_ok());
