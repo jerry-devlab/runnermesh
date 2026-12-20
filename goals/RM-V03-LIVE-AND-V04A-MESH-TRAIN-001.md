@@ -1,6 +1,6 @@
 # RM-V03-LIVE-AND-V04A-MESH-TRAIN-001
 
-Status: **Owner-approved continuous train; not executed.**
+Status: **Executed and closed (PR #86).** v0.3 live activation DEFERRED_SAFE_PRECONDITION, no mutation; v0.4-A source PASS at `a3037dc364d44651aebceeb23c3acf13cbc81c30`, main CI 50602570061, Node 17356552497 and Hub 17356386531. Production deployment and multi-device enrollment UNPROVEN. Historical execution contract below; do not rerun. Next [v0.4-A first-use closeout](RM-V04A-FIRST-USE-AND-DEPLOYMENT-001.md).
 
 ## Order and baseline
 

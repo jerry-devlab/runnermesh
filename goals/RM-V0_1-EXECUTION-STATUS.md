@@ -7,7 +7,7 @@ records public repository state only. Do not place private host paths,
 usernames, runner IDs, private workflow IDs, credentials, or private topology
 here.
 
-Last roadmap reset: 2026-12-20 (`RM-V03-LIVE-ACTIVATION-001` safely deferred at read-only preflight; `RM-V04A-MESH-OBSERVATION-001` `0.4.0-rc.1` source candidate on `main`). The historical v0.1 sequence is retired. Use [active delivery plan](RM-V03-V05-DELIVERY-PLAN.md) for new work; this ledger remains the durable privacy-safe status layer.
+Last roadmap reset: 2026-12-20 (v0.4-A source accepted at exact `0.4.0-rc.1`; [first-use and managed deployment closeout](RM-V04A-FIRST-USE-AND-DEPLOYMENT-001.md) next; v0.3 activation safely deferred). The historical v0.1 sequence is retired. Use [active delivery plan](RM-V03-V05-DELIVERY-PLAN.md) for new work; this ledger remains the durable privacy-safe status layer.
 
 ## State vocabulary
 
@@ -52,7 +52,8 @@ Evidence-scope flags are not top-level result dispositions:
 | rc.7 scoped live closeout | ACCEPTED | rc.7 exact candidate; Owner-supplied private receipt, not re-executed by planning PR | #82 source | Owner reports live activation/autostart/IPC, managed per-Runner route/withdraw/natural completion, Work 50% Job readback and restore; live Gaming kernel and active-disable restoration capture UNPROVEN, global drain fail-closed | Document limits; no repeated historic live test required for source Goal |
 | RM-V03-INTELLIGENT-LOCAL-POLICY-001 (`0.3.0-rc.1`) | ACCEPTED | `8548ea262a0f495987928ed24a2b149f20c56057` | #84 | PR CI 50516475774 and main CI 50517446776 PASS; artifact 17322046960 exact main; Owner reports independent scoped review and sandbox activation/rollback PASS. P0 enhanced observation/policy, Desktop, async admission and local NodeSnapshot v1; P1 pressure/GPU deferred; real activation/dogfood UNPROVEN | Bounded activation decision, followed by v0.4-A source |
 | RM-V03-LIVE-ACTIVATION-001 | BLOCKED_PRECONDITION | exact rc.1 artifact `17322046960` (`8548ea262a0f495987928ed24a2b149f20c56057`) | containing train closeout | Read-only T00 verified artifact integrity and active `0.2.0-rc.7` runtime, but an enrolled cross-identity external service keeps global drain `UNKNOWN` so `ExitAfterDrain` cannot cleanly exit; deferred as `DEFERRED_SAFE_PRECONDITION` with `V03_PRODUCTION_MUTATION=false` and zero live changes | Fresh Owner-authorized cold-window activation or `0.4.0-rc.1` upgrade decision |
-| RM-V04A-MESH-OBSERVATION-001 (`0.4.0-rc.1`) | ACCEPTED | containing protected-main merge | containing implementation PR | Source-only headless Mesh observation (`crates/protocol`, standalone Linux `hub/`, scoped runner keys, hashed `rmb_`/`rmn_`/`rmv_` auth, non-blocking opt-in Agent connector, read-only Desktop Mesh & CLI, dual Windows Node + Linux Hub `0.4.0-rc.1` packages); CI + synthetic loopback sandbox + independent exact-head review PASS; `V04A_PRODUCTION_MUTATION=false`; real Hub deployment & multi-device enrollment UNPROVEN; P1 pressure/GPU & D1 DEFERRED | Owner review of `0.4.0-rc.1` artifacts and separate deployment/v0.4-B authorization |
+| RM-V04A-MESH-OBSERVATION-001 (`0.4.0-rc.1`) | ACCEPTED | `a3037dc364d44651aebceeb23c3acf13cbc81c30` | #86 (PR CI 50600923831; main CI 50602570061 PASS) | Source-only headless Mesh observation (`crates/protocol`, standalone Linux `hub/`, scoped runner keys, hashed `rmb_`/`rmn_`/`rmv_` auth, non-blocking opt-in Agent connector, read-only Desktop Mesh & CLI, dual Windows Node + Linux Hub `0.4.0-rc.1` packages); CI + synthetic loopback sandbox + independent exact-head review PASS; `V04A_PRODUCTION_MUTATION=false`; real Hub deployment & multi-device enrollment UNPROVEN; P1 pressure/GPU & D1 DEFERRED | Node artifact 17356552497 / Hub artifact 17356386531; first-use & managed deployment closeout |
+| RM-V04A-FIRST-USE-AND-DEPLOYMENT-001 | TODO | containing planning PR merge | containing planning PR | Owner-approved A–D bounded first-use source, JIT/JIC lifecycle proposal, exact target/device approval gates, no impact on existing services, Headscale deferred | [Full checklist](RM-V04A-FIRST-USE-AND-DEPLOYMENT-001.md) |
 | v0.4-B and v0.5 | TODO | planned only | roadmap PR | [ADR 0008](../docs/adr/0008-headless-mesh-monorepo.md); no remote management/coordination in v0.4-A | New scoped Goal authorization |
 | G01-G10 + G06R + G10R | ACCEPTED | historical accepted main | #1-#13 | frozen domain/runtime/product foundation | none |
 | Windows no-tasklist hotfix | ACCEPTED | `b6dfdf92dae4e9ba20a2a4abc4e6ee26a356ab1b` | #18 | native ToolHelp process snapshot; console-flash regression closed | none |
@@ -195,18 +196,28 @@ RC7_LIVE_SCOPE=OWNER_REPORTED_PARTIAL_PASS
 RC7_LIVE_GAMING_READBACK=UNPROVEN
 RC7_LIVE_ACTIVE_DISABLE_RESTORE=UNPROVEN
 GLOBAL_DRAIN_EXIT=NOT_MET_FAIL_CLOSED
-NEXT_TRAIN=RM-V03-LIVE-AND-V04A-MESH-TRAIN-001
-NEXT_SOURCE_GOAL=RM-V04A-MESH-OBSERVATION-001
+NEXT_TRAIN=RM-V04A-FIRST-USE-AND-DEPLOYMENT-001
+NEXT_SOURCE_GOAL=RM-V04A-FIRST-USE-AND-DEPLOYMENT-001
 V03_TARGET_CANDIDATE=0.3.0-rc.1
 V03_P0_SOURCE_STATE=ACCEPTED_PR84
 V03_MAIN=8548ea262a0f495987928ed24a2b149f20c56057
 V03_MAIN_CI=PASS_50517446776
 V03_HOSTED_ARTIFACT=17322046960
 V03_P1_PRESSURE_GPU=DEFERRED
-V03_LIVE_ACTIVATION=AUTHORIZED_NOT_EXECUTED
+V03_LIVE_ACTIVATION=DEFERRED_SAFE_PRECONDITION
 V03_LIVE_DOGFOOD=UNPROVEN
-V04A_SOURCE=APPROVED_NOT_STARTED
-HUB_ARCHITECTURE=HEADLESS_MONOREPO_PLANNED
+V04A_SOURCE=ACCEPTED_PR86
+V04A_MAIN=a3037dc364d44651aebceeb23c3acf13cbc81c30
+V04A_MAIN_CI=PASS_50602570061
+V04A_NODE_ARTIFACT=17356552497
+V04A_HUB_ARTIFACT=17356386531
+V04A_FIRST_USE_CLOSEOUT=APPROVED_NOT_STARTED
+V04A_REAL_HUB_DEPLOYMENT=UNPROVEN
+V04A_REAL_MULTI_DEVICE_ENROLLMENT=UNPROVEN
+V04A_PRODUCTION_ADMISSION=PENDING_EXACT_PLAN
+V04B_REMOTE_MANAGEMENT=NOT_STARTED
+HEADSCALE=DEFERRED
+HUB_ARCHITECTURE=HEADLESS_MONOREPO_IMPLEMENTED
 D1_CROSS_CONTROLLER_HANDOFF=DEFERRED
 PUBLIC_PRE_RELEASE=v0.2.0-rc.2
 ```
