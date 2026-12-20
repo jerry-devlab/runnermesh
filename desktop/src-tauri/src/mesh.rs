@@ -199,23 +199,30 @@ pub async fn mesh_disconnect_viewer(
         }
         let path = default_viewer_config_path().map_err(|e| e.to_owned())?;
         let existing = load_viewer_config_file(&path).unwrap_or_default();
-        clear_viewer_config_file(&path)?;
-        let mut deleted_local_credential = false;
-        if delete_local_credential {
-            let target_key = credential_key
+        let target_key = if delete_local_credential {
+            let candidate = credential_key
                 .as_deref()
                 .map(str::trim)
                 .filter(|k| !k.is_empty())
                 .unwrap_or(existing.credential_key.trim());
-            if !target_key.is_empty() {
-                validate_owned_mesh_credential_key(target_key).map_err(|e| e.to_owned())?;
-                #[cfg(windows)]
-                {
-                    use runnermesh::MeshCredentialStore;
-                    deleted_local_credential = runnermesh::WindowsMeshCredentialStore
-                        .delete_secret(target_key)
-                        .map_err(|e| e.to_owned())?;
-                }
+            if !candidate.is_empty() {
+                validate_owned_mesh_credential_key(candidate).map_err(|e| e.to_owned())?;
+                Some(candidate.to_owned())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        clear_viewer_config_file(&path)?;
+        let mut deleted_local_credential = false;
+        if let Some(ref key_to_delete) = target_key {
+            #[cfg(windows)]
+            {
+                use runnermesh::MeshCredentialStore;
+                deleted_local_credential = runnermesh::WindowsMeshCredentialStore
+                    .delete_secret(key_to_delete)
+                    .map_err(|e| e.to_owned())?;
             }
         }
         Ok(ViewerDisconnectReceipt {

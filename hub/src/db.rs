@@ -432,13 +432,14 @@ impl HubStore {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+        let cutoff_i64 = i64::try_from(cutoff_ms).unwrap_or(i64::MAX);
         let deleted = tx
             .execute(
                 "DELETE FROM snapshot_history
                  WHERE id IN (
                      SELECT id FROM snapshot_history WHERE received_at_ms < ?1 LIMIT ?2
                  )",
-                params![cutoff_ms as i64, limit],
+                params![cutoff_i64, limit],
             )
             .map_err(|e| HubStoreError::Internal(e.to_string()))?;
         tx.commit()
@@ -461,19 +462,46 @@ impl HubStore {
                 "hub-backup-path-must-be-absolute",
             ));
         }
-        if output_path == self.db_path {
+        let parent = output_path.parent().ok_or(HubStoreError::BadRequest(
+            "hub-backup-path-must-be-absolute",
+        ))?;
+        fs::create_dir_all(parent)
+            .map_err(|e| HubStoreError::Internal(format!("create backup dir failed: {e}")))?;
+        let canonical_parent = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+        let file_name = output_path.file_name().ok_or(HubStoreError::BadRequest(
+            "hub-backup-path-must-be-absolute",
+        ))?;
+        let canonical_target = canonical_parent.join(file_name);
+        let canonical_live =
+            fs::canonicalize(&self.db_path).unwrap_or_else(|_| self.db_path.clone());
+        if canonical_target == canonical_live || output_path == self.db_path {
             return Err(HubStoreError::BadRequest(
                 "hub-backup-cannot-overwrite-live-db",
             ));
         }
-        if let Some(parent) = output_path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| HubStoreError::Internal(format!("create backup dir failed: {e}")))?;
-        }
-        let tmp_path = output_path.with_extension(format!("db.tmp.{}", std::process::id()));
+
+        let mut tmp_name = file_name.to_os_string();
+        tmp_name.push(format!(".tmp.{}", std::process::id()));
+        let tmp_path = parent.join(tmp_name);
         if tmp_path.exists() {
             let _ = fs::remove_file(&tmp_path);
         }
+
+        struct TempFileGuard {
+            path: PathBuf,
+            armed: bool,
+        }
+        impl Drop for TempFileGuard {
+            fn drop(&mut self) {
+                if self.armed {
+                    let _ = fs::remove_file(&self.path);
+                }
+            }
+        }
+        let mut tmp_guard = TempFileGuard {
+            path: tmp_path.clone(),
+            armed: true,
+        };
 
         {
             let src = self.conn.lock().unwrap_or_else(|p| p.into_inner());
@@ -488,53 +516,53 @@ impl HubStore {
         }
 
         // Verify the freshly created backup copy independently before atomic commit.
-        let verify_conn = Connection::open_with_flags(
-            &tmp_path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .map_err(|e| {
-            let _ = fs::remove_file(&tmp_path);
-            HubStoreError::Internal(format!("open backup verify failed: {e}"))
-        })?;
-        let integrity: String = verify_conn
-            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
-            .map_err(|e| {
-                let _ = fs::remove_file(&tmp_path);
-                HubStoreError::Internal(e.to_string())
-            })?;
-        let schema_version: u32 = verify_conn
-            .query_row(
-                "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
-                [],
-                |r| r.get(0),
+        let (integrity, schema_version, registered_nodes, active_credentials, history_rows) = {
+            let verify_conn = Connection::open_with_flags(
+                &tmp_path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
             )
-            .unwrap_or(0);
-        let registered_nodes: i64 = verify_conn
-            .query_row("SELECT COUNT(*) FROM nodes", [], |r| r.get(0))
-            .unwrap_or(0);
-        let active_credentials: i64 = verify_conn
-            .query_row(
-                "SELECT COUNT(*) FROM credentials WHERE revoked_at_ms IS NULL",
-                [],
-                |r| r.get(0),
+            .map_err(|e| HubStoreError::Internal(format!("open backup verify failed: {e}")))?;
+            let integrity: String = verify_conn
+                .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+                .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+            let schema_version: u32 = verify_conn
+                .query_row(
+                    "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            let registered_nodes: i64 = verify_conn
+                .query_row("SELECT COUNT(*) FROM nodes", [], |r| r.get(0))
+                .unwrap_or(0);
+            let active_credentials: i64 = verify_conn
+                .query_row(
+                    "SELECT COUNT(*) FROM credentials WHERE revoked_at_ms IS NULL",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            let history_rows: i64 = verify_conn
+                .query_row("SELECT COUNT(*) FROM snapshot_history", [], |r| r.get(0))
+                .unwrap_or(0);
+            (
+                integrity,
+                schema_version,
+                registered_nodes,
+                active_credentials,
+                history_rows,
             )
-            .unwrap_or(0);
-        let history_rows: i64 = verify_conn
-            .query_row("SELECT COUNT(*) FROM snapshot_history", [], |r| r.get(0))
-            .unwrap_or(0);
-        drop(verify_conn);
+        };
 
         if integrity != "ok" || schema_version != HUB_DB_SCHEMA_VERSION {
-            let _ = fs::remove_file(&tmp_path);
             return Err(HubStoreError::Internal(format!(
                 "backup verification failed: integrity={integrity} schema={schema_version}"
             )));
         }
 
-        fs::rename(&tmp_path, output_path).map_err(|e| {
-            let _ = fs::remove_file(&tmp_path);
-            HubStoreError::Internal(format!("commit backup file failed: {e}"))
-        })?;
+        fs::rename(&tmp_path, output_path)
+            .map_err(|e| HubStoreError::Internal(format!("commit backup file failed: {e}")))?;
+        tmp_guard.armed = false;
         restrict_file_permissions(output_path)?;
         let size_bytes = fs::metadata(output_path).map(|m| m.len()).unwrap_or(0);
 

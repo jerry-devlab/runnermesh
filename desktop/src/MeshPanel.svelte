@@ -337,11 +337,15 @@
     publishNotice = ''
     onboardingBusy = true
     try {
-      const prep = preparedId ?? await meshPrepareNodeIdentity(
-        publishDraft.node_id ?? null,
-        publishDraft.node_salt ?? null,
-        publishDraft.display_alias ?? null,
-      )
+      const draftNodeId = publishDraft.node_id?.trim() || null
+      const prep =
+        preparedId && (!draftNodeId || preparedId.node_id === draftNodeId)
+          ? preparedId
+          : await meshPrepareNodeIdentity(
+              draftNodeId,
+              publishDraft.node_salt ?? null,
+              publishDraft.display_alias ?? null,
+            )
       preparedId = prep
       const receipt = await meshPromptRegisterNode(
         url,
@@ -685,7 +689,7 @@
         </label>
         <label>
           {isEn ? 'Node-Write Credential Key' : '节点写凭据键名（系统凭据管理器）'}
-          <input type="text" placeholder="runnermesh-hub-node-write" value={publishDraft.credential_key ?? ''}
+          <input type="text" placeholder="runnermesh-mesh-node-write" value={publishDraft.credential_key ?? ''}
             oninput={(e) => { if (publishDraft) { publishDraft.credential_key = e.currentTarget.value || null; markPublishDirty() } }} />
         </label>
         <label>

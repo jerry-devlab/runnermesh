@@ -393,6 +393,7 @@ async fn run_serve(args: &[String]) -> Result<(), String> {
         .map_err(|e| format!("hub server error: {e}"));
 
     sweep_task.abort();
+    let _ = sweep_task.await;
     let _ = store.checkpoint_wal();
     serve_res
 }

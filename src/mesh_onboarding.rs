@@ -39,20 +39,20 @@ pub const MESH_CREDENTIAL_KEY_PREFIX: &str = "runnermesh-mesh-";
 pub const DEFAULT_MESH_VIEWER_CREDENTIAL_KEY: &str = "runnermesh-mesh-viewer";
 
 /// Validates that a credential key belongs strictly to the owned `runnermesh-mesh-*` namespace
-/// and is never a raw secret token.
+/// and is never a raw secret token. Leading/trailing whitespace and control characters are rejected.
 pub fn validate_owned_mesh_credential_key(key: &str) -> Result<(), &'static str> {
-    let trimmed = key.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > 128
-        || !trimmed.starts_with(MESH_CREDENTIAL_KEY_PREFIX)
-        || trimmed.len() <= MESH_CREDENTIAL_KEY_PREFIX.len()
+    if key != key.trim()
+        || key.is_empty()
+        || key.len() > 128
+        || !key.starts_with(MESH_CREDENTIAL_KEY_PREFIX)
+        || key.len() <= MESH_CREDENTIAL_KEY_PREFIX.len()
     {
         return Err("mesh-credential-key-must-use-owned-prefix");
     }
-    if looks_like_secret_token(trimmed) || looks_like_secret(trimmed) {
+    if looks_like_secret_token(key) || looks_like_secret(key) {
         return Err("mesh-credential-key-invalid");
     }
-    if !trimmed
+    if !key
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
     {
@@ -126,11 +126,7 @@ pub fn save_viewer_config_file(path: &Path, config: &MeshViewerConfig) -> Result
     let serialized = serde_json::to_string_pretty(config)
         .map_err(|_| "serialize mesh-viewer.json failed".to_owned())?;
     fs::write(&tmp, serialized).map_err(|e| format!("write temp mesh-viewer.json failed: {e}"))?;
-    // On Windows, rename fails if target exists; remove-then-rename or replace safely.
-    #[cfg(windows)]
-    if path.exists() {
-        let _ = fs::remove_file(path);
-    }
+    // Rust's std::fs::rename uses MoveFileExW(MOVEFILE_REPLACE_EXISTING) on Windows.
     fs::rename(&tmp, path).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         format!("commit mesh-viewer.json failed: {e}")
@@ -516,15 +512,16 @@ where
         .register_node(bootstrap_token, &wire_req)
         .map_err(MeshOnboardingError::Client)?;
 
-    // Move newly minted rmn_ token immediately into a zeroizing CredentialLease.
+    // Move newly minted rmn_ token directly into a zeroizing CredentialLease without extra copies.
     let raw_node_token = std::mem::take(&mut reg_resp.node_token);
-    let node_lease = CredentialLease::from_secret(raw_node_token).map_err(|_| {
-        MeshOnboardingError::ReadbackFailedAfterConsume {
-            node_id: reg_resp.node_id.clone(),
-            session_epoch: reg_resp.session_epoch,
-            reason: "hub-returned-malformed-node-token".to_owned(),
-        }
-    })?;
+    let node_lease =
+        CredentialLease::from_owned_secret(raw_node_token.into_bytes()).map_err(|_| {
+            MeshOnboardingError::ReadbackFailedAfterConsume {
+                node_id: reg_resp.node_id.clone(),
+                session_epoch: reg_resp.session_epoch,
+                reason: "hub-returned-malformed-node-token".to_owned(),
+            }
+        })?;
 
     // Verify authenticated readback BEFORE writing vault or Agent config.
     let ver = client.version(&node_lease).map_err(|err| {
@@ -627,7 +624,7 @@ where
 
     let cfg = MeshViewerConfig {
         hub_url: normalized_url.clone(),
-        credential_key: credential_key.trim().to_owned(),
+        credential_key: credential_key.to_owned(),
         allow_insecure_loopback,
     };
     if let Err(reason) = persist_viewer_config(&cfg) {
@@ -648,15 +645,23 @@ where
     })
 }
 
-/// Reads one trimmed secret line from an arbitrary `BufRead` (stdin pipe or test reader),
-/// returning a zeroizing `CredentialLease` and scrubbing the temporary buffer.
+/// Reads one bounded, trimmed secret line from an arbitrary `BufRead` (stdin pipe or test reader),
+/// moving bytes directly into a zeroizing `CredentialLease` and scrubbing all temporary buffers.
 pub fn read_secret_from_reader<R: BufRead>(
-    mut reader: R,
+    reader: R,
 ) -> Result<CredentialLease, MeshOnboardingError> {
+    const MAX_SECRET_LINE_BYTES: u64 = 8192;
     let mut buf = Vec::new();
-    let n = reader
+    let n = match reader
+        .take(MAX_SECRET_LINE_BYTES)
         .read_until(b'\n', &mut buf)
-        .map_err(|_| MeshOnboardingError::Io("stdin-read-failed"))?;
+    {
+        Ok(n) => n,
+        Err(_) => {
+            secure_zero_bytes(&mut buf);
+            return Err(MeshOnboardingError::Io("stdin-read-failed"));
+        }
+    };
     if n == 0 {
         secure_zero_bytes(&mut buf);
         return Err(MeshOnboardingError::Cancelled);
@@ -668,15 +673,17 @@ pub fn read_secret_from_reader<R: BufRead>(
         .iter()
         .position(|b| !matches!(b, b' ' | b'\t'))
         .unwrap_or(buf.len());
-    let trimmed = String::from_utf8(buf[start..].to_vec()).map_err(|_| {
-        secure_zero_bytes(&mut buf);
-        MeshOnboardingError::InvalidInput("secret-not-utf8")
-    })?;
+    let mut trimmed = buf[start..].to_vec();
     secure_zero_bytes(&mut buf);
     if trimmed.is_empty() {
+        secure_zero_bytes(&mut trimmed);
         return Err(MeshOnboardingError::Cancelled);
     }
-    CredentialLease::from_secret(trimmed)
+    if std::str::from_utf8(&trimmed).is_err() {
+        secure_zero_bytes(&mut trimmed);
+        return Err(MeshOnboardingError::InvalidInput("secret-not-utf8"));
+    }
+    CredentialLease::from_owned_secret(trimmed)
         .map_err(|_| MeshOnboardingError::InvalidInput("secret-contains-invalid-chars"))
 }
 
@@ -816,13 +823,6 @@ pub fn prompt_windows_os_secret(
     };
     secure_zero_bytes(&mut in_buf);
 
-    if rc == ERROR_CANCELLED {
-        return Err(MeshOnboardingError::Cancelled);
-    }
-    if rc != ERROR_SUCCESS || out_buf.is_null() || out_size == 0 {
-        return Err(MeshOnboardingError::Io("windows-credui-failed"));
-    }
-
     struct OutAuthGuard {
         ptr: *mut c_void,
         len: usize,
@@ -831,17 +831,27 @@ pub fn prompt_windows_os_secret(
         fn drop(&mut self) {
             if !self.ptr.is_null() {
                 unsafe {
-                    let slice = std::slice::from_raw_parts_mut(self.ptr.cast::<u8>(), self.len);
-                    secure_zero_bytes(slice);
+                    if self.len > 0 {
+                        let slice = std::slice::from_raw_parts_mut(self.ptr.cast::<u8>(), self.len);
+                        secure_zero_bytes(slice);
+                    }
                     CoTaskMemFree(self.ptr);
                 }
             }
         }
     }
+    // Bind OutAuthGuard immediately so any non-null Win32 output buffer is always scrubbed & freed.
     let _out_guard = OutAuthGuard {
         ptr: out_buf,
         len: out_size as usize,
     };
+
+    if rc == ERROR_CANCELLED {
+        return Err(MeshOnboardingError::Cancelled);
+    }
+    if rc != ERROR_SUCCESS || out_buf.is_null() || out_size == 0 {
+        return Err(MeshOnboardingError::Io("windows-credui-failed"));
+    }
 
     let mut user_len: u32 = 0;
     let mut domain_len: u32 = 0;
@@ -867,7 +877,7 @@ pub fn prompt_windows_os_secret(
             ));
         }
     }
-    if pw_len <= 1 || pw_len > 1024 {
+    if pw_len <= 1 || pw_len > 1024 || user_len > 2048 || domain_len > 2048 {
         return Err(MeshOnboardingError::InvalidInput(
             "secret-empty-or-too-long",
         ));
@@ -876,6 +886,8 @@ pub fn prompt_windows_os_secret(
     let mut u_buf = vec![0u16; user_len.max(1) as usize];
     let mut d_buf = vec![0u16; domain_len.max(1) as usize];
     let mut p_buf = vec![0u16; pw_len as usize];
+    user_len = u_buf.len() as u32;
+    domain_len = d_buf.len() as u32;
     let unpack_ok = unsafe {
         CredUnPackAuthenticationBufferW(
             0,
@@ -895,13 +907,14 @@ pub fn prompt_windows_os_secret(
         let nul_pos = p_buf.iter().position(|&c| c == 0).unwrap_or(p_buf.len());
         match String::from_utf16(&p_buf[..nul_pos]) {
             Ok(raw) => {
-                let trimmed = raw.trim().to_owned();
+                let mut trimmed_bytes = raw.trim().as_bytes().to_vec();
                 let mut raw_bytes = raw.into_bytes();
                 secure_zero_bytes(&mut raw_bytes);
-                if trimmed.is_empty() {
+                if trimmed_bytes.is_empty() {
+                    secure_zero_bytes(&mut trimmed_bytes);
                     Err(MeshOnboardingError::Cancelled)
                 } else {
-                    CredentialLease::from_secret(trimmed).map_err(|_| {
+                    CredentialLease::from_owned_secret(trimmed_bytes).map_err(|_| {
                         MeshOnboardingError::InvalidInput("secret-contains-invalid-chars")
                     })
                 }
@@ -910,13 +923,15 @@ pub fn prompt_windows_os_secret(
         }
     };
 
-    // Explicitly scrub unpacked wide buffers before returning.
-    unsafe {
-        let p_bytes = std::slice::from_raw_parts_mut(
-            p_buf.as_mut_ptr().cast::<u8>(),
-            mem::size_of_val(p_buf.as_slice()),
-        );
-        secure_zero_bytes(p_bytes);
+    // Explicitly scrub ALL unpacked wide buffers (password, username, domain) before returning.
+    for wide_buf in [&mut p_buf, &mut u_buf, &mut d_buf] {
+        unsafe {
+            let bytes = std::slice::from_raw_parts_mut(
+                wide_buf.as_mut_ptr().cast::<u8>(),
+                mem::size_of_val(wide_buf.as_slice()),
+            );
+            secure_zero_bytes(bytes);
+        }
     }
     res
 }
@@ -934,6 +949,8 @@ mod tests {
         );
         assert!(validate_owned_mesh_credential_key("runnermesh-github-pat").is_err());
         assert!(validate_owned_mesh_credential_key("runnermesh-mesh-").is_err());
+        assert!(validate_owned_mesh_credential_key(" runnermesh-mesh-viewer").is_err());
+        assert!(validate_owned_mesh_credential_key("runnermesh-mesh-viewer\n").is_err());
         assert!(validate_owned_mesh_credential_key(&format!("rmv_{}", "a".repeat(64))).is_err());
     }
 
