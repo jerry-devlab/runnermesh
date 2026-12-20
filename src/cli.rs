@@ -10,15 +10,48 @@ use crate::{
 /// [`AgentCommand`] instead of owning operational state.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CliCommand {
-    Status { json: bool, diagnostic: bool },
-    Doctor { json: bool, diagnostic: bool },
-    Mode { mode: UserMode },
-    Zen { zen: ZenOverride },
+    Status {
+        json: bool,
+        diagnostic: bool,
+    },
+    Doctor {
+        json: bool,
+        diagnostic: bool,
+    },
+    Mode {
+        mode: UserMode,
+    },
+    Zen {
+        zen: ZenOverride,
+    },
     ProbeList,
-    ProbeEnabled { probe_id: ProbeId, enabled: bool },
+    ProbeEnabled {
+        probe_id: ProbeId,
+        enabled: bool,
+    },
     RunnerStatus,
     Version,
-    Runners { command: AgentCommand, json: bool },
+    Runners {
+        command: AgentCommand,
+        json: bool,
+    },
+    Mesh {
+        subcommand: MeshCliSubcommand,
+        hub_url: String,
+        credential_key: Option<String>,
+        allow_insecure_loopback: bool,
+        json: bool,
+    },
+}
+
+/// Explicit read-only Mesh Hub observation subcommands (v0.4-A).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum MeshCliSubcommand {
+    Health,
+    Version,
+    Nodes { limit: usize, offset: usize },
+    NodeDetail { node_id: String },
+    NodeHistory { node_id: String, limit: usize },
 }
 
 /// Parses arguments after the executable name into the stable G05 command set.
@@ -99,8 +132,92 @@ pub fn parse_cli(arguments: &[String]) -> Result<CliCommand, CliError> {
         }
         [command] if command == "version" => Ok(CliCommand::Version),
         args if args.first().map(String::as_str) == Some("runners") => parse_runners_cli(args),
+        args if args.first().map(String::as_str) == Some("mesh") => parse_mesh_cli(args),
         _ => Err(CliError::Usage),
     }
+}
+
+fn parse_mesh_cli(arguments: &[String]) -> Result<CliCommand, CliError> {
+    let mut json = false;
+    let mut allow_insecure_loopback = false;
+    let mut hub_url: Option<String> = None;
+    let mut credential_key: Option<String> = None;
+    let mut limit: usize = 100;
+    let mut offset: usize = 0;
+    let mut positional: Vec<&str> = Vec::new();
+
+    let mut i = 1;
+    while i < arguments.len() {
+        match arguments[i].as_str() {
+            "--json" => {
+                json = true;
+                i += 1;
+            }
+            "--allow-insecure-loopback" => {
+                allow_insecure_loopback = true;
+                i += 1;
+            }
+            "--hub-url" => {
+                hub_url = Some(arguments.get(i + 1).ok_or(CliError::Usage)?.clone());
+                i += 2;
+            }
+            "--credential-key" => {
+                let key = arguments.get(i + 1).ok_or(CliError::Usage)?.clone();
+                if crate::looks_like_secret_token(&key)
+                    || runnermesh_protocol::looks_like_secret(&key)
+                {
+                    return Err(CliError::Usage);
+                }
+                credential_key = Some(key);
+                i += 2;
+            }
+            "--limit" => {
+                limit = arguments
+                    .get(i + 1)
+                    .ok_or(CliError::Usage)?
+                    .parse::<usize>()
+                    .map_err(|_| CliError::Usage)?;
+                i += 2;
+            }
+            "--offset" => {
+                offset = arguments
+                    .get(i + 1)
+                    .ok_or(CliError::Usage)?
+                    .parse::<usize>()
+                    .map_err(|_| CliError::Usage)?;
+                i += 2;
+            }
+            // Reject any plaintext --token flag so secrets never appear in process argv.
+            "--token" => return Err(CliError::Usage),
+            val if !val.starts_with("--") => {
+                positional.push(val);
+                i += 1;
+            }
+            _ => return Err(CliError::Usage),
+        }
+    }
+
+    let hub_url = hub_url.ok_or(CliError::Usage)?;
+    let subcommand = match positional.as_slice() {
+        ["health"] => MeshCliSubcommand::Health,
+        ["version"] => MeshCliSubcommand::Version,
+        ["nodes"] => MeshCliSubcommand::Nodes { limit, offset },
+        ["node", node_id] | ["nodes", "detail", node_id] => MeshCliSubcommand::NodeDetail {
+            node_id: (*node_id).to_owned(),
+        },
+        ["history", node_id] | ["nodes", "history", node_id] => MeshCliSubcommand::NodeHistory {
+            node_id: (*node_id).to_owned(),
+            limit,
+        },
+        _ => return Err(CliError::Usage),
+    };
+    Ok(CliCommand::Mesh {
+        subcommand,
+        hub_url,
+        credential_key,
+        allow_insecure_loopback,
+        json,
+    })
 }
 
 fn parse_runners_cli(arguments: &[String]) -> Result<CliCommand, CliError> {
@@ -317,6 +434,170 @@ pub fn execute_cli(
                 Ok(render_runners_text(&report))
             }
         }
+        CliCommand::Mesh {
+            subcommand,
+            hub_url,
+            credential_key,
+            allow_insecure_loopback,
+            json,
+        } => execute_mesh_cli(
+            subcommand,
+            &hub_url,
+            credential_key.as_deref(),
+            allow_insecure_loopback,
+            json,
+        ),
+    }
+}
+
+fn resolve_mesh_cli_viewer_token(
+    credential_key: Option<&str>,
+) -> Result<crate::CredentialLease, CliError> {
+    if let Some(key) = credential_key {
+        #[cfg(windows)]
+        {
+            use crate::MeshTokenSource;
+            return crate::WindowsMeshTokenSource
+                .resolve_token(key)
+                .map_err(CliError::Mesh);
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = key;
+            return Err(CliError::Mesh(
+                crate::MeshClientError::CredentialUnavailable("mesh-credential-store-unavailable"),
+            ));
+        }
+    }
+    if let Ok(env_tok) = std::env::var("RUNNERMESH_MESH_VIEWER_TOKEN") {
+        let trimmed = env_tok.trim();
+        if !trimmed.is_empty() {
+            return crate::CredentialLease::from_secret(trimmed.as_bytes()).map_err(|_| {
+                CliError::Mesh(crate::MeshClientError::CredentialUnavailable(
+                    "mesh-credential-invalid",
+                ))
+            });
+        }
+    }
+    Err(CliError::Mesh(
+        crate::MeshClientError::CredentialUnavailable("mesh-viewer-credential-required"),
+    ))
+}
+
+fn execute_mesh_cli(
+    subcommand: MeshCliSubcommand,
+    hub_url: &str,
+    credential_key: Option<&str>,
+    allow_insecure_loopback: bool,
+    json: bool,
+) -> Result<String, CliError> {
+    let client =
+        crate::MeshHttpClient::new(hub_url, allow_insecure_loopback).map_err(CliError::Mesh)?;
+    match subcommand {
+        MeshCliSubcommand::Health => {
+            let health = client.health().map_err(CliError::Mesh)?;
+            if json {
+                render_json(&health)
+            } else {
+                Ok(format!(
+                    "hub_status={} schema_v={}",
+                    health.status, health.schema_version
+                ))
+            }
+        }
+        MeshCliSubcommand::Version => {
+            let lease = resolve_mesh_cli_viewer_token(credential_key)?;
+            let version = client.version(&lease).map_err(CliError::Mesh)?;
+            if json {
+                render_json(&version)
+            } else {
+                Ok(format!(
+                    "hub_version={} commit={} protocol_v={}",
+                    version.version, version.commit, version.protocol_schema_version
+                ))
+            }
+        }
+        MeshCliSubcommand::Nodes { limit, offset } => {
+            let lease = resolve_mesh_cli_viewer_token(credential_key)?;
+            let list = client
+                .list_nodes(&lease, limit, offset)
+                .map_err(CliError::Mesh)?;
+            if json {
+                render_json(&list)
+            } else {
+                let mut lines = vec![format!(
+                    "nodes total={} online={} stale={} offline={} unknown={} fresh_idle_admitted={} fresh_busy={} fresh_unknown={}",
+                    list.summary.total_nodes,
+                    list.summary.online_nodes,
+                    list.summary.stale_nodes,
+                    list.summary.offline_nodes,
+                    list.summary.unknown_nodes,
+                    list.summary.fresh_admitted_idle_runners,
+                    list.summary.fresh_busy_runners,
+                    list.summary.fresh_unknown_runners
+                )];
+                for node in &list.nodes {
+                    lines.push(format!(
+                        "- {} alias={} presence={:?} age_s={:?} runners={}",
+                        node.node_id,
+                        node.display_alias.as_deref().unwrap_or("-"),
+                        node.presence,
+                        node.age_seconds,
+                        node.latest_snapshot
+                            .as_ref()
+                            .map(|s| s.runners.len())
+                            .unwrap_or(0)
+                    ));
+                }
+                Ok(lines.join("\n"))
+            }
+        }
+        MeshCliSubcommand::NodeDetail { node_id } => {
+            let lease = resolve_mesh_cli_viewer_token(credential_key)?;
+            let view = client.get_node(&lease, &node_id).map_err(CliError::Mesh)?;
+            if json {
+                render_json(&view)
+            } else {
+                Ok(format!(
+                    "node={} alias={} presence={:?} epoch={} seq={} age_s={:?}",
+                    view.node_id,
+                    view.display_alias.as_deref().unwrap_or("-"),
+                    view.presence,
+                    view.current_session_epoch,
+                    view.last_sequence,
+                    view.age_seconds
+                ))
+            }
+        }
+        MeshCliSubcommand::NodeHistory { node_id, limit } => {
+            let lease = resolve_mesh_cli_viewer_token(credential_key)?;
+            let hist = client
+                .get_node_history(&lease, &node_id, limit, None)
+                .map_err(CliError::Mesh)?;
+            if json {
+                render_json(&hist)
+            } else {
+                let mut lines = vec![format!(
+                    "node={} history_points={}",
+                    hist.node_id,
+                    hist.points.len()
+                )];
+                for pt in &hist.points {
+                    lines.push(format!(
+                        "- ts={} seq={} health={:?} mode={} activity={} allow={} busy={} admitted_idle={}",
+                        pt.received_at_unix_ms,
+                        pt.sequence,
+                        pt.health,
+                        pt.user_mode,
+                        pt.effective_activity,
+                        pt.allow_new_work,
+                        pt.runners_busy,
+                        pt.runners_admitted_idle
+                    ));
+                }
+                Ok(lines.join("\n"))
+            }
+        }
     }
 }
 
@@ -332,13 +613,14 @@ pub enum CliError {
     ResponseCorrelation { expected: u64, received: u64 },
     UnexpectedResponse(&'static str),
     Json(serde_json::Error),
+    Mesh(crate::MeshClientError),
 }
 
 impl fmt::Display for CliError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Usage => formatter.write_str(
-                "usage: status [--json] | doctor [--json] | mode <mode> | zen <on|off> | probe <list|enable|disable> | runner status | runners <list|discover|inspect|enroll|enable|disable|reconcile|forget|status> | version",
+                "usage: status [--json] | doctor [--json] | mode <mode> | zen <on|off> | probe <list|enable|disable> | runner status | runners <list|discover|inspect|enroll|enable|disable|reconcile|forget|status> | mesh <health|version|nodes|node|history> --hub-url <url> [--credential-key <key>] [--json] | version",
             ),
             Self::InvalidMode(error) => write!(formatter, "invalid mode: {error}"),
             Self::InvalidProbeId(error) => write!(formatter, "invalid probe ID: {error}"),
@@ -349,6 +631,7 @@ impl fmt::Display for CliError {
             }
             Self::UnexpectedResponse(expected) => write!(formatter, "Agent returned {expected}"),
             Self::Json(error) => write!(formatter, "could not render JSON: {error}"),
+            Self::Mesh(error) => write!(formatter, "Mesh Hub request failed: {error}"),
         }
     }
 }
@@ -359,6 +642,7 @@ impl std::error::Error for CliError {
             Self::InvalidMode(error) => Some(error),
             Self::Transport(error) => Some(error),
             Self::Json(error) => Some(error),
+            Self::Mesh(error) => Some(error),
             Self::Usage
             | Self::InvalidProbeId(_)
             | Self::AgentRejected(_)
@@ -1027,6 +1311,8 @@ mod tests {
             auto_policy_status: crate::AutoPolicyStatus::default(),
             policy_history: Vec::new(),
             admission_sync_statuses: Vec::new(),
+            mesh_config: crate::MeshConnectorConfig::default(),
+            mesh_status: crate::MeshConnectorStatus::default(),
         }
     }
 

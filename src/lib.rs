@@ -18,6 +18,8 @@ mod hux_sandbox;
 mod installation;
 mod ipc;
 mod lrm_integration;
+mod mesh_client;
+mod mesh_connector;
 mod model;
 mod node_snapshot;
 mod observability;
@@ -89,7 +91,7 @@ pub use agent_runtime::{
     InstalledAgentRuntimeSession,
 };
 pub use async_admission::{
-    AdmissionSyncState, BackgroundAdmissionCoordinator, DesiredSelectorIntent,
+    scope_fingerprint, AdmissionSyncState, BackgroundAdmissionCoordinator, DesiredSelectorIntent,
     RunnerAdmissionSyncStatus,
 };
 pub use auto_policy::{
@@ -156,10 +158,19 @@ pub use lrm_integration::{
     run_lrm_synthetic_matrix, LrmOwnerPrepReceipt, LrmPrepDisposition, LrmSyntheticMatrixReport,
     LrmSyntheticMatrixRow, LRM_OWNER_PREP_SCHEMA_VERSION, LRM_SYNTHETIC_MATRIX_ID,
 };
+#[cfg(windows)]
+pub use mesh_client::WindowsMeshTokenSource;
+pub use mesh_client::{
+    MeshClientError, MeshHttpClient, MeshTokenSource, SyntheticMeshTokenSource,
+    DEFAULT_HUB_HTTP_TIMEOUT,
+};
+pub use mesh_connector::{
+    BackgroundMeshConnector, MeshConnectorConfig, MeshConnectorState, MeshConnectorStatus,
+};
 pub use model::{NodeState, ParseUserModeError, UserMode};
 pub use node_snapshot::{
-    NodeActivitySummary, NodeHostSummary, NodePolicySummary, NodeRunnerSummary, NodeSnapshot,
-    NODE_SNAPSHOT_SCHEMA_VERSION,
+    build_mesh_snapshot_upload, find_scoped_sync_status, NodeActivitySummary, NodeHostSummary,
+    NodePolicySummary, NodeRunnerSummary, NodeSnapshot, NODE_SNAPSHOT_SCHEMA_VERSION,
 };
 pub use observability::{
     detect_sleep_resume_jump, evaluate_app_rules, extract_executable_basename, validate_app_rules,
@@ -245,6 +256,7 @@ pub use runner_session_backend::{
     PreparedSessionAction, SessionBackendRefusal, SessionObservation, SessionPrepareOutcome,
     SyntheticUserSessionBackend,
 };
+pub use runnermesh_protocol;
 pub use runners_admission_config::{
     admission_binding_for_record, map_identity_probe_error, prove_credential_resolvable,
     prove_disable_withdrawal_complete, prove_local_control_evidence, validate_configure_admission,

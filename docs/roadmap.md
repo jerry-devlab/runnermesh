@@ -2,7 +2,7 @@
 
 > **Planning roadmap, not a claim that future features are implemented.** The Owner-approved [v0.3–v0.5 delivery plan](../goals/RM-V03-V05-DELIVERY-PLAN.md) and [next bounded activation + v0.4-A train](../goals/RM-V03-LIVE-AND-V04A-MESH-TRAIN-001.md) govern the next development sequence. The [execution ledger](../goals/RM-V0_1-EXECUTION-STATUS.md) preserves accepted evidence; the [historical portfolio plan](../goals/RM-END-TO-END-DELIVERY-PLAN.md) remains a reference for later versions and historical work.
 
-Planning update: **2026-12-20 (v0.3 candidate accepted; bounded live and first Mesh train)**. Historical dual-track development has ended: `feat/lrm-productization` (`0.2.0-rc.5` baseline) has been consolidated onto `main` as the single product track. Standalone `v0.1.0` release publication is retired while preserving all v0.1 safety contracts (`runnermesh-admit`, two-phase withdrawal, non-destructive Worker handling, immutable versioned installs) and historical H1 qualification evidence. The detailed multi-runner design is [ADR 0005](adr/0005-local-multi-runner-lifecycle.md).
+Planning update: **2026-12-20 (v0.4-A headless Mesh observation `0.4.0-rc.1` source candidate on `main`)**. Historical dual-track development has ended: `feat/lrm-productization` (`0.2.0-rc.5` baseline) has been consolidated onto `main` as the single product track. Standalone `v0.1.0` release publication is retired while preserving all v0.1 safety contracts (`runnermesh-admit`, two-phase withdrawal, non-destructive Worker handling, immutable versioned installs) and historical H1 qualification evidence. The detailed multi-runner design is [ADR 0005](adr/0005-local-multi-runner-lifecycle.md).
 
 ## Why these stages
 
@@ -62,19 +62,21 @@ Target `0.3.0-rc.1`; [executable Goal](../goals/RM-V03-INTELLIGENT-LOCAL-POLICY-
 - [x] Desktop Auto Policy page (CN/EN), dry-run simulation without live mutation, bounded redacted 100-event history, draft retention on rejection, and non-blocking revision-aware background GitHub admission coordinator keeping local IPC responsive during slow REST I/O.
 - [x] Typed sanitized local `NodeSnapshot` schema v1 DTO seam, regression/isolated proof, and exact-head verified `0.3.0-rc.1` candidate; zero Hub networking or live deployment under this source Goal.
 
-## v0.4 — First Mesh, pure headless Hub (planned)
+## v0.4 — First Mesh, pure headless Hub
 
-Accepted architecture: [ADR 0008](adr/0008-headless-mesh-monorepo.md).
+Accepted architecture: [ADR 0008](adr/0008-headless-mesh-monorepo.md) and [v0.4-A Protocol & Threat Model](mesh-v0.4a.md).
 Same repository, separate Node/Hub artifacts, shared portable protocol, a
 single GUI in existing Desktop (Local/Mesh views). No Web Console.
 
-### v0.4-A — Mesh observation (approved next source Goal)
+### v0.4-A — Mesh observation (`0.4.0-rc.1` source candidate on `main`)
 
-[Executable Goal](../goals/RM-V04A-MESH-OBSERVATION-001.md); fix/test potential scope ambiguity in current snapshot/GUI association (registration scope + Runner ID), then use stable opaque node/Runner identities and authenticated opt-in telemetry. No deployment or remote command execution.
+[Executable Goal](../goals/RM-V04A-MESH-OBSERVATION-001.md). **Status: Implemented & CI/synthetic-sandbox verified (`0.4.0-rc.1`); real Hub server deployment and live multi-device enrollment remain UNPROVEN pending separate Owner authorization.**
 
-- [ ] Headless Rust Hub + SQLite, HTTP API, independent node identity and authenticated opt-in Agent snapshot/presence, reconnect and history.
-- [ ] Read-only Desktop Mesh view and CLI, management-only client, stale/offline/unknown and actual capability semantics.
-- [ ] Linux Hub package, simulated independent nodes, compatibility/security and restore evidence. Agent independent of Hub.
+- [x] Fixed scoped `(scope_fingerprint, runner_id)` sync association in local `NodeSnapshot`/Desktop and introduced stable opaque `node_id` and node-scoped `rn-*` runner keys with strict privacy filtering.
+- [x] Standalone headless Rust/Axum + SQLite `runnermesh-hub` (`hub/`) and portable `crates/protocol/` with explicit single-node expiring `rmb_` bootstrap provisioning, separated hashed `rmn_`/`rmv_` credentials, monotonic `(session_epoch, sequence)` replay defense, Hub-clock presence (`Online`/`Stale`/`Offline`/`Unknown`), and bounded history retention.
+- [x] Opt-in non-blocking Agent outbound publisher (`mesh.enabled = false` default), strict TLS off-loopback, read-only Desktop Mesh view (working in management-only mode without a local Agent), and read-only `runnermesh mesh` CLI.
+- [x] Independent Linux x64 headless Hub package (`runnermesh-hub`, hardened `systemd` unit, example config, `doctor`, SQLite backup/restore & deployment-manager contract) alongside paired Windows Node `0.4.0-rc.1`, plus synthetic multi-node loopback E2E verification.
+- [ ] Real Hub server deployment and live multi-device enrollment (unproven; requires separate Owner deployment authorization).
 
 ### v0.4-B — Mesh remote management
 

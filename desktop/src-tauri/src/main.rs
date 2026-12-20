@@ -2,14 +2,15 @@
 
 use runnermesh::{
     AgentCommand, AgentResponse, AutoPolicyConfig, AutoPolicySimulationInput, InventorySource,
-    IpcClient, IpcEndpoint, IpcRequest, IpcResponseBody, ProbeId, ResourcePolicyConfig,
-    UiPreferences, UserMode, ZenOverride,
+    IpcClient, IpcEndpoint, IpcRequest, IpcResponseBody, MeshConnectorConfig, ProbeId,
+    ResourcePolicyConfig, UiPreferences, UserMode, ZenOverride,
 };
 use serde::Deserialize;
 use std::{path::PathBuf, time::Duration};
 use tauri::Manager;
 
 mod host_metrics;
+mod mesh;
 mod tray;
 /// WebView commands are intentionally narrower than the Agent IPC protocol.
 /// Owner authorization, service vouchers, and shell execution are absent.
@@ -95,6 +96,10 @@ enum DesktopAction {
         input: AutoPolicySimulationInput,
     },
     NodeSnapshot,
+    SetMeshConfig {
+        config: MeshConnectorConfig,
+    },
+    ResetMeshConfig,
     CheckUpdates,
     OpenConfig,
     OpenData,
@@ -224,6 +229,8 @@ impl DesktopAction {
                 AgentCommand::SimulateAutoPolicy { input }
             }
             DesktopAction::NodeSnapshot => AgentCommand::GetNodeSnapshot,
+            DesktopAction::SetMeshConfig { config } => AgentCommand::SetMeshConfig { config },
+            DesktopAction::ResetMeshConfig => AgentCommand::ResetMeshConfig,
             DesktopAction::CheckUpdates => AgentCommand::CheckForUpdates,
             DesktopAction::OpenConfig => AgentCommand::OpenConfig,
             DesktopAction::OpenData => AgentCommand::OpenDataDirectory,
@@ -233,9 +240,9 @@ impl DesktopAction {
     }
 }
 
-struct DesktopConnection {
+pub(crate) struct DesktopConnection {
     endpoint: Option<IpcEndpoint>,
-    sandbox: bool,
+    pub(crate) sandbox: bool,
     start_in_tray: bool,
     owns_tray: bool,
 }
@@ -496,7 +503,13 @@ fn main() {
             tray::take_navigation,
             tray::tray_bounds,
             tray::fit_tray,
-            tray::close_tray
+            tray::close_tray,
+            mesh::mesh_viewer_config,
+            mesh::save_mesh_viewer_config,
+            mesh::mesh_health,
+            mesh::mesh_nodes,
+            mesh::mesh_node_detail,
+            mesh::mesh_node_history
         ])
         .run(tauri::generate_context!())
         .expect("start RunnerMesh desktop");

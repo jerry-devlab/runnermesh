@@ -1,12 +1,14 @@
 [package]
 name = "runnermesh"
-version = "0.3.0-rc.1"
+version = "0.4.0-rc.1"
 edition = "2021"
 build = "build.rs"
 license = "MIT"
 description = "Human-first CI capacity orchestration for interactive developer workstations."
 
 [dependencies]
+getrandom = "0.3.3"
+runnermesh-protocol = { path = "crates/protocol" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 sha2 = "0.10.9"

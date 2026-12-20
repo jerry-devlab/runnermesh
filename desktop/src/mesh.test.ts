@@ -1,0 +1,82 @@
+import {
+  filterMeshNodes,
+  formatOptionalMetric,
+  looksLikeRawSecret,
+  validateHubUrl,
+  validatePublishConfig,
+  validateViewerConfig,
+} from './mesh'
+import type { MeshConnectorConfig, MeshNodeView } from './bridge'
+
+function assert(condition: unknown, message: string) {
+  if (!condition) throw new Error(message)
+}
+
+assert(looksLikeRawSecret('rmv_' + 'a'.repeat(64)) === true, 'raw rmv_ token must be rejected')
+assert(looksLikeRawSecret('ghp_secret') === true, 'raw ghp_ PAT must be rejected')
+assert(looksLikeRawSecret('runnermesh-hub-viewer') === false, 'opaque credential key allowed')
+
+assert(validateHubUrl('https://hub.internal.example:8443', false, 'en') === null, 'https hub url allowed')
+assert(validateHubUrl('http://hub.internal.example:8787', true, 'en')?.includes('HTTPS'), 'off-loopback http rejected')
+assert(validateHubUrl('http://127.0.0.1:8787', false, 'en') !== null, 'loopback http requires explicit opt-in')
+assert(validateHubUrl('http://127.0.0.1:8787', true, 'en') === null, 'loopback http allowed when opted in')
+assert(validateHubUrl('https://hub.example/?token=abc', false, 'en') !== null, 'query credentials rejected')
+
+assert(
+  validateViewerConfig({ hub_url: 'https://hub.example', credential_key: 'rmv_secret', allow_insecure_loopback: false }, 'en') !== null,
+  'viewer config rejects raw token',
+)
+assert(
+  validateViewerConfig({ hub_url: 'https://hub.example', credential_key: 'runnermesh-viewer', allow_insecure_loopback: false }, 'en') === null,
+  'valid viewer config passes',
+)
+
+const disabledPublish: MeshConnectorConfig = {
+  enabled: false,
+  hub_url: null,
+  node_id: null,
+  display_alias: null,
+  credential_key: null,
+  session_epoch: 0,
+  heartbeat_interval_secs: 15,
+  allow_insecure_loopback: false,
+}
+assert(validatePublishConfig(disabledPublish, 'en') === null, 'disabled default publish config valid')
+assert(
+  validatePublishConfig({ ...disabledPublish, enabled: true }, 'en') !== null,
+  'enabled publish config requires hub_url/node_id/credential_key/epoch',
+)
+
+assert(formatOptionalMetric(null, 'MiB', 'en') === 'Unavailable', 'null metric never fakes 0')
+assert(formatOptionalMetric(0, 'MiB', 'en') === '0 MiB', 'real zero renders as 0')
+
+const nodes: MeshNodeView[] = [
+  {
+    node_id: 'node-alpha-0001',
+    display_alias: 'Studio-A',
+    presence: 'ONLINE',
+    revoked: false,
+    registered_at_unix_ms: 1000,
+    current_session_epoch: 1,
+    last_sequence: 5,
+    received_at_unix_ms: 2000,
+    age_seconds: 3,
+    latest_snapshot: null,
+  },
+  {
+    node_id: 'node-beta-0002',
+    display_alias: 'Lab-B',
+    presence: 'STALE',
+    revoked: false,
+    registered_at_unix_ms: 1000,
+    current_session_epoch: 1,
+    last_sequence: 2,
+    received_at_unix_ms: 1500,
+    age_seconds: 60,
+    latest_snapshot: null,
+  },
+]
+assert(filterMeshNodes(nodes, 'ONLINE', '').length === 1, 'presence filter separates ONLINE from STALE')
+assert(filterMeshNodes(nodes, 'ALL', 'lab-b').length === 1, 'alias search matches case-insensitively')
+
+console.log('mesh helper tests passed')

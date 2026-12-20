@@ -1,4 +1,7 @@
 /target/
 /target-wsl/
+/crates/protocol/target/
+/crates/protocol/Cargo.lock
+/hub/target/
 __pycache__/
 *.py[cod]

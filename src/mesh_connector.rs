@@ -1,0 +1,509 @@
+//! Opt-in outbound background Mesh observation connector for RunnerMesh Agent (v0.4-A G03).
+//!
+//! Safety & concurrency invariants:
+//! - Default `enabled = false` for fresh installs and migrated `0.3.0-rc.1` / `0.2.0-rc.7` configs.
+//! - Zero inbound listening ports added on the node; strictly outbound HTTP(S) to Hub.
+//! - Runs on its own dedicated background thread strictly OUTSIDE `Mutex<AgentCore>` so Hub
+//!   latency or outage NEVER stalls local IPC, local admission, or Windows resource control.
+//! - Bounded 1-slot coalescing queue + monotonic `sequence` + exponential backoff with jitter.
+//! - Non-blocking `Drop` signals shutdown and detaches cleanly without blocking callers.
+//! - Stores only an opaque `credential_key` in `agent.json` — never a plaintext token.
+
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Condvar, Mutex,
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use runnermesh_protocol::{
+    looks_like_secret, validate_display_alias, validate_hub_endpoint_url, validate_node_id,
+    MeshNodeSnapshotUpload, DEFAULT_HEARTBEAT_INTERVAL_SECS, MAX_HEARTBEAT_INTERVAL_SECS,
+    MIN_HEARTBEAT_INTERVAL_SECS,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    looks_like_secret_token, MeshClientError, MeshHttpClient, MeshTokenSource, ReasonCode,
+};
+
+/// Persistent opt-in configuration for outbound Mesh observation (stored in `agent.json`).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MeshConnectorConfig {
+    /// Opt-in master switch (ALWAYS defaults to `false`).
+    pub enabled: bool,
+    /// Validated Hub base URL (`https://...` off-loopback; `http://127.0.0.1` only if `allow_insecure_loopback`).
+    #[serde(default)]
+    pub hub_url: Option<String>,
+    /// Stable random opaque node ID (`node-<32 hex>`), independent of hostname/session/Runner IDs.
+    #[serde(default)]
+    pub node_id: Option<String>,
+    /// Local-only opaque salt used to derive deterministic node-scoped `runner_key`s (never sent to Hub).
+    #[serde(default)]
+    pub node_salt: Option<String>,
+    /// Optional non-sensitive display alias (never populated from OS hostname automatically).
+    #[serde(default)]
+    pub display_alias: Option<String>,
+    /// Opaque OS Credential Manager target key name holding the `node-write` token (NEVER raw secret).
+    #[serde(default)]
+    pub credential_key: Option<String>,
+    /// Hub-issued monotonic session epoch bound to the active `node-write` token.
+    #[serde(default)]
+    pub session_epoch: u64,
+    /// Heartbeat publish interval in seconds (`5..=120`, default `15`).
+    #[serde(default = "default_heartbeat_secs")]
+    pub heartbeat_interval_secs: u64,
+    /// Explicit isolated loopback test opt-in for plain `http://127.0.0.1` / `localhost` / `[::1]`.
+    #[serde(default)]
+    pub allow_insecure_loopback: bool,
+}
+
+const fn default_heartbeat_secs() -> u64 {
+    DEFAULT_HEARTBEAT_INTERVAL_SECS
+}
+
+impl Default for MeshConnectorConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            hub_url: None,
+            node_id: None,
+            node_salt: None,
+            display_alias: None,
+            credential_key: None,
+            session_epoch: 0,
+            heartbeat_interval_secs: DEFAULT_HEARTBEAT_INTERVAL_SECS,
+            allow_insecure_loopback: false,
+        }
+    }
+}
+
+impl MeshConnectorConfig {
+    pub fn validate(&self) -> Result<(), ReasonCode> {
+        if !(MIN_HEARTBEAT_INTERVAL_SECS..=MAX_HEARTBEAT_INTERVAL_SECS)
+            .contains(&self.heartbeat_interval_secs)
+        {
+            return Err(static_reason("mesh-heartbeat-out-of-range"));
+        }
+        validate_display_alias(&self.display_alias).map_err(static_reason)?;
+        if let Some(id) = self.node_id.as_deref() {
+            validate_node_id(id).map_err(static_reason)?;
+        }
+        if let Some(key) = self.credential_key.as_deref() {
+            let trimmed = key.trim();
+            if trimmed.is_empty()
+                || trimmed.len() > 128
+                || looks_like_secret_token(trimmed)
+                || looks_like_secret(trimmed)
+            {
+                return Err(static_reason("mesh-credential-key-invalid"));
+            }
+        }
+        if let Some(url) = self.hub_url.as_deref() {
+            validate_hub_endpoint_url(url, self.allow_insecure_loopback).map_err(static_reason)?;
+        }
+        if self.enabled {
+            if self.hub_url.as_deref().is_none_or(|s| s.trim().is_empty()) {
+                return Err(static_reason("mesh-hub-url-required"));
+            }
+            if self.node_id.as_deref().is_none_or(|s| s.trim().is_empty()) {
+                return Err(static_reason("mesh-node-id-required"));
+            }
+            if self
+                .credential_key
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+            {
+                return Err(static_reason("mesh-credential-key-required"));
+            }
+            if self.session_epoch == 0 {
+                return Err(static_reason("mesh-session-epoch-required"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Generates a fresh stable random opaque `node_id` (`node-<32 hex>`) using OS CSPRNG.
+    pub fn generate_random_node_id() -> Result<String, ReasonCode> {
+        let mut bytes = [0u8; 16];
+        getrandom::fill(&mut bytes).map_err(|_| static_reason("mesh-entropy-unavailable"))?;
+        let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        Ok(format!("node-{hex}"))
+    }
+
+    /// Generates a fresh random local salt for deriving node-scoped opaque `runner_key`s.
+    pub fn generate_random_node_salt() -> Result<String, ReasonCode> {
+        let mut bytes = [0u8; 16];
+        getrandom::fill(&mut bytes).map_err(|_| static_reason("mesh-entropy-unavailable"))?;
+        Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+    }
+}
+
+/// Truthful connection state of the outbound Mesh connector exposed in `AgentSnapshot`.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum MeshConnectorState {
+    #[default]
+    Disabled,
+    Connecting,
+    Connected,
+    Disconnected,
+    AuthFailed,
+    SessionSuperseded,
+    ConfigInvalid,
+}
+
+/// Privacy-safe runtime status of the outbound Mesh connector (never exposes secrets).
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct MeshConnectorStatus {
+    pub enabled: bool,
+    pub state: MeshConnectorState,
+    pub node_id: Option<String>,
+    pub session_epoch: u64,
+    pub last_published_sequence: u64,
+    pub last_published_unix_ms: Option<u64>,
+    pub last_hub_received_unix_ms: Option<u64>,
+    pub consecutive_failures: u32,
+    pub reason_code: Option<ReasonCode>,
+}
+
+struct ConnectorShared {
+    pending_snapshot: Option<MeshNodeSnapshotUpload>,
+    last_published_semantic: Option<MeshNodeSnapshotUpload>,
+    force_send: bool,
+    status: MeshConnectorStatus,
+    next_sequence: u64,
+}
+
+fn normalized_semantic_snapshot(snapshot: &MeshNodeSnapshotUpload) -> MeshNodeSnapshotUpload {
+    let mut normalized = snapshot.clone();
+    normalized.sequence = 0;
+    normalized.observed_at_unix_ms = 0;
+    normalized
+}
+
+fn monotonic_initial_sequence(min_sequence: u64) -> u64 {
+    let wall_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(1);
+    wall_ms.max(min_sequence).max(1).min(i64::MAX as u64)
+}
+
+/// Non-blocking, bounded-coalescing background publisher for v0.4-A Mesh observation.
+pub struct BackgroundMeshConnector {
+    shared: Arc<(Mutex<ConnectorShared>, Condvar)>,
+    shutdown: Arc<AtomicBool>,
+    worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl BackgroundMeshConnector {
+    /// Spawns one background outbound publisher thread strictly outside `Mutex<AgentCore>`.
+    pub fn spawn(
+        config: MeshConnectorConfig,
+        token_source: Arc<dyn MeshTokenSource>,
+    ) -> Result<Self, ReasonCode> {
+        Self::spawn_with_initial_sequence(config, token_source, 1)
+    }
+
+    /// Spawns one background outbound publisher thread seeded with a monotonic sequence floor
+    /// so Agent restarts and live `SetMeshConfig` edits never replay prior sequence numbers.
+    pub fn spawn_with_initial_sequence(
+        config: MeshConnectorConfig,
+        token_source: Arc<dyn MeshTokenSource>,
+        min_sequence: u64,
+    ) -> Result<Self, ReasonCode> {
+        config.validate()?;
+        if !config.enabled {
+            return Err(static_reason("mesh-connector-disabled"));
+        }
+        let hub_url = config
+            .hub_url
+            .clone()
+            .ok_or_else(|| static_reason("mesh-hub-url-required"))?;
+        let client = MeshHttpClient::new(&hub_url, config.allow_insecure_loopback)
+            .map_err(|_| static_reason("mesh-hub-url-invalid"))?;
+
+        let initial_sequence = monotonic_initial_sequence(min_sequence);
+        let initial_status = MeshConnectorStatus {
+            enabled: true,
+            state: MeshConnectorState::Connecting,
+            node_id: config.node_id.clone(),
+            session_epoch: config.session_epoch,
+            last_published_sequence: 0,
+            last_published_unix_ms: None,
+            last_hub_received_unix_ms: None,
+            consecutive_failures: 0,
+            reason_code: Some(static_reason("mesh-connector-starting")),
+        };
+        let shared = Arc::new((
+            Mutex::new(ConnectorShared {
+                pending_snapshot: None,
+                last_published_semantic: None,
+                force_send: false,
+                status: initial_status,
+                next_sequence: initial_sequence,
+            }),
+            Condvar::new(),
+        ));
+        let shutdown = Arc::new(AtomicBool::new(false));
+
+        let w_shared = Arc::clone(&shared);
+        let w_shutdown = Arc::clone(&shutdown);
+        let cred_key = config.credential_key.clone().unwrap_or_default();
+        let heartbeat = Duration::from_secs(config.heartbeat_interval_secs);
+
+        let handle = thread::Builder::new()
+            .name("runnermesh-mesh-publisher".to_owned())
+            .spawn(move || {
+                publisher_loop(
+                    client,
+                    token_source,
+                    cred_key,
+                    heartbeat,
+                    w_shared,
+                    w_shutdown,
+                );
+            })
+            .map_err(|_| static_reason("mesh-publisher-spawn-failed"))?;
+
+        Ok(Self {
+            shared,
+            shutdown,
+            worker: Mutex::new(Some(handle)),
+        })
+    }
+
+    /// Coalesces the latest sanitized node snapshot into the 1-slot buffer (non-blocking, <1ms).
+    /// Only wakes immediate publishing when `urgent` is true or semantic node/policy/runner state
+    /// changed since the last published upload; steady-state ticks honor `heartbeat_interval_secs`.
+    pub fn submit_snapshot(&self, mut snapshot: MeshNodeSnapshotUpload, urgent: bool) {
+        let (lock, cv) = &*self.shared;
+        let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        let semantic_changed = guard
+            .last_published_semantic
+            .as_ref()
+            .map(|prev| prev != &normalized_semantic_snapshot(&snapshot))
+            .unwrap_or(true);
+        snapshot.sequence = guard.next_sequence;
+        guard.pending_snapshot = Some(snapshot);
+        if urgent || semantic_changed {
+            guard.force_send = true;
+            cv.notify_one();
+        }
+    }
+
+    /// Returns a safe monotonic sequence floor to seed a replacement connector after live reconfigure.
+    pub fn next_sequence_floor(&self) -> u64 {
+        let guard = self.shared.0.lock().unwrap_or_else(|p| p.into_inner());
+        guard
+            .next_sequence
+            .max(guard.status.last_published_sequence.saturating_add(1))
+            .min(i64::MAX as u64)
+    }
+
+    /// Triggers an immediate publish attempt on the latest buffered snapshot (non-blocking).
+    pub fn notify_publish(&self) {
+        let (lock, cv) = &*self.shared;
+        let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        guard.force_send = true;
+        drop(guard);
+        cv.notify_one();
+    }
+
+    /// Returns current truthful status without blocking on network I/O.
+    pub fn status(&self) -> MeshConnectorStatus {
+        let guard = self.shared.0.lock().unwrap_or_else(|p| p.into_inner());
+        guard.status.clone()
+    }
+}
+
+impl Drop for BackgroundMeshConnector {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        self.shared.1.notify_all();
+        // Detach rather than blocking synchronously in join() so slow network I/O never stalls AgentCore/IPC.
+        if let Ok(mut guard) = self.worker.lock() {
+            let _ = guard.take();
+        }
+    }
+}
+
+fn publisher_loop(
+    client: MeshHttpClient,
+    token_source: Arc<dyn MeshTokenSource>,
+    credential_key: String,
+    heartbeat: Duration,
+    shared: Arc<(Mutex<ConnectorShared>, Condvar)>,
+    shutdown: Arc<AtomicBool>,
+) {
+    let mut next_attempt_at = Instant::now();
+    let mut backoff_secs: u64 = 2;
+
+    while !shutdown.load(Ordering::Acquire) {
+        let candidate = {
+            let (lock, cv) = &*shared;
+            let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+            loop {
+                if shutdown.load(Ordering::Acquire) {
+                    return;
+                }
+                let now = Instant::now();
+                let due = now >= next_attempt_at;
+                let has_snap = guard.pending_snapshot.is_some();
+                if has_snap && (due || (guard.force_send && guard.status.consecutive_failures == 0))
+                {
+                    guard.force_send = false;
+                    let mut snap = guard.pending_snapshot.clone().unwrap();
+                    snap.sequence = guard.next_sequence;
+                    break snap;
+                }
+                let wait = if has_snap && next_attempt_at > now {
+                    (next_attempt_at - now).min(Duration::from_secs(1))
+                } else {
+                    Duration::from_millis(250)
+                };
+                let (g, _) = cv
+                    .wait_timeout(guard, wait)
+                    .unwrap_or_else(|p| p.into_inner());
+                guard = g;
+            }
+        };
+
+        if shutdown.load(Ordering::Acquire) {
+            return;
+        }
+
+        let publish_result = match token_source.resolve_token(&credential_key) {
+            Ok(lease) => client.publish_snapshot(&lease, &candidate),
+            Err(err) => Err(err),
+        };
+
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+
+        let (lock, _) = &*shared;
+        let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        match publish_result {
+            Ok(accepted) => {
+                guard.next_sequence = accepted.sequence.saturating_add(1).min(i64::MAX as u64);
+                guard.last_published_semantic = Some(normalized_semantic_snapshot(&candidate));
+                guard.status.state = MeshConnectorState::Connected;
+                guard.status.last_published_sequence = accepted.sequence;
+                guard.status.last_published_unix_ms = Some(now_unix);
+                guard.status.last_hub_received_unix_ms = Some(accepted.received_at_unix_ms);
+                guard.status.consecutive_failures = 0;
+                guard.status.reason_code = Some(static_reason("mesh-snapshot-published"));
+                backoff_secs = 2;
+                next_attempt_at = Instant::now() + heartbeat;
+            }
+            Err(MeshClientError::HttpStatus {
+                status: 401 | 403, ..
+            }) => {
+                guard.status.state = MeshConnectorState::AuthFailed;
+                guard.status.consecutive_failures =
+                    guard.status.consecutive_failures.saturating_add(1);
+                guard.status.reason_code = Some(static_reason("mesh-auth-rejected"));
+                let jitter_ms = (now_unix % 750) + 100;
+                next_attempt_at = Instant::now()
+                    + Duration::from_secs(backoff_secs.max(15))
+                    + Duration::from_millis(jitter_ms);
+                backoff_secs = (backoff_secs * 2).min(60);
+            }
+            Err(MeshClientError::HttpStatus {
+                status: 409,
+                ref code,
+            }) => {
+                if code == "hub-sequence-replay-or-stale" {
+                    // Recover monotonically after a clock step or rapid restart without wedging.
+                    guard.next_sequence = guard
+                        .next_sequence
+                        .max(now_unix)
+                        .saturating_add(1_000)
+                        .min(i64::MAX as u64);
+                    guard.status.state = MeshConnectorState::Disconnected;
+                    guard.status.consecutive_failures =
+                        guard.status.consecutive_failures.saturating_add(1);
+                    guard.status.reason_code = Some(static_reason("mesh-sequence-resyncing"));
+                    next_attempt_at = Instant::now() + Duration::from_secs(backoff_secs);
+                    backoff_secs = (backoff_secs * 2).min(30);
+                } else {
+                    guard.status.state = MeshConnectorState::SessionSuperseded;
+                    guard.status.consecutive_failures =
+                        guard.status.consecutive_failures.saturating_add(1);
+                    guard.status.reason_code = Some(static_reason("mesh-session-superseded"));
+                    next_attempt_at = Instant::now() + Duration::from_secs(60);
+                }
+            }
+            Err(MeshClientError::CredentialUnavailable(_)) => {
+                guard.status.state = MeshConnectorState::AuthFailed;
+                guard.status.consecutive_failures =
+                    guard.status.consecutive_failures.saturating_add(1);
+                guard.status.reason_code = Some(static_reason("mesh-credential-unavailable"));
+                next_attempt_at = Instant::now() + Duration::from_secs(30);
+            }
+            Err(_) => {
+                guard.status.state = MeshConnectorState::Disconnected;
+                guard.status.consecutive_failures =
+                    guard.status.consecutive_failures.saturating_add(1);
+                guard.status.reason_code = Some(static_reason("mesh-hub-unreachable"));
+                let jitter_ms = (now_unix % 500) + 50;
+                next_attempt_at = Instant::now()
+                    + Duration::from_secs(backoff_secs)
+                    + Duration::from_millis(jitter_ms);
+                backoff_secs = (backoff_secs * 2).min(60);
+            }
+        }
+    }
+}
+
+fn static_reason(code: &'static str) -> ReasonCode {
+    ReasonCode::new(code).expect("static mesh reason code must be valid")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_mesh_config_is_disabled_and_validates_tls_and_secret_hygiene() {
+        let def = MeshConnectorConfig::default();
+        assert!(!def.enabled);
+        assert!(!def.allow_insecure_loopback);
+        assert!(def.validate().is_ok());
+
+        // Off-loopback http:// MUST be rejected even if allow_insecure_loopback is true.
+        let bad_tls = MeshConnectorConfig {
+            enabled: true,
+            hub_url: Some("http://hub.internal.example:8787".to_owned()),
+            node_id: Some("node-1234abcd5678ef90".to_owned()),
+            credential_key: Some("runnermesh-mesh-node".to_owned()),
+            session_epoch: 1,
+            allow_insecure_loopback: true,
+            ..MeshConnectorConfig::default()
+        };
+        assert_eq!(
+            bad_tls.validate().unwrap_err().as_str(),
+            "mesh-hub-tls-required"
+        );
+
+        // Raw secret in credential_key MUST be rejected.
+        let raw_tok = MeshConnectorConfig {
+            enabled: true,
+            hub_url: Some("https://hub.internal.example:8443".to_owned()),
+            node_id: Some("node-1234abcd5678ef90".to_owned()),
+            credential_key: Some(format!("rmn_{}", "a".repeat(64))),
+            session_epoch: 1,
+            ..MeshConnectorConfig::default()
+        };
+        assert_eq!(
+            raw_tok.validate().unwrap_err().as_str(),
+            "mesh-credential-key-invalid"
+        );
+    }
+}
