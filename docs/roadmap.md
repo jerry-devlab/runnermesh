@@ -1,8 +1,8 @@
 # RunnerMesh product roadmap — v0.1 through v1.0
 
-> **Planning roadmap, not a claim that future features are implemented.** The Owner-approved [v0.3–v0.5 delivery plan](../goals/RM-V03-V05-DELIVERY-PLAN.md) and [next v0.3 Goal](../goals/RM-V03-INTELLIGENT-LOCAL-POLICY-001.md) govern the next source-development sequence. The [execution ledger](../goals/RM-V0_1-EXECUTION-STATUS.md) preserves accepted evidence; the [historical portfolio plan](../goals/RM-END-TO-END-DELIVERY-PLAN.md) remains a reference for later versions and historical work.
+> **Planning roadmap, not a claim that future features are implemented.** The Owner-approved [v0.3–v0.5 delivery plan](../goals/RM-V03-V05-DELIVERY-PLAN.md) and [next bounded activation + v0.4-A train](../goals/RM-V03-LIVE-AND-V04A-MESH-TRAIN-001.md) govern the next development sequence. The [execution ledger](../goals/RM-V0_1-EXECUTION-STATUS.md) preserves accepted evidence; the [historical portfolio plan](../goals/RM-END-TO-END-DELIVERY-PLAN.md) remains a reference for later versions and historical work.
 
-Planning update: **2026-12-19 (rc.7 closeout and intelligent-node / headless Mesh roadmap)**. Historical dual-track development has ended: `feat/lrm-productization` (`0.2.0-rc.5` baseline) has been consolidated onto `main` as the single product track. Standalone `v0.1.0` release publication is retired while preserving all v0.1 safety contracts (`runnermesh-admit`, two-phase withdrawal, non-destructive Worker handling, immutable versioned installs) and historical H1 qualification evidence. The detailed multi-runner design is [ADR 0005](adr/0005-local-multi-runner-lifecycle.md).
+Planning update: **2026-12-20 (v0.3 candidate accepted; bounded live and first Mesh train)**. Historical dual-track development has ended: `feat/lrm-productization` (`0.2.0-rc.5` baseline) has been consolidated onto `main` as the single product track. Standalone `v0.1.0` release publication is retired while preserving all v0.1 safety contracts (`runnermesh-admit`, two-phase withdrawal, non-destructive Worker handling, immutable versioned installs) and historical H1 qualification evidence. The detailed multi-runner design is [ADR 0005](adr/0005-local-multi-runner-lifecycle.md).
 
 ## Why these stages
 
@@ -54,7 +54,7 @@ See [ADR 0007](adr/0007-windows-native-resource-control.md) and [resource-policy
 
 ## v0.3 — Intelligent local policy (`0.3.0-rc.1` source candidate on `main`)
 
-Target `0.3.0-rc.1`; [executable Goal](../goals/RM-V03-INTELLIGENT-LOCAL-POLICY-001.md). **Status: P0 implemented & CI/isolated-tested; P1 pressure/GPU deferred; live workstation activation/dogfood pending separate Owner gate.**
+Target `0.3.0-rc.1`; [executable Goal](../goals/RM-V03-INTELLIGENT-LOCAL-POLICY-001.md). **Status: P0 implemented & CI/isolated-tested; P1 pressure/GPU deferred; live workstation activation/dogfood remains unproven; one bounded [Owner-authorized activation decision](../goals/RM-V03-LIVE-ACTIVATION-001.md), safe deferral permitted.**
 
 - [x] Normalize foreground same-user basename, user activity/idle with wrap safety, Steam `RunningAppID` / exact non-Steam custom app rules, AC/battery power, session lock/resume freshness, and explicit uncertainty (`Unknown`/`Unavailable`/`Stale`/`Disabled`). P1 attribution-aware CPU/memory pressure and read-only GPU observation explicitly deferred (`pressure-probe-deferred-p1`).
 - [x] Deterministic stateful `IntelligentAutoEngine` with fast protection debounce, verified sustained idle admission, game-exit cooldown, resume re-verify window, and explicit HardSafety > Zen > manual > Auto precedence.
@@ -68,7 +68,9 @@ Accepted architecture: [ADR 0008](adr/0008-headless-mesh-monorepo.md).
 Same repository, separate Node/Hub artifacts, shared portable protocol, a
 single GUI in existing Desktop (Local/Mesh views). No Web Console.
 
-### v0.4-A — Mesh observation
+### v0.4-A — Mesh observation (approved next source Goal)
+
+[Executable Goal](../goals/RM-V04A-MESH-OBSERVATION-001.md); fix/test potential scope ambiguity in current snapshot/GUI association (registration scope + Runner ID), then use stable opaque node/Runner identities and authenticated opt-in telemetry. No deployment or remote command execution.
 
 - [ ] Headless Rust Hub + SQLite, HTTP API, independent node identity and authenticated opt-in Agent snapshot/presence, reconnect and history.
 - [ ] Read-only Desktop Mesh view and CLI, management-only client, stale/offline/unknown and actual capability semantics.

@@ -1,6 +1,6 @@
 # RM-V03-INTELLIGENT-LOCAL-POLICY-001
 
-Status: **Owner-approved source-development Goal; NEXT, not executed**
+Status: **Source and isolated candidate acceptance complete** (PR #84, `main` `8548ea262a0f495987928ed24a2b149f20c56057`, PR CI 50516475774, main CI 50517446776; hosted artifact 17322046960). P1 pressure/GPU deferred, v0.3 live activation/dogfood unproven. The historical checklist below retains its original execution contract, not a request to rerun it. Next: [bounded live activation and v0.4-A source train](RM-V03-LIVE-AND-V04A-MESH-TRAIN-001.md).
 
 ## Start and scope
 
