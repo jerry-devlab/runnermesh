@@ -128,6 +128,8 @@ export type AdmissionSyncState = 'UNKNOWN' | 'PENDING' | 'APPLIED' | 'FAILED' | 
 export type DesiredSelectorIntent = 'observe-only' | 'advertise' | 'withdraw'
 export type RunnerAdmissionSyncStatus = {
   runner_id: number
+  scope_fingerprint?: string | null
+  local_runner_key?: string | null
   desired_revision: number
   applied_revision: number
   desired_intent: DesiredSelectorIntent
@@ -136,6 +138,178 @@ export type RunnerAdmissionSyncStatus = {
   runner_busy: boolean | null
   last_observed_unix_ms: number
   reason_code: string | null
+}
+
+export type MeshConnectorConfig = {
+  enabled: boolean
+  hub_url: string | null
+  node_id: string | null
+  node_salt?: string | null
+  display_alias: string | null
+  credential_key: string | null
+  session_epoch: number
+  heartbeat_interval_secs: number
+  allow_insecure_loopback: boolean
+}
+
+export type MeshConnectorState =
+  | 'DISABLED'
+  | 'CONNECTING'
+  | 'CONNECTED'
+  | 'DISCONNECTED'
+  | 'AUTH_FAILED'
+  | 'SESSION_SUPERSEDED'
+  | 'CONFIG_INVALID'
+
+export type MeshConnectorStatus = {
+  enabled: boolean
+  state: MeshConnectorState
+  node_id: string | null
+  session_epoch: number
+  last_published_sequence: number
+  last_published_unix_ms: number | null
+  last_hub_received_unix_ms: number | null
+  consecutive_failures: number
+  reason_code: string | null
+}
+
+export type MeshViewerConfig = {
+  hub_url: string
+  credential_key: string
+  allow_insecure_loopback: boolean
+}
+
+export type MeshPresenceState = 'ONLINE' | 'STALE' | 'OFFLINE' | 'UNKNOWN'
+export type MeshHealthState = 'STARTING' | 'HEALTHY' | 'DEGRADED' | 'UNHEALTHY' | 'UNKNOWN'
+export type MeshRunnerReachability = 'LISTENING' | 'BUSY' | 'STOPPED' | 'UNAVAILABLE' | 'UNKNOWN'
+
+export type MeshRunnerSummary = {
+  runner_key: string
+  backend_kind: string
+  desired_enabled: boolean
+  managed_admission: boolean
+  reachability: MeshRunnerReachability
+  worker_busy: boolean | null
+  admission_sync_state: string
+  selector_present: boolean | null
+  resource_target_profile: string | null
+  resource_effective_state: string | null
+  effective_cpu_max_percent: number | null
+  memory_working_set_mib: number | null
+  reason_code: string | null
+}
+
+export type MeshNodeSnapshotUpload = {
+  schema_version: number
+  node_id: string
+  display_alias: string | null
+  session_epoch: number
+  sequence: number
+  agent_version: string
+  agent_commit: string
+  observed_at_unix_ms: number
+  health: MeshHealthState
+  health_reason_code: string | null
+  host: {
+    os: string
+    arch: string
+    logical_cpu_count: number
+    windows_build: number | null
+    cpu_utilization_percent: number | null
+    memory_total_mib: number | null
+    memory_available_mib: number | null
+  }
+  activity: {
+    engine_mode: string
+    effective_activity: string
+    power_context: string
+    battery_percent: number | null
+    session_context: string
+    evidence_fresh: boolean
+  }
+  policy: {
+    user_mode: string
+    zen: string
+    desired_node_state: string
+    achieved_node_state: string | null
+    allow_new_work: boolean
+    active_resource_profile: string
+    resource_control_enabled: boolean
+    reason_code: string
+  }
+  resource_capabilities: {
+    job_object_cpu_rate: string
+    process_priority: string
+    eco_qos: string
+    memory_monitoring: string
+    requires_elevation: boolean
+  }
+  runners: MeshRunnerSummary[]
+}
+
+export type FleetSummary = {
+  total_nodes: number
+  online_nodes: number
+  stale_nodes: number
+  offline_nodes: number
+  unknown_nodes: number
+  fresh_total_runners: number
+  fresh_admitted_idle_runners: number
+  fresh_busy_runners: number
+  fresh_unknown_runners: number
+  fresh_online_logical_cpus: number
+}
+
+export type MeshNodeView = {
+  node_id: string
+  display_alias: string | null
+  presence: MeshPresenceState
+  revoked: boolean
+  registered_at_unix_ms: number
+  current_session_epoch: number
+  last_sequence: number
+  received_at_unix_ms: number | null
+  age_seconds: number | null
+  latest_snapshot: MeshNodeSnapshotUpload | null
+}
+
+export type MeshNodesListResponse = {
+  schema_version: number
+  server_time_unix_ms: number
+  summary: FleetSummary
+  nodes: MeshNodeView[]
+  total: number
+  limit: number
+  offset: number
+}
+
+export type MeshHistoryPoint = {
+  received_at_unix_ms: number
+  session_epoch: number
+  sequence: number
+  health: MeshHealthState
+  user_mode: string
+  effective_activity: string
+  power_context: string
+  allow_new_work: boolean
+  active_resource_profile: string
+  resource_control_enabled: boolean
+  runners_total: number
+  runners_busy: number
+  runners_admitted_idle: number
+  runners_unknown: number
+}
+
+export type MeshNodeHistoryResponse = {
+  schema_version: number
+  node_id: string
+  server_time_unix_ms: number
+  points: MeshHistoryPoint[]
+}
+
+export type HubHealthResponse = {
+  status: string
+  schema_version: number
 }
 
 export type AutoPolicySimulationInput = {
@@ -232,6 +406,8 @@ export type Snapshot = {
   auto_policy_status?: AutoPolicyStatus
   policy_history?: PolicyDecisionEvent[]
   admission_sync_statuses?: RunnerAdmissionSyncStatus[]
+  mesh_config?: MeshConnectorConfig
+  mesh_status?: MeshConnectorStatus
 }
 
 export type ResourceSample = {
@@ -367,8 +543,9 @@ export type Action =
   | { action: 'set-resource-policy'; policy: ResourcePolicyConfig }
   | { action: 'reset-resource-policy' | 'reverify-resource-control' }
   | { action: 'set-auto-policy'; policy: AutoPolicyConfig }
-  | { action: 'reset-auto-policy' | 'node-snapshot' }
+  | { action: 'reset-auto-policy' | 'node-snapshot' | 'reset-mesh-config' }
   | { action: 'simulate-auto-policy'; input: AutoPolicySimulationInput }
+  | { action: 'set-mesh-config'; config: MeshConnectorConfig }
 
 export async function call<Key extends keyof Replies>(action: Action, expected: Key): Promise<Replies[Key]> {
   const reply = await invoke<Reply>('agent', { action })
@@ -403,3 +580,14 @@ export const closeTray = () => invoke<void>('close_tray')
 export const trayBounds = () => invoke<{ width: number; max_height: number }>('tray_bounds')
 export const fitTray = (height: number) => invoke<void>('fit_tray', { height })
 export const hostMetrics = () => invoke<HostMetrics | null>('host_metrics')
+
+export const meshViewerConfig = () => invoke<MeshViewerConfig>('mesh_viewer_config')
+export const saveMeshViewerConfig = (config: MeshViewerConfig) => invoke<MeshViewerConfig>('save_mesh_viewer_config', { config })
+export const meshHealth = (hubUrl: string, allowInsecureLoopback: boolean) =>
+  invoke<HubHealthResponse>('mesh_health', { hubUrl, allowInsecureLoopback })
+export const meshNodes = (hubUrl: string, credentialKey: string, allowInsecureLoopback: boolean, limit = 100, offset = 0) =>
+  invoke<MeshNodesListResponse>('mesh_nodes', { hubUrl, credentialKey, allowInsecureLoopback, limit, offset })
+export const meshNodeDetail = (hubUrl: string, credentialKey: string, allowInsecureLoopback: boolean, nodeId: string) =>
+  invoke<MeshNodeView>('mesh_node_detail', { hubUrl, credentialKey, allowInsecureLoopback, nodeId })
+export const meshNodeHistory = (hubUrl: string, credentialKey: string, allowInsecureLoopback: boolean, nodeId: string, limit = 100) =>
+  invoke<MeshNodeHistoryResponse>('mesh_node_history', { hubUrl, credentialKey, allowInsecureLoopback, nodeId, limit })

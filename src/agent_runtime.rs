@@ -2496,6 +2496,8 @@ mod tests {
             auto_policy_status: crate::AutoPolicyStatus::default(),
             policy_history: Vec::new(),
             admission_sync_statuses: Vec::new(),
+            mesh_config: crate::MeshConnectorConfig::default(),
+            mesh_status: crate::MeshConnectorStatus::default(),
         };
         assert!(is_exit_after_drain_ready(&make(
             AdmissionLifecycleState::Drained,

@@ -1,0 +1,22 @@
+[package]
+name = "runnermesh-hub"
+version = "0.4.0-rc.1"
+edition = "2021"
+build = "build.rs"
+license = "MIT"
+description = "Pure headless observation Hub for RunnerMesh v0.4-A (Rust/Axum + SQLite, zero Web UI)."
+
+[dependencies]
+axum = "0.8.4"
+getrandom = "0.3.3"
+runnermesh-protocol = { path = "../crates/protocol" }
+rusqlite = { version = "0.32.1", features = ["bundled"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.151"
+sha2 = "0.10.9"
+subtle = "2.6.1"
+tokio = { version = "1.45.1", features = ["macros", "net", "rt-multi-thread", "signal", "time"] }
+
+[dev-dependencies]
+tower = { version = "0.5.2", features = ["util"] }
+http-body-util = "0.1.3"

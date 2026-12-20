@@ -208,8 +208,15 @@
     }
   }
 
-  function runnerNameById(runnerId: number): string {
-    return records.find((item) => item.runner_id === runnerId)?.expected_runner_name ?? `Runner #${runnerId}`
+  function runnerNameForSync(item: { runner_id: number; local_runner_key?: string | null; scope_fingerprint?: string | null }): string {
+    if (item.local_runner_key) {
+      const exact = records.find((r) => r.local_runner_key === item.local_runner_key)
+      if (exact) return exact.expected_runner_name
+    }
+    const matching = records.filter((r) => r.runner_id === item.runner_id)
+    if (matching.length === 1) return matching[0].expected_runner_name
+    const suffix = item.scope_fingerprint ? ` · ${item.scope_fingerprint.slice(0, 8)}` : ''
+    return `Runner #${item.runner_id}${suffix}`
   }
 
   function formatTimestamp(ms: number): string {
@@ -301,10 +308,10 @@
       {#if syncStatuses.length}
         <h3 class="subsection-title">{isEn ? 'Background GitHub Admission Sync' : '后台 GitHub 准入标签同步状态'}</h3>
         <div class="policy-runner-list">
-          {#each syncStatuses as item (item.runner_id)}
+          {#each syncStatuses as item (`${item.local_runner_key ?? item.scope_fingerprint ?? 'unscoped'}-${item.runner_id}`)}
             <div class="policy-runner-item">
               <div class="policy-runner-head">
-                <strong>{runnerNameById(item.runner_id)}</strong>
+                <strong>{runnerNameForSync(item)}</strong>
                 <small>rev {item.applied_revision}/{item.desired_revision} · {item.desired_intent}</small>
                 <span class="status" data-state={item.sync_state}>{admissionSyncLabels[locale][item.sync_state]}</span>
               </div>

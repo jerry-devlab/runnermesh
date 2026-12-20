@@ -4,6 +4,7 @@
   import TitleBar from './TitleBar.svelte'
   import Overview from './Overview.svelte'
   import AutoPolicyPanel from './AutoPolicyPanel.svelte'
+  import MeshPanel from './MeshPanel.svelte'
   import ResourcePolicyPanel from './ResourcePolicyPanel.svelte'
   import { cachedInventory, call, hostMetrics, isSandbox, takeTrayNavigation, traySnapshot } from './bridge'
   import type { Action, Candidate, Doctor, FleetBucket, HostMetrics, Inventory, InventorySource, InventoryStatus, Locations, ResourceSample, Runner, Snapshot, TraySnapshot, UiPreferences } from './bridge'
@@ -12,6 +13,7 @@
 
   const pages = [
     { name: 'overview', label: '概览', icon: 'M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z' },
+    { name: 'mesh', label: '网格观测', icon: 'M12 4a2 2 0 1 0 0 4 2 2 0 0 0 0-4z M5 16a2 2 0 1 0 0 4 2 2 0 0 0 0-4z M19 16a2 2 0 1 0 0 4 2 2 0 0 0 0-4z M11 8l-5 8 M13 8l5 8 M7 18h10' },
     { name: 'runners', label: '本机 Runner', icon: 'M3 4h18v16H3z M3 9h18 M9 9v11' },
     { name: 'discover', label: '发现与接管', icon: 'M8 4H4v4m12-4h4v4M4 16v4h4m12-4v4h-4M7 12h10' },
     { name: 'auto-policy', label: '自动策略', icon: 'M12 3l2.2 4.5 5 .7-3.6 3.5.9 5-4.5-2.4-4.5 2.4.9-5-3.6-3.5 5-.7z' },
@@ -618,6 +620,9 @@
         health={snapshot ? format(snapshot.health) : undefined}
         onRunners={openRunners} onScan={openScan} onPolicy={() => go('policy')} onConnection={() => go('connection')}
         reasonText={(code) => observationReasons[code] ?? code}/>
+    {:else if page === 'mesh'}
+      <header class="heading"><div><h1>{snapshot?.effective_ui_preferences.locale === 'en-US' ? 'Mesh Observation' : '网格观测 (Mesh)'}</h1><p>{snapshot?.effective_ui_preferences.locale === 'en-US' ? 'Read-only fleet observation from a headless RunnerMesh Hub (works with or without a local Agent).' : '只读查看无头 RunnerMesh Hub 聚合的节点状态与有限历史（支持无本机 Agent 的纯管理模式）。'}</p></div></header>
+      <MeshPanel {snapshot} {connected} {busy} onRun={run} />
     {:else if page === 'auto-policy'}
       <header class="heading"><div><h1>{snapshot?.effective_ui_preferences.locale === 'en-US' ? 'Intelligent Auto Policy' : '智能自动策略'}</h1><p>{snapshot?.effective_ui_preferences.locale === 'en-US' ? 'Configure opt-in v0.3 Enhanced Auto rules, battery boundaries, app rules, and local dry-run simulation.' : '配置 v0.3 增强自动策略、空闲/冷却防抖、电池保护、非 Steam 应用规则与本地模拟。'}</p></div></header>
       {#if snapshot}

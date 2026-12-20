@@ -53,10 +53,41 @@ pub enum DesiredSelectorIntent {
     Withdraw,
 }
 
+/// Privacy-safe opaque SHA-256 fingerprint of a `RegistrationScope`.
+/// Allows correlating `(RegistrationScope, runner_id)` without ever exposing raw org/repo names.
+pub fn scope_fingerprint(scope: &RegistrationScope) -> String {
+    match scope {
+        RegistrationScope::Repository { owner, repository } => {
+            runnermesh_protocol::opaque_sha256_prefix(
+                "runnermesh-scope-fp-v1",
+                &[
+                    "repo",
+                    &owner.to_ascii_lowercase(),
+                    &repository.to_ascii_lowercase(),
+                ],
+                32,
+            )
+        }
+        RegistrationScope::Organization { organization } => {
+            runnermesh_protocol::opaque_sha256_prefix(
+                "runnermesh-scope-fp-v1",
+                &["org", &organization.to_ascii_lowercase()],
+                32,
+            )
+        }
+    }
+}
+
 /// Privacy-safe per-runner admission sync status exposed to `AgentSnapshot` / `NodeSnapshot`.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct RunnerAdmissionSyncStatus {
     pub runner_id: u64,
+    /// Opaque SHA-256 scope fingerprint disambiguating identical numeric `runner_id`s across scopes.
+    #[serde(default)]
+    pub scope_fingerprint: Option<String>,
+    /// Optional local registry key enriched by `AgentCore::snapshot()` for exact UI matching.
+    #[serde(default)]
+    pub local_runner_key: Option<String>,
     pub desired_revision: u64,
     pub applied_revision: u64,
     pub desired_intent: DesiredSelectorIntent,
@@ -110,6 +141,8 @@ impl RunnerSlot {
     fn status(&self) -> RunnerAdmissionSyncStatus {
         RunnerAdmissionSyncStatus {
             runner_id: self.runner_id,
+            scope_fingerprint: Some(scope_fingerprint(&self.scope)),
+            local_runner_key: None,
             desired_revision: self.desired_revision,
             applied_revision: self.applied_revision,
             desired_intent: self.desired_intent,

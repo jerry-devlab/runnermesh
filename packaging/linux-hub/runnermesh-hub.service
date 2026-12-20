@@ -1,0 +1,38 @@
+[Unit]
+Description=RunnerMesh Headless Observation Hub (v0.4-A)
+Documentation=https://github.com/jerry-devlab/runnermesh
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=runnermesh-hub
+Group=runnermesh-hub
+StateDirectory=runnermesh-hub
+StateDirectoryMode=0750
+ConfigurationDirectory=runnermesh-hub
+ConfigurationDirectoryMode=0750
+WorkingDirectory=/var/lib/runnermesh-hub
+ExecStart=/usr/local/bin/runnermesh-hub serve --config /etc/runnermesh-hub/hub.json
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=15
+
+# Sandboxing and least-privilege hardening
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0027
+
+[Install]
+WantedBy=multi-user.target

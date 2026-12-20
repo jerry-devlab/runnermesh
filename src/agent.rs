@@ -68,6 +68,8 @@ pub struct AgentConfig {
     pub resource_policy: crate::ResourcePolicyConfig,
     #[serde(default)]
     pub auto_policy: crate::AutoPolicyConfig,
+    #[serde(default)]
+    pub mesh: crate::MeshConnectorConfig,
 }
 
 impl Default for AgentConfig {
@@ -83,6 +85,7 @@ impl Default for AgentConfig {
             update_checks_enabled: true,
             resource_policy: crate::ResourcePolicyConfig::default(),
             auto_policy: crate::AutoPolicyConfig::default(),
+            mesh: crate::MeshConnectorConfig::default(),
         }
     }
 }
@@ -2166,6 +2169,9 @@ pub struct AgentCore<O, R, S> {
     auto_engine: crate::IntelligentAutoEngine,
     last_auto_eval: Option<crate::PolicyEvaluation>,
     started_instant: std::time::Instant,
+    mesh_token_source: Option<Arc<dyn crate::MeshTokenSource>>,
+    mesh_connector: Option<crate::BackgroundMeshConnector>,
+    mesh_connector_error: Option<ReasonCode>,
 }
 
 impl<O, R, S> AgentCore<O, R, S>
@@ -2220,7 +2226,7 @@ where
         let mut resource_controller = crate::WindowsResourceController::new();
         let resource_capabilities = resource_controller.capabilities();
 
-        Ok(Self {
+        let mut core = Self {
             observer,
             reconciler,
             store,
@@ -2252,7 +2258,76 @@ where
             auto_engine: crate::IntelligentAutoEngine::new(),
             last_auto_eval: None,
             started_instant: std::time::Instant::now(),
-        })
+            mesh_token_source: None,
+            mesh_connector: None,
+            mesh_connector_error: None,
+        };
+        core.reconfigure_mesh_connector();
+        Ok(core)
+    }
+
+    /// Attaches an explicit `MeshTokenSource` (used by isolated loopback E2E tests and Windows runtime).
+    pub fn with_mesh_token_source(mut self, source: Arc<dyn crate::MeshTokenSource>) -> Self {
+        self.mesh_token_source = Some(source);
+        self.reconfigure_mesh_connector();
+        self
+    }
+
+    fn resolve_mesh_token_source(&self) -> Option<Arc<dyn crate::MeshTokenSource>> {
+        if let Some(ref src) = self.mesh_token_source {
+            return Some(Arc::clone(src));
+        }
+        #[cfg(windows)]
+        {
+            Some(Arc::new(crate::WindowsMeshTokenSource))
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }
+
+    fn reconfigure_mesh_connector(&mut self) {
+        let old = self.mesh_connector.take();
+        drop(old);
+        self.mesh_connector_error = None;
+        if !self.config.mesh.enabled {
+            return;
+        }
+        let Some(token_source) = self.resolve_mesh_token_source() else {
+            self.mesh_connector_error = Some(static_reason("mesh-credential-store-unavailable"));
+            return;
+        };
+        match crate::BackgroundMeshConnector::spawn(self.config.mesh.clone(), token_source) {
+            Ok(connector) => {
+                self.mesh_connector = Some(connector);
+            }
+            Err(code) => {
+                self.mesh_connector_error = Some(code);
+            }
+        }
+    }
+
+    fn publish_mesh_snapshot_if_enabled(&self, snapshot: &AgentSnapshot, wall_unix_ms: u64) {
+        let Some(ref connector) = self.mesh_connector else {
+            return;
+        };
+        let Some(node_id) = self.config.mesh.node_id.as_deref() else {
+            return;
+        };
+        let node_salt = self.config.mesh.node_salt.as_deref().unwrap_or(node_id);
+        let upload = crate::build_mesh_snapshot_upload(
+            snapshot,
+            &self.runner_registry.registry().records,
+            &snapshot.admission_sync_statuses,
+            node_id,
+            node_salt,
+            self.config.mesh.display_alias.clone(),
+            self.config.mesh.session_epoch,
+            1,
+            wall_unix_ms,
+        );
+        connector.submit_snapshot(upload, true);
     }
 
     /// Seeds inventory without enabling the discovery override used by enroll fixtures.
@@ -3198,11 +3273,43 @@ where
             .as_ref()
             .map(|e| e.status.clone())
             .unwrap_or_default();
-        let admission_sync_statuses = self
+        let mut admission_sync_statuses = self
             .multi_runner_backend
             .as_ref()
             .map(|b| b.admission_sync_statuses())
             .unwrap_or_default();
+        // Enrich admission sync statuses with exact local_runner_key via (scope_fingerprint, runner_id)
+        // so identical numeric runner_ids across different scopes never cross-associate in Desktop/UI.
+        let records = &self.runner_registry.registry().records;
+        for sync in &mut admission_sync_statuses {
+            if sync.local_runner_key.is_none() {
+                if let Some(record) = records.iter().find(|r| {
+                    r.is_active_enrollment()
+                        && r.runner_id == sync.runner_id
+                        && sync.scope_fingerprint.as_deref()
+                            == Some(crate::scope_fingerprint(&r.registration_scope).as_str())
+                }) {
+                    sync.local_runner_key = Some(record.local_runner_key.clone());
+                }
+            }
+        }
+        let mesh_status = if !self.config.mesh.enabled {
+            crate::MeshConnectorStatus::default()
+        } else if let Some(ref connector) = self.mesh_connector {
+            connector.status()
+        } else {
+            crate::MeshConnectorStatus {
+                enabled: true,
+                state: crate::MeshConnectorState::ConfigInvalid,
+                node_id: self.config.mesh.node_id.clone(),
+                session_epoch: self.config.mesh.session_epoch,
+                last_published_sequence: 0,
+                last_published_unix_ms: None,
+                last_hub_received_unix_ms: None,
+                consecutive_failures: 0,
+                reason_code: self.mesh_connector_error.clone(),
+            }
+        };
         let mut probes = effective_probes;
         if self.config.zen == ZenOverride::Enabled {
             for probe in probes.iter_mut().filter(|probe| probe.enabled) {
@@ -3245,6 +3352,8 @@ where
             auto_policy_status,
             policy_history: self.auto_engine.history(),
             admission_sync_statuses,
+            mesh_config: self.config.mesh.clone(),
+            mesh_status,
         }
     }
 
@@ -3344,7 +3453,11 @@ where
         // runner admission or lifecycle reconciliation.
         self.reconcile_resource_controls();
 
-        Ok(self.snapshot())
+        let snap = self.snapshot();
+        // Non-blocking outbound Mesh observation publish (default disabled; never blocks local control).
+        self.publish_mesh_snapshot_if_enabled(&snap, wall_unix_ms);
+
+        Ok(snap)
     }
 
     /// Handles typed frontend commands while retaining all policy and state
@@ -3441,6 +3554,31 @@ where
                 }
             }
             AgentCommand::GetNodeSnapshot => Ok(AgentResponse::NodeSnapshot(self.node_snapshot())),
+            AgentCommand::SetMeshConfig { mut config } => {
+                // Ensure stable local-only node_salt exists when a node_id is configured.
+                if config.node_id.is_some() && config.node_salt.is_none() {
+                    let existing_salt = self.config.mesh.node_salt.clone();
+                    config.node_salt = match existing_salt {
+                        Some(s) => Some(s),
+                        None => crate::MeshConnectorConfig::generate_random_node_salt().ok(),
+                    };
+                }
+                if let Err(reason_code) = config.validate() {
+                    return Ok(AgentResponse::Rejected { reason_code });
+                }
+                self.update_config(|cfg| {
+                    cfg.mesh = config;
+                })?;
+                self.reconfigure_mesh_connector();
+                self.accept_after_reconcile()
+            }
+            AgentCommand::ResetMeshConfig => {
+                self.update_config(|cfg| {
+                    cfg.mesh = crate::MeshConnectorConfig::default();
+                })?;
+                self.reconfigure_mesh_connector();
+                self.accept_after_reconcile()
+            }
             AgentCommand::CheckForUpdates
             | AgentCommand::OpenConfig
             | AgentCommand::OpenDataDirectory
@@ -4371,6 +4509,10 @@ fn validate_schema(config: &AgentConfig) -> Result<(), ConfigStoreError> {
         .map_err(ConfigStoreError::InvalidConfig)?;
     config
         .auto_policy
+        .validate()
+        .map_err(ConfigStoreError::InvalidConfig)?;
+    config
+        .mesh
         .validate()
         .map_err(ConfigStoreError::InvalidConfig)?;
     Ok(())

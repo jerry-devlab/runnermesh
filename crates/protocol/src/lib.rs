@@ -1,0 +1,823 @@
+//! Portable, privacy-safe wire protocol contracts shared by RunnerMesh Nodes,
+//! the Headless Hub (`hub/`), CLI, and Desktop Mesh viewer.
+//!
+//! Architecture & privacy invariants (ADR 0008 / v0.4-A):
+//! - Zero Windows, Tauri, Axum, SQLite, or async runtime dependencies.
+//! - Stable opaque `node_id` and node-scoped opaque `runner_key` prevent cross-scope
+//!   numeric `runner_id` ambiguity and never export hostnames, usernames, repo/org
+//!   names, absolute paths, Windows service names, credential keys, or secrets.
+//! - `Unknown`, `Unavailable`, `Stale`, and numeric `0` are strictly distinct.
+//! - Presence (`Online` / `Stale` / `Offline` / `Unknown`) is ALWAYS computed from
+//!   Hub receipt time, never trusted from client wall clocks.
+//! - Non-loopback endpoints MUST use `https://`; insecure HTTP is permitted ONLY on
+//!   explicitly opted-in loopback test harnesses (`127.0.0.1`, `localhost`, `[::1]`).
+
+use std::collections::BTreeSet;
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+/// Current supported wire protocol schema version.
+pub const MESH_PROTOCOL_SCHEMA_VERSION: u32 = 1;
+
+/// Maximum accepted JSON request body size on the Hub (128 KiB).
+pub const MAX_SNAPSHOT_PAYLOAD_BYTES: usize = 128 * 1024;
+/// Maximum number of enrolled runners reported in one node snapshot.
+pub const MAX_RUNNERS_PER_NODE: usize = 64;
+/// Maximum byte length of a display alias or reason code.
+pub const MAX_ALIAS_LEN: usize = 64;
+pub const MAX_REASON_CODE_LEN: usize = 64;
+pub const MAX_IDENTIFIER_LEN: usize = 64;
+/// Maximum number of history points returned in a single query.
+pub const MAX_HISTORY_LIMIT: usize = 500;
+/// Maximum number of nodes returned in a single paginated list query.
+pub const MAX_NODES_PAGE_LIMIT: usize = 200;
+
+/// Default timing & retention policy constants (seconds / hours).
+pub const DEFAULT_HEARTBEAT_INTERVAL_SECS: u64 = 15;
+pub const MIN_HEARTBEAT_INTERVAL_SECS: u64 = 5;
+pub const MAX_HEARTBEAT_INTERVAL_SECS: u64 = 120;
+/// Node becomes `Stale` after 3 missed default heartbeats (45s).
+pub const DEFAULT_STALE_AFTER_SECS: u64 = 45;
+/// Node becomes `Offline` after 120s without a verified receipt.
+pub const DEFAULT_OFFLINE_AFTER_SECS: u64 = 120;
+/// Minimum interval between persisted steady-state history samples per node (60s).
+pub const DEFAULT_HISTORY_SAMPLE_INTERVAL_SECS: u64 = 60;
+/// Default history retention window (7 days).
+pub const DEFAULT_HISTORY_RETENTION_HOURS: u64 = 168;
+/// Default maximum history samples retained per node.
+pub const DEFAULT_MAX_HISTORY_PER_NODE: usize = 2_000;
+
+/// Hub-computed presence classification driven exclusively by Hub receipt time.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum MeshPresenceState {
+    Online,
+    Stale,
+    Offline,
+    #[default]
+    Unknown,
+}
+
+/// Portable node health state.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum MeshHealthState {
+    Starting,
+    Healthy,
+    Degraded,
+    Unhealthy,
+    #[default]
+    Unknown,
+}
+
+/// Portable runner reachability classification (distinct from host online).
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum MeshRunnerReachability {
+    Listening,
+    Busy,
+    Stopped,
+    Unavailable,
+    #[default]
+    Unknown,
+}
+
+/// Non-sensitive host hardware/OS summary.
+/// Optional telemetry fields use `None` for unavailable/unknown — never fake `0`.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MeshHostSummary {
+    pub os: String,
+    pub arch: String,
+    pub logical_cpu_count: u32,
+    #[serde(default)]
+    pub windows_build: Option<u32>,
+    #[serde(default)]
+    pub cpu_utilization_percent: Option<u8>,
+    #[serde(default)]
+    pub memory_total_mib: Option<u64>,
+    #[serde(default)]
+    pub memory_available_mib: Option<u64>,
+}
+
+/// Normalized workstation activity, power, and session freshness summary.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MeshActivitySummary {
+    pub engine_mode: String,
+    pub effective_activity: String,
+    pub power_context: String,
+    #[serde(default)]
+    pub battery_percent: Option<u8>,
+    pub session_context: String,
+    pub evidence_fresh: bool,
+}
+
+/// Desired vs achieved node policy summary.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MeshPolicySummary {
+    pub user_mode: String,
+    pub zen: String,
+    pub desired_node_state: String,
+    #[serde(default)]
+    pub achieved_node_state: Option<String>,
+    pub allow_new_work: bool,
+    pub active_resource_profile: String,
+    pub resource_control_enabled: bool,
+    pub reason_code: String,
+}
+
+/// Portable summary of host resource enforcement capabilities.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MeshResourceCapabilitiesSummary {
+    pub job_object_cpu_rate: String,
+    pub process_priority: String,
+    pub eco_qos: String,
+    pub memory_monitoring: String,
+    pub requires_elevation: bool,
+}
+
+/// Sanitized per-runner summary identified strictly by node-scoped opaque `runner_key`.
+///
+/// Deliberately omits raw `registration_scope` (org/repo), `runner_home`, `work_root`,
+/// Windows service names, raw `expected_runner_name`, and credential references.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MeshRunnerSummary {
+    /// Node-scoped stable opaque key (`rn-<24 hex>`), derived privately from exact local identity.
+    pub runner_key: String,
+    pub backend_kind: String,
+    pub desired_enabled: bool,
+    pub managed_admission: bool,
+    pub reachability: MeshRunnerReachability,
+    #[serde(default)]
+    pub worker_busy: Option<bool>,
+    pub admission_sync_state: String,
+    #[serde(default)]
+    pub selector_present: Option<bool>,
+    #[serde(default)]
+    pub resource_target_profile: Option<String>,
+    #[serde(default)]
+    pub resource_effective_state: Option<String>,
+    #[serde(default)]
+    pub effective_cpu_max_percent: Option<u8>,
+    #[serde(default)]
+    pub memory_working_set_mib: Option<u64>,
+    #[serde(default)]
+    pub reason_code: Option<String>,
+}
+
+/// Authenticated outbound snapshot published by an opted-in Agent to `POST /api/v1/nodes/{id}/snapshot`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MeshNodeSnapshotUpload {
+    pub schema_version: u32,
+    pub node_id: String,
+    #[serde(default)]
+    pub display_alias: Option<String>,
+    pub session_epoch: u64,
+    pub sequence: u64,
+    pub agent_version: String,
+    pub agent_commit: String,
+    /// Client-side observation timestamp (informational only; Hub uses its own receipt clock).
+    pub observed_at_unix_ms: u64,
+    pub health: MeshHealthState,
+    #[serde(default)]
+    pub health_reason_code: Option<String>,
+    pub host: MeshHostSummary,
+    pub activity: MeshActivitySummary,
+    pub policy: MeshPolicySummary,
+    pub resource_capabilities: MeshResourceCapabilitiesSummary,
+    pub runners: Vec<MeshRunnerSummary>,
+}
+
+/// Request body for `POST /api/v1/nodes/register` authenticated with a one-time bootstrap credential.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeRegisterRequest {
+    pub schema_version: u32,
+    pub node_id: String,
+    #[serde(default)]
+    pub display_alias: Option<String>,
+    pub agent_version: String,
+}
+
+/// Response body for `POST /api/v1/nodes/register`.
+/// `node_token` is returned once and stored only as a verification hash on the Hub.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct NodeRegisterResponse {
+    pub schema_version: u32,
+    pub node_id: String,
+    pub session_epoch: u64,
+    pub node_token: String,
+    pub heartbeat_interval_secs: u64,
+}
+
+/// Response body for `POST /api/v1/nodes/{id}/snapshot`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct SnapshotAcceptedResponse {
+    pub schema_version: u32,
+    pub node_id: String,
+    pub session_epoch: u64,
+    pub sequence: u64,
+    pub received_at_unix_ms: u64,
+    pub history_recorded: bool,
+}
+
+/// Minimal non-identifying response for unauthenticated `GET /api/v1/health`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct HubHealthResponse {
+    pub status: String,
+    pub schema_version: u32,
+}
+
+/// Authenticated response for `GET /api/v1/version`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct HubVersionResponse {
+    pub version: String,
+    pub commit: String,
+    pub protocol_schema_version: u32,
+}
+
+/// Truthful fleet aggregation computed strictly from fresh `Online` nodes.
+/// Stale, offline, and unknown nodes are NEVER counted as eligible positive capacity.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct FleetSummary {
+    pub total_nodes: usize,
+    pub online_nodes: usize,
+    pub stale_nodes: usize,
+    pub offline_nodes: usize,
+    pub unknown_nodes: usize,
+    pub fresh_total_runners: usize,
+    /// Runners on fresh `Online` nodes that are listening, not busy, and have observed `runnermesh-admit`.
+    pub fresh_admitted_idle_runners: usize,
+    pub fresh_busy_runners: usize,
+    pub fresh_unknown_runners: usize,
+    /// Sum of logical CPUs across fresh `Online` nodes only.
+    pub fresh_online_logical_cpus: u64,
+}
+
+/// Viewer-facing representation of one registered node on the Hub.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct MeshNodeView {
+    pub node_id: String,
+    pub display_alias: Option<String>,
+    pub presence: MeshPresenceState,
+    pub revoked: bool,
+    pub registered_at_unix_ms: u64,
+    pub current_session_epoch: u64,
+    pub last_sequence: u64,
+    pub received_at_unix_ms: Option<u64>,
+    pub age_seconds: Option<u64>,
+    pub latest_snapshot: Option<MeshNodeSnapshotUpload>,
+}
+
+/// Response body for `GET /api/v1/nodes`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct MeshNodesListResponse {
+    pub schema_version: u32,
+    pub server_time_unix_ms: u64,
+    pub summary: FleetSummary,
+    pub nodes: Vec<MeshNodeView>,
+    pub total: usize,
+    pub limit: usize,
+    pub offset: usize,
+}
+
+/// One bounded, coalesced history sample stored in Hub SQLite.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct MeshHistoryPoint {
+    pub received_at_unix_ms: u64,
+    pub session_epoch: u64,
+    pub sequence: u64,
+    pub health: MeshHealthState,
+    pub user_mode: String,
+    pub effective_activity: String,
+    pub power_context: String,
+    pub allow_new_work: bool,
+    pub active_resource_profile: String,
+    pub resource_control_enabled: bool,
+    pub runners_total: usize,
+    pub runners_busy: usize,
+    pub runners_admitted_idle: usize,
+    pub runners_unknown: usize,
+}
+
+/// Response body for `GET /api/v1/nodes/{id}/history`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct MeshNodeHistoryResponse {
+    pub schema_version: u32,
+    pub node_id: String,
+    pub server_time_unix_ms: u64,
+    pub points: Vec<MeshHistoryPoint>,
+}
+
+/// Computes a privacy-safe SHA-256 fingerprint for an arbitrary scope string.
+pub fn opaque_sha256_prefix(domain_tag: &str, parts: &[&str], hex_len: usize) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(domain_tag.as_bytes());
+    hasher.update([0u8]);
+    for part in parts {
+        hasher.update((part.len() as u64).to_le_bytes());
+        hasher.update(part.as_bytes());
+    }
+    let digest = hasher.finalize();
+    let full_hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    full_hex[..hex_len.min(full_hex.len())].to_owned()
+}
+
+/// Derives a deterministic, privacy-safe, node-scoped opaque runner key (`rn-<24 hex>`).
+///
+/// Even when two runners share the same numeric `runner_id` across two registration scopes
+/// or across two distinct nodes, their derived `runner_key`s are guaranteed distinct without
+/// ever leaking raw scope/repo/org names or local filesystem paths to the Hub.
+pub fn derive_opaque_runner_key(
+    node_salt: &str,
+    scope_fingerprint: &str,
+    runner_id: u64,
+    local_runner_key: &str,
+) -> String {
+    let id_str = runner_id.to_string();
+    let hex = opaque_sha256_prefix(
+        "runnermesh-v04a-runner-key-v1",
+        &[node_salt, scope_fingerprint, &id_str, local_runner_key],
+        24,
+    );
+    format!("rn-{hex}")
+}
+
+/// Computes Hub presence strictly from Hub receipt timestamp (`received_at_unix_ms`) vs Hub clock.
+pub fn compute_presence(
+    received_at_unix_ms: Option<u64>,
+    server_now_unix_ms: u64,
+    stale_after_secs: u64,
+    offline_after_secs: u64,
+) -> (MeshPresenceState, Option<u64>) {
+    let Some(received) = received_at_unix_ms else {
+        return (MeshPresenceState::Unknown, None);
+    };
+    let age_secs = server_now_unix_ms.saturating_sub(received) / 1_000;
+    let state = if age_secs >= offline_after_secs {
+        MeshPresenceState::Offline
+    } else if age_secs >= stale_after_secs {
+        MeshPresenceState::Stale
+    } else {
+        MeshPresenceState::Online
+    };
+    (state, Some(age_secs))
+}
+
+/// Computes a conservative `FleetSummary` counting positive runner capacity ONLY from fresh `Online` nodes.
+pub fn summarize_fleet(nodes: &[MeshNodeView]) -> FleetSummary {
+    let mut summary = FleetSummary {
+        total_nodes: nodes.len(),
+        ..FleetSummary::default()
+    };
+    for node in nodes {
+        match node.presence {
+            MeshPresenceState::Online => summary.online_nodes += 1,
+            MeshPresenceState::Stale => summary.stale_nodes += 1,
+            MeshPresenceState::Offline => summary.offline_nodes += 1,
+            MeshPresenceState::Unknown => summary.unknown_nodes += 1,
+        }
+        // Only fresh Online non-revoked nodes contribute positive capacity metrics.
+        if node.presence == MeshPresenceState::Online && !node.revoked {
+            if let Some(snap) = &node.latest_snapshot {
+                summary.fresh_online_logical_cpus = summary
+                    .fresh_online_logical_cpus
+                    .saturating_add(u64::from(snap.host.logical_cpu_count));
+                summary.fresh_total_runners += snap.runners.len();
+                for r in &snap.runners {
+                    if r.worker_busy == Some(true) || r.reachability == MeshRunnerReachability::Busy
+                    {
+                        summary.fresh_busy_runners += 1;
+                    } else if r.reachability == MeshRunnerReachability::Listening
+                        && r.worker_busy == Some(false)
+                        && r.selector_present == Some(true)
+                        && r.desired_enabled
+                        && snap.policy.allow_new_work
+                    {
+                        summary.fresh_admitted_idle_runners += 1;
+                    } else if matches!(
+                        r.reachability,
+                        MeshRunnerReachability::Unknown | MeshRunnerReachability::Unavailable
+                    ) || r.selector_present.is_none()
+                    {
+                        summary.fresh_unknown_runners += 1;
+                    }
+                }
+            }
+        }
+    }
+    summary
+}
+
+/// Summarizes a `MeshNodeSnapshotUpload` into one compact `MeshHistoryPoint`.
+pub fn history_point_from_snapshot(
+    snap: &MeshNodeSnapshotUpload,
+    received_at_unix_ms: u64,
+) -> MeshHistoryPoint {
+    let mut runners_busy = 0usize;
+    let mut runners_admitted_idle = 0usize;
+    let mut runners_unknown = 0usize;
+    for r in &snap.runners {
+        if r.worker_busy == Some(true) || r.reachability == MeshRunnerReachability::Busy {
+            runners_busy += 1;
+        } else if r.reachability == MeshRunnerReachability::Listening
+            && r.worker_busy == Some(false)
+            && r.selector_present == Some(true)
+            && r.desired_enabled
+            && snap.policy.allow_new_work
+        {
+            runners_admitted_idle += 1;
+        } else if matches!(
+            r.reachability,
+            MeshRunnerReachability::Unknown | MeshRunnerReachability::Unavailable
+        ) || r.selector_present.is_none()
+        {
+            runners_unknown += 1;
+        }
+    }
+    MeshHistoryPoint {
+        received_at_unix_ms,
+        session_epoch: snap.session_epoch,
+        sequence: snap.sequence,
+        health: snap.health,
+        user_mode: snap.policy.user_mode.clone(),
+        effective_activity: snap.activity.effective_activity.clone(),
+        power_context: snap.activity.power_context.clone(),
+        allow_new_work: snap.policy.allow_new_work,
+        active_resource_profile: snap.policy.active_resource_profile.clone(),
+        resource_control_enabled: snap.policy.resource_control_enabled,
+        runners_total: snap.runners.len(),
+        runners_busy,
+        runners_admitted_idle,
+        runners_unknown,
+    }
+}
+
+/// Validates a stable opaque node identifier (`^[a-z0-9][a-z0-9_-]{3,63}$`).
+pub fn validate_node_id(node_id: &str) -> Result<(), &'static str> {
+    if node_id.len() < 4 || node_id.len() > MAX_IDENTIFIER_LEN {
+        return Err("mesh-node-id-invalid");
+    }
+    let bytes = node_id.as_bytes();
+    if !bytes[0].is_ascii_lowercase() && !bytes[0].is_ascii_digit() {
+        return Err("mesh-node-id-invalid");
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+    {
+        return Err("mesh-node-id-invalid");
+    }
+    Ok(())
+}
+
+/// Validates an opaque runner key (`^rn-[0-9a-f]{16,48}$`).
+pub fn validate_opaque_runner_key(key: &str) -> Result<(), &'static str> {
+    let Some(hex) = key.strip_prefix("rn-") else {
+        return Err("mesh-runner-key-invalid");
+    };
+    if hex.len() < 16
+        || hex.len() > 48
+        || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err("mesh-runner-key-invalid");
+    }
+    Ok(())
+}
+
+/// Validates an optional user-chosen display alias (rejects paths, control chars, secret shapes).
+pub fn validate_display_alias(alias: &Option<String>) -> Result<(), &'static str> {
+    let Some(value) = alias.as_deref() else {
+        return Ok(());
+    };
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_ALIAS_LEN {
+        return Err("mesh-alias-invalid");
+    }
+    if trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains(':')
+        || trimmed.bytes().any(|b| b.is_ascii_control())
+        || looks_like_secret(trimmed)
+    {
+        return Err("mesh-alias-invalid");
+    }
+    Ok(())
+}
+
+fn validate_short_token(
+    value: &str,
+    max_len: usize,
+    err: &'static str,
+) -> Result<(), &'static str> {
+    if value.is_empty()
+        || value.len() > max_len
+        || value.contains('\\')
+        || value.contains('/')
+        || value.bytes().any(|b| b.is_ascii_control())
+        || looks_like_secret(value)
+    {
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Conservative check preventing accidental secret tokens in metadata fields.
+pub fn looks_like_secret(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    lower.starts_with("ghp_")
+        || lower.starts_with("github_pat_")
+        || lower.starts_with("gho_")
+        || lower.starts_with("rmn_")
+        || lower.starts_with("rmb_")
+        || lower.starts_with("rmv_")
+        || lower.contains("bearer ")
+}
+
+/// Validates a Hub endpoint URL and enforces HTTPS for all non-loopback hosts.
+///
+/// Rejects query strings, fragments, embedded credentials (`user:pass@`), and non-loopback `http://`.
+/// Plain `http://` is permitted ONLY for `127.0.0.1`, `localhost`, or `[::1]` when
+/// `allow_insecure_loopback == true`.
+pub fn validate_hub_endpoint_url(
+    raw_url: &str,
+    allow_insecure_loopback: bool,
+) -> Result<String, &'static str> {
+    let trimmed = raw_url.trim().trim_end_matches('/');
+    if trimmed.is_empty() || trimmed.len() > 256 || trimmed.bytes().any(|b| b.is_ascii_control()) {
+        return Err("mesh-hub-url-invalid");
+    }
+    if trimmed.contains('?') || trimmed.contains('#') || trimmed.contains('@') {
+        return Err("mesh-hub-url-invalid");
+    }
+    let (is_https, rest) = if let Some(rest) = trimmed.strip_prefix("https://") {
+        (true, rest)
+    } else if let Some(rest) = trimmed.strip_prefix("http://") {
+        (false, rest)
+    } else {
+        return Err("mesh-hub-url-scheme-unsupported");
+    };
+    if rest.is_empty() || rest.contains(char::is_whitespace) {
+        return Err("mesh-hub-url-invalid");
+    }
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() {
+        return Err("mesh-hub-url-invalid");
+    }
+    let host = if let Some(bracketed) = authority.strip_prefix('[') {
+        let Some(end) = bracketed.find(']') else {
+            return Err("mesh-hub-url-invalid");
+        };
+        let after = &bracketed[end + 1..];
+        if !after.is_empty() {
+            let Some(port_str) = after.strip_prefix(':') else {
+                return Err("mesh-hub-url-invalid");
+            };
+            if port_str.parse::<u16>().is_err() {
+                return Err("mesh-hub-url-invalid");
+            }
+        }
+        format!("[{}]", bracketed[..end].to_ascii_lowercase())
+    } else {
+        let mut parts = authority.split(':');
+        let h = parts.next().unwrap_or("");
+        if let Some(port_str) = parts.next() {
+            if port_str.parse::<u16>().is_err() {
+                return Err("mesh-hub-url-invalid");
+            }
+        }
+        if parts.next().is_some() || h.is_empty() {
+            return Err("mesh-hub-url-invalid");
+        }
+        h.to_ascii_lowercase()
+    };
+
+    let is_loopback = host == "127.0.0.1" || host == "localhost" || host == "[::1]";
+    if !is_https {
+        if !is_loopback {
+            return Err("mesh-hub-tls-required");
+        }
+        if !allow_insecure_loopback {
+            return Err("mesh-hub-loopback-http-not-enabled");
+        }
+    }
+    Ok(trimmed.to_owned())
+}
+
+impl NodeRegisterRequest {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.schema_version != MESH_PROTOCOL_SCHEMA_VERSION {
+            return Err("mesh-schema-version-unsupported");
+        }
+        validate_node_id(&self.node_id)?;
+        validate_display_alias(&self.display_alias)?;
+        validate_short_token(&self.agent_version, 48, "mesh-agent-version-invalid")?;
+        Ok(())
+    }
+}
+
+impl MeshNodeSnapshotUpload {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.schema_version != MESH_PROTOCOL_SCHEMA_VERSION {
+            return Err("mesh-schema-version-unsupported");
+        }
+        validate_node_id(&self.node_id)?;
+        validate_display_alias(&self.display_alias)?;
+        if self.session_epoch == 0 || self.sequence == 0 {
+            return Err("mesh-sequence-invalid");
+        }
+        validate_short_token(&self.agent_version, 48, "mesh-agent-version-invalid")?;
+        validate_short_token(&self.agent_commit, 64, "mesh-agent-commit-invalid")?;
+        if let Some(code) = &self.health_reason_code {
+            validate_short_token(code, MAX_REASON_CODE_LEN, "mesh-reason-code-invalid")?;
+        }
+        validate_short_token(&self.host.os, 32, "mesh-host-field-invalid")?;
+        validate_short_token(&self.host.arch, 32, "mesh-host-field-invalid")?;
+        if self.host.cpu_utilization_percent.is_some_and(|p| p > 100) {
+            return Err("mesh-host-field-invalid");
+        }
+        if self.activity.battery_percent.is_some_and(|p| p > 100) {
+            return Err("mesh-activity-field-invalid");
+        }
+        validate_short_token(
+            &self.policy.reason_code,
+            MAX_REASON_CODE_LEN,
+            "mesh-reason-code-invalid",
+        )?;
+        if self.runners.len() > MAX_RUNNERS_PER_NODE {
+            return Err("mesh-too-many-runners");
+        }
+        let mut seen_keys = BTreeSet::new();
+        for runner in &self.runners {
+            validate_opaque_runner_key(&runner.runner_key)?;
+            if !seen_keys.insert(runner.runner_key.as_str()) {
+                return Err("mesh-duplicate-runner-key");
+            }
+            validate_short_token(&runner.backend_kind, 32, "mesh-runner-field-invalid")?;
+            validate_short_token(
+                &runner.admission_sync_state,
+                32,
+                "mesh-runner-field-invalid",
+            )?;
+            if runner.effective_cpu_max_percent.is_some_and(|p| p > 100) {
+                return Err("mesh-runner-field-invalid");
+            }
+            if let Some(code) = &runner.reason_code {
+                validate_short_token(code, MAX_REASON_CODE_LEN, "mesh-reason-code-invalid")?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opaque_runner_key_prevents_same_numeric_id_collisions_across_scopes_and_nodes() {
+        let scope_a = opaque_sha256_prefix("scope", &["org-a", "repo-a"], 32);
+        let scope_b = opaque_sha256_prefix("scope", &["org-b", "repo-b"], 32);
+        let key_a = derive_opaque_runner_key("salt-node-1", &scope_a, 2, "local-a");
+        let key_b = derive_opaque_runner_key("salt-node-1", &scope_b, 2, "local-b");
+        let key_node2 = derive_opaque_runner_key("salt-node-2", &scope_a, 2, "local-a");
+
+        assert_ne!(key_a, key_b);
+        assert_ne!(key_a, key_node2);
+        assert!(validate_opaque_runner_key(&key_a).is_ok());
+        assert!(!key_a.contains("org-a"));
+        assert!(!key_a.contains("repo-a"));
+    }
+
+    #[test]
+    fn hub_url_enforces_tls_off_loopback_and_rejects_query_credentials() {
+        assert!(validate_hub_endpoint_url("https://hub.internal.example:8443", false).is_ok());
+        assert_eq!(
+            validate_hub_endpoint_url("http://hub.internal.example:8787", true),
+            Err("mesh-hub-tls-required")
+        );
+        assert_eq!(
+            validate_hub_endpoint_url("http://127.0.0.1:8787", false),
+            Err("mesh-hub-loopback-http-not-enabled")
+        );
+        assert!(validate_hub_endpoint_url("http://127.0.0.1:8787", true).is_ok());
+        assert!(validate_hub_endpoint_url("http://localhost:8787", true).is_ok());
+        assert!(validate_hub_endpoint_url("http://[::1]:8787", true).is_ok());
+        assert!(validate_hub_endpoint_url("https://hub.example/?token=abc", false).is_err());
+        assert!(validate_hub_endpoint_url("https://user:pass@hub.example", false).is_err());
+    }
+
+    #[test]
+    fn presence_uses_hub_receipt_clock_and_fleet_summary_excludes_stale_nodes() {
+        assert_eq!(
+            compute_presence(Some(100_000), 110_000, 45, 120),
+            (MeshPresenceState::Online, Some(10))
+        );
+        assert_eq!(
+            compute_presence(Some(100_000), 150_000, 45, 120),
+            (MeshPresenceState::Stale, Some(50))
+        );
+        assert_eq!(
+            compute_presence(Some(100_000), 230_000, 45, 120),
+            (MeshPresenceState::Offline, Some(130))
+        );
+        assert_eq!(
+            compute_presence(None, 230_000, 45, 120),
+            (MeshPresenceState::Unknown, None)
+        );
+        // Client clock skew cannot fool compute_presence (monotonic saturating_sub on Hub timestamps).
+        assert_eq!(
+            compute_presence(Some(250_000), 230_000, 45, 120),
+            (MeshPresenceState::Online, Some(0))
+        );
+
+        let runner = MeshRunnerSummary {
+            runner_key: derive_opaque_runner_key("s", "f", 1, "k"),
+            backend_kind: "user-session".to_owned(),
+            desired_enabled: true,
+            managed_admission: true,
+            reachability: MeshRunnerReachability::Listening,
+            worker_busy: Some(false),
+            admission_sync_state: "APPLIED".to_owned(),
+            selector_present: Some(true),
+            resource_target_profile: Some("idle".to_owned()),
+            resource_effective_state: Some("UNRESTRICTED".to_owned()),
+            effective_cpu_max_percent: None,
+            memory_working_set_mib: Some(128),
+            reason_code: None,
+        };
+        let snap = MeshNodeSnapshotUpload {
+            schema_version: MESH_PROTOCOL_SCHEMA_VERSION,
+            node_id: "node-aaaa1111bbbb2222".to_owned(),
+            display_alias: Some("workstation-1".to_owned()),
+            session_epoch: 1,
+            sequence: 1,
+            agent_version: "0.4.0-rc.1".to_owned(),
+            agent_commit: "a".repeat(40),
+            observed_at_unix_ms: 100_000,
+            health: MeshHealthState::Healthy,
+            health_reason_code: None,
+            host: MeshHostSummary {
+                os: "windows".to_owned(),
+                arch: "x86_64".to_owned(),
+                logical_cpu_count: 8,
+                windows_build: Some(29728),
+                cpu_utilization_percent: Some(12),
+                memory_total_mib: Some(32768),
+                memory_available_mib: Some(20000),
+            },
+            activity: MeshActivitySummary {
+                engine_mode: "enhanced-auto".to_owned(),
+                effective_activity: "IDLE".to_owned(),
+                power_context: "AC".to_owned(),
+                battery_percent: Some(100),
+                session_context: "UNLOCKED".to_owned(),
+                evidence_fresh: true,
+            },
+            policy: MeshPolicySummary {
+                user_mode: "auto".to_owned(),
+                zen: "disabled".to_owned(),
+                desired_node_state: "FULL".to_owned(),
+                achieved_node_state: Some("FULL".to_owned()),
+                allow_new_work: true,
+                active_resource_profile: "idle".to_owned(),
+                resource_control_enabled: false,
+                reason_code: "auto-verified-idle".to_owned(),
+            },
+            resource_capabilities: MeshResourceCapabilitiesSummary::default(),
+            runners: vec![runner],
+        };
+        assert!(snap.validate().is_ok());
+
+        let stale_node = MeshNodeView {
+            node_id: snap.node_id.clone(),
+            display_alias: snap.display_alias.clone(),
+            presence: MeshPresenceState::Stale,
+            revoked: false,
+            registered_at_unix_ms: 1000,
+            current_session_epoch: 1,
+            last_sequence: 1,
+            received_at_unix_ms: Some(100_000),
+            age_seconds: Some(60),
+            latest_snapshot: Some(snap.clone()),
+        };
+        let online_node = MeshNodeView {
+            presence: MeshPresenceState::Online,
+            age_seconds: Some(5),
+            ..stale_node.clone()
+        };
+        let summary = summarize_fleet(&[stale_node, online_node]);
+        assert_eq!(summary.total_nodes, 2);
+        assert_eq!(summary.online_nodes, 1);
+        assert_eq!(summary.stale_nodes, 1);
+        // Only the fresh Online node contributes positive runner & CPU capacity!
+        assert_eq!(summary.fresh_admitted_idle_runners, 1);
+        assert_eq!(summary.fresh_online_logical_cpus, 8);
+    }
+}

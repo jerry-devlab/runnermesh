@@ -2855,11 +2855,13 @@ dependencies = [
 
 [[package]]
 name = "runnermesh"
-version = "0.3.0-rc.1"
+version = "0.4.0-rc.1"
 dependencies = [
  "embed-resource",
+ "getrandom 0.3.4",
  "hmac",
  "libc",
+ "runnermesh-protocol",
  "serde",
  "serde_json",
  "sha2",
@@ -2873,14 +2875,24 @@ dependencies = [
 
 [[package]]
 name = "runnermesh-desktop"
-version = "0.3.0-rc.1"
+version = "0.4.0-rc.1"
 dependencies = [
  "runnermesh",
  "serde",
+ "serde_json",
  "tauri",
  "tauri-build",
  "tauri-plugin-single-instance",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "runnermesh-protocol"
+version = "0.4.0-rc.1"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]

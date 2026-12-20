@@ -469,6 +469,12 @@ pub struct AgentSnapshot {
     /// Non-blocking remote admission selector synchronization statuses.
     #[serde(default)]
     pub admission_sync_statuses: Vec<crate::RunnerAdmissionSyncStatus>,
+    /// Opt-in v0.4-A outbound Mesh observation connector configuration (defaults to disabled).
+    #[serde(default)]
+    pub mesh_config: crate::MeshConnectorConfig,
+    /// Truthful status of the outbound Mesh observation connector.
+    #[serde(default)]
+    pub mesh_status: crate::MeshConnectorStatus,
 }
 
 /// A machine-readable doctor check result.
@@ -557,6 +563,12 @@ pub enum AgentCommand {
     },
     /// Returns a portable, redacted `NodeSnapshot` DTO boundary for future v0.4 Hub export.
     GetNodeSnapshot,
+    /// Updates opt-in v0.4-A outbound Mesh observation connector settings (never stores raw tokens).
+    SetMeshConfig {
+        config: crate::MeshConnectorConfig,
+    },
+    /// Resets outbound Mesh connector settings back to safe disabled defaults.
+    ResetMeshConfig,
     CheckForUpdates,
     OpenConfig,
     OpenDataDirectory,
@@ -913,6 +925,8 @@ mod tests {
             auto_policy_status: crate::AutoPolicyStatus::default(),
             policy_history: Vec::new(),
             admission_sync_statuses: Vec::new(),
+            mesh_config: crate::MeshConnectorConfig::default(),
+            mesh_status: crate::MeshConnectorStatus::default(),
         }
     }
 

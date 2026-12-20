@@ -16,18 +16,19 @@ RunnerMesh 已结束历史双轨开发，将 Local Runner Manager（LRM）产品
 | --- | --- | --- |
 | Agent 核心、CLI、命名管道 IPC、活动探针与保守 Auto Lite | **已实现并经 CI 测试** | 完整保留的 v0.1 基础契约及 H1 实机准入验证证据 |
 | Local Runner Manager（LRM）多 Runner 发现、注册表、单实例隔离观测与受管准入（rc.5 基础，`main` 当前 rc.7） | **已实现并经 CI 测试** | 包含混合身份隔离观测、诚实多 Runner 排空与 Windows UTF-16LE 凭据兼容；Owner 回执确认 rc.7 有界实机纳管、准入路由、撤回、任务自然完成；观测不完整时全局排空仍 fail-closed |
-| 配对 Windows Desktop（Svelte + Tauri）与单托盘打包体系（`main` 当前 `0.3.0-rc.1`，`0.2.0-rc.7` 已有实机激活基线） | **已实现并经 CI 测试** | 提供 `runnermesh-package.exe` 与 `Install.cmd` / `Uninstall.cmd` / `Launch-Desktop.cmd`；已完成隔离升级/回滚验证；Owner 回执确认 rc.7 实机激活、自启与单托盘/IPC 通过（`0.3.0-rc.1` 实机激活待独立授权） |
-| 公开 GitHub 预发布版（`v0.2.0-rc.2`） | **已公开发布预发布版** | 历史 LRM 预发布版（不含桌面端）；源码层面已被 `main` 上的 `0.3.0-rc.1` 替代 |
-| 跨控制器 Runner 交接（D1） | **已延期** | 保留在分支 `feat/lrm-d1-runner-handoff` 供后续重新评估，不包含在 `0.2.0-rc.5`–`0.3.0-rc.1` 中 |
+| 配对 Windows Desktop（Svelte + Tauri）与单托盘打包体系（`main` 当前 `0.4.0-rc.1`，`0.2.0-rc.7` 已有实机激活基线） | **已实现并经 CI 测试** | 提供 `runnermesh-package.exe` 与 `Install.cmd` / `Uninstall.cmd` / `Launch-Desktop.cmd`；已完成隔离升级/回滚验证；Owner 回执确认 rc.7 实机激活、自启与单托盘/IPC 通过（`0.3.0-rc.1` 有界实机激活在只读预检阶段安全延期；`0.4.0-rc.1` 实机激活需另行授权） |
+| 公开 GitHub 预发布版（`v0.2.0-rc.2`） | **已公开发布预发布版** | 历史 LRM 预发布版（不含桌面端）；源码层面已被 `main` 上的 `0.4.0-rc.1` 替代 |
+| 跨控制器 Runner 交接（D1） | **已延期** | 保留在分支 `feat/lrm-d1-runner-handoff` 供后续重新评估，不包含在 `0.2.0-rc.5`–`0.4.0-rc.1` 中 |
 | Windows 原生资源控制（v0.2-B：Job Objects、CPU 限额、优先级、EcoQoS、内存监测 — `0.2.0-rc.7` 收口加固，`0.3.0-rc.1` 新增 `Battery` 档位） | **已实现并经隔离实测验证** | 已完成 CPU 硬限额实测、模式切换、限额解除恢复、默认仅观察与关闭后不持续写入、子进程失败诚实降级、子进程继承、嵌套 Job、PID 复用拒绝、Agent 重启存活与桌面端资源策略页面；Owner 回执确认实机 Work 50% Job 回读、准入撤回与任务自然完成；Gaming 活跃任务内核回读及活跃任务关闭恢复**尚未捕获实机证据** |
-| 智能本机策略（v0.3 — `main` 当前 `0.3.0-rc.1` 候选） | **已实现并经 CI / 隔离测试** | 默认保持经典 Auto Lite、可主动开启的 Enhanced Auto；隐私安全只读观测（闲置、同用户前台基名、Steam `RunningAppID`、精确非 Steam 应用规则、AC/电池、锁屏与睡眠唤醒新鲜度）、确定性防抖与游戏退出冷却、Desktop 自动策略与本地 Dry-Run 模拟页、非阻塞带版本号 GitHub 准入同步与脱敏 `NodeSnapshot` v1 DTO；P1 压力/GPU 探针已显式延期，实机激活与试用待 Owner 授权。[v0.3 开发清单](goals/RM-V03-INTELLIGENT-LOCAL-POLICY-001.md) |
-| 纯服务端 Hub + 现有 Desktop/CLI（v0.4-A/B）、容量协同（v0.5） | **计划开发** | 单仓库，无 Web Console；[后续开发计划](goals/RM-V03-V05-DELIVERY-PLAN.md) |
+| 智能本机策略（v0.3 — `0.3.0-rc.1` 已合并至 `main`） | **已实现并经 CI / 隔离测试** | 默认保持经典 Auto Lite、可主动开启的 Enhanced Auto；隐私安全只读观测（闲置、同用户前台基名、Steam `RunningAppID`、精确非 Steam 应用规则、AC/电池、锁屏与睡眠唤醒新鲜度）、确定性防抖与游戏退出冷却、Desktop 自动策略与本地 Dry-Run 模拟页、非阻塞带版本号 GitHub 准入同步与脱敏 `NodeSnapshot` v1 DTO；P1 压力/GPU 探针已显式延期，有界实机激活在只读预检阶段安全延期（`DEFERRED_SAFE_PRECONDITION`）。[v0.3 开发清单](goals/RM-V03-INTELLIGENT-LOCAL-POLICY-001.md) |
+| 纯服务端集中观测（v0.4-A — `main` 当前 `0.4.0-rc.1` 候选） | **已实现并经 CI / 合成沙箱验证** | 单仓库独立产出的 Windows 节点包与 Linux x64 纯服务端 Hub（`runnermesh-hub`）；共享可移植 `crates/protocol`、作用域不透明 Runner 键、单节点限时一次引导凭据与分离的 `node-write`/`viewer-read` 哈希令牌、默认关闭的非阻塞 Agent 出站发布器、SQLite 有界历史与 Hub 时钟在线判定、支持无本地 Agent 管理模式的只读 Desktop Mesh 视图与 `runnermesh mesh` 只读 CLI；零 Web 控制台、零远程控制命令。真实服务器部署与多设备实机接入仍为**未验证**。[v0.4-A 协议与威胁模型](docs/mesh-v0.4a.md) · [Linux Hub 部署指南](packaging/linux-hub/README-HUB.md) |
+| 远程管理（v0.4-B）与动态容量协同（v0.5） | **计划开发** | 尚未启动；[后续开发计划](goals/RM-V03-V05-DELIVERY-PLAN.md) |
 
 ## 快速开始
 
 请在 Windows 10/11 x64 工作站的普通标准用户会话中使用（无需永久管理员权限），并提前配置好一个或多个官方 GitHub Actions 自托管 Runner。
 
-- **从 `main`（`0.3.0-rc.1` 配对桌面预览版）安装/升级**：参见 [`packaging/windows/README-FIRST-USE.md`](packaging/windows/README-FIRST-USE.md)，了解配对 Agent + Desktop + CLI 包结构、`Install.cmd` / `Uninstall.cmd` / `Launch-Desktop.cmd`、WebView2 前置条件及安全回滚流程。
+- **从 `main`（`0.4.0-rc.1` 配对桌面预览版与 Linux x64 纯服务端 Hub）安装/升级**：参见 [`packaging/windows/README-FIRST-USE.md`](packaging/windows/README-FIRST-USE.md) 与 [`packaging/linux-hub/README-HUB.md`](packaging/linux-hub/README-HUB.md)。
 - **使用当前公开 GitHub 预发布版（`v0.2.0-rc.2`，仅 Agent + 托盘 + CLI）**：
 
 1. 从 [v0.2.0-rc.2 预发布页面](https://github.com/jerry-devlab/runnermesh/releases/tag/v0.2.0-rc.2)下载 `runnermesh-0.2.0-rc.2-windows-x64.zip`、`runnermesh-package.exe` 和 `SHA256SUMS`。
@@ -95,7 +96,7 @@ RunnerMesh 只在已绑定的确切 Runner 上添加或移除 `runnermesh-admit`
 
 ## 开发与路线图
 
-[产品路线图](docs/roadmap.md)说明后续版本规划（`main` 已完成 v0.3 智能本机策略 `0.3.0-rc.1` 源码候选，下一步规划为 v0.4 纯服务端 Hub）。[执行台账](goals/RM-V0_1-EXECUTION-STATUS.md)记录历史 v0.1 证据与主线整合后的资格状态。
+[产品路线图](docs/roadmap.md)说明后续版本规划（`main` 已完成 v0.4-A 纯服务端集中观测 `0.4.0-rc.1` 源码候选，下一步规划为 v0.4-B 远程管理）。[执行台账](goals/RM-V0_1-EXECUTION-STATUS.md)记录历史 v0.1 证据与主线整合后的资格状态。
 
 ```powershell
 cargo check

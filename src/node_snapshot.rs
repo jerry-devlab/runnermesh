@@ -8,12 +8,18 @@
 //! - NEVER includes raw hostnames, usernames, local file paths (`runner_home`, `work_root`),
 //!   window titles, full process lists, Windows service names, or credential references/secrets.
 
+use runnermesh_protocol::{
+    derive_opaque_runner_key, MeshActivitySummary, MeshHealthState, MeshHostSummary,
+    MeshNodeSnapshotUpload, MeshPolicySummary, MeshResourceCapabilitiesSummary,
+    MeshRunnerReachability, MeshRunnerSummary, MESH_PROTOCOL_SCHEMA_VERSION,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AdmissionSyncState, AgentHealth, AgentSnapshot, AutoEngineMode, EffectiveActivityContext,
-    NodeState, PowerContextSummary, ReasonCode, ResourceEnforcementState, ResourcePolicyProfileKey,
-    RunnerAdmissionSyncStatus, RunnerRecord, SessionContextSummary, UserMode, ZenOverride,
+    scope_fingerprint, AdmissionSyncState, AgentHealth, AgentSnapshot, AutoEngineMode,
+    EffectiveActivityContext, NodeState, PowerContextSummary, ReasonCode, ResourceEnforcementState,
+    ResourcePolicyProfileKey, RunnerAdmissionSyncStatus, RunnerRecord, SessionContextSummary,
+    UserMode, ZenOverride,
 };
 
 /// Versioned wire schema for portable `NodeSnapshot` DTOs.
@@ -56,6 +62,9 @@ pub struct NodePolicySummary {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct NodeRunnerSummary {
     pub runner_id: u64,
+    /// Opaque scope-disambiguated fingerprint (`rn-<24 hex>` when node salt is bound).
+    #[serde(default)]
+    pub runner_key: Option<String>,
     pub backend_kind: String,
     pub desired_enabled: bool,
     pub managed_admission: bool,
@@ -131,15 +140,21 @@ impl NodeSnapshot {
                     }
                     crate::RegistryBackendBinding::UserSession => "user-session".to_owned(),
                 };
-                let sync = sync_statuses
-                    .iter()
-                    .find(|s| s.runner_id == record.runner_id);
+                let fp = scope_fingerprint(&record.registration_scope);
+                let sync = find_scoped_sync_status(sync_statuses, record, &fp);
                 let res = snapshot
                     .runner_resource_controls
                     .iter()
                     .find(|c| c.local_runner_key == record.local_runner_key);
+                let runner_key = Some(derive_opaque_runner_key(
+                    "local-snapshot",
+                    &fp,
+                    record.runner_id,
+                    &record.local_runner_key,
+                ));
                 NodeRunnerSummary {
                     runner_id: record.runner_id,
+                    runner_key,
                     backend_kind,
                     desired_enabled: record.desired_enabled,
                     managed_admission: record.managed_admission,
@@ -169,6 +184,192 @@ impl NodeSnapshot {
             runners,
         }
     }
+}
+
+/// Finds the exact scoped `RunnerAdmissionSyncStatus` for `record`, preventing same-numeric
+/// `runner_id` cross-association across distinct registration scopes.
+pub fn find_scoped_sync_status<'a>(
+    sync_statuses: &'a [RunnerAdmissionSyncStatus],
+    record: &RunnerRecord,
+    record_scope_fp: &str,
+) -> Option<&'a RunnerAdmissionSyncStatus> {
+    // 1. Exact local_runner_key match (strongest local binding).
+    if let Some(exact) = sync_statuses
+        .iter()
+        .find(|s| s.local_runner_key.as_deref() == Some(record.local_runner_key.as_str()))
+    {
+        return Some(exact);
+    }
+    // 2. Exact (scope_fingerprint, runner_id) match.
+    if let Some(scoped) = sync_statuses.iter().find(|s| {
+        s.runner_id == record.runner_id && s.scope_fingerprint.as_deref() == Some(record_scope_fp)
+    }) {
+        return Some(scoped);
+    }
+    // 3. Only fall back to unscoped legacy mock rows when scope_fingerprint is explicitly None.
+    sync_statuses
+        .iter()
+        .find(|s| s.runner_id == record.runner_id && s.scope_fingerprint.is_none())
+}
+
+/// Converts the authoritative local `AgentSnapshot` and enrolled runner registry into a
+/// bounded, privacy-safe v0.4-A `MeshNodeSnapshotUpload` using node-scoped opaque runner keys.
+#[allow(clippy::too_many_arguments)]
+pub fn build_mesh_snapshot_upload(
+    snapshot: &AgentSnapshot,
+    records: &[RunnerRecord],
+    sync_statuses: &[RunnerAdmissionSyncStatus],
+    node_id: &str,
+    node_salt: &str,
+    display_alias: Option<String>,
+    session_epoch: u64,
+    sequence: u64,
+    observed_at_unix_ms: u64,
+) -> MeshNodeSnapshotUpload {
+    let health = match snapshot.health {
+        AgentHealth::Starting => MeshHealthState::Starting,
+        AgentHealth::Healthy => MeshHealthState::Healthy,
+        AgentHealth::Degraded => MeshHealthState::Degraded,
+        AgentHealth::Unhealthy => MeshHealthState::Unhealthy,
+    };
+
+    let host = MeshHostSummary {
+        os: std::env::consts::OS.to_owned(),
+        arch: std::env::consts::ARCH.to_owned(),
+        logical_cpu_count: snapshot.resource_capabilities.logical_cpu_count,
+        windows_build: if snapshot.resource_capabilities.platform_is_windows {
+            Some(snapshot.resource_capabilities.windows_build)
+        } else {
+            None
+        },
+        cpu_utilization_percent: None,
+        memory_total_mib: None,
+        memory_available_mib: None,
+    };
+
+    let activity = MeshActivitySummary {
+        engine_mode: serialize_enum_token(&snapshot.auto_policy_status.engine_mode),
+        effective_activity: serialize_enum_token(&snapshot.auto_policy_status.effective_activity),
+        power_context: serialize_enum_token(&snapshot.auto_policy_status.power_context),
+        battery_percent: snapshot.auto_policy_status.battery_percent,
+        session_context: serialize_enum_token(&snapshot.auto_policy_status.session_context),
+        evidence_fresh: snapshot.auto_policy_status.evidence_fresh,
+    };
+
+    let policy = MeshPolicySummary {
+        user_mode: serialize_enum_token(&snapshot.user_mode),
+        zen: serialize_enum_token(&snapshot.zen),
+        desired_node_state: serialize_enum_token(&snapshot.desired_node_state),
+        achieved_node_state: snapshot
+            .achieved_node_state
+            .map(|s| serialize_enum_token(&s)),
+        allow_new_work: snapshot.admission.allow_new_work,
+        active_resource_profile: serialize_enum_token(&snapshot.active_resource_profile),
+        resource_control_enabled: snapshot.resource_policy.enabled,
+        reason_code: snapshot.admission.reason_code.as_str().to_owned(),
+    };
+
+    let resource_capabilities = MeshResourceCapabilitiesSummary {
+        job_object_cpu_rate: serialize_enum_token(
+            &snapshot.resource_capabilities.job_object_cpu_rate,
+        ),
+        process_priority: serialize_enum_token(&snapshot.resource_capabilities.process_priority),
+        eco_qos: serialize_enum_token(&snapshot.resource_capabilities.eco_qos),
+        memory_monitoring: serialize_enum_token(&snapshot.resource_capabilities.memory_monitoring),
+        requires_elevation: snapshot.resource_capabilities.requires_elevation,
+    };
+
+    let runners = records
+        .iter()
+        .filter(|r| r.is_active_enrollment())
+        .take(runnermesh_protocol::MAX_RUNNERS_PER_NODE)
+        .map(|record| {
+            let backend_kind = match &record.backend {
+                crate::RegistryBackendBinding::WindowsService { .. } => {
+                    "windows-service".to_owned()
+                }
+                crate::RegistryBackendBinding::UserSession => "user-session".to_owned(),
+            };
+            let fp = scope_fingerprint(&record.registration_scope);
+            let sync = find_scoped_sync_status(sync_statuses, record, &fp);
+            let res = snapshot
+                .runner_resource_controls
+                .iter()
+                .find(|c| c.local_runner_key == record.local_runner_key);
+            let runner_key = derive_opaque_runner_key(
+                node_salt,
+                &fp,
+                record.runner_id,
+                &record.local_runner_key,
+            );
+            let worker_busy = sync
+                .and_then(|s| s.runner_busy)
+                .or_else(|| res.map(|r| r.tracked_worker_pid.is_some()));
+            let reachability = match worker_busy {
+                Some(true) => MeshRunnerReachability::Busy,
+                Some(false) => {
+                    if sync.is_some() || res.is_some() {
+                        MeshRunnerReachability::Listening
+                    } else {
+                        MeshRunnerReachability::Unknown
+                    }
+                }
+                None => MeshRunnerReachability::Unknown,
+            };
+            MeshRunnerSummary {
+                runner_key,
+                backend_kind,
+                desired_enabled: record.desired_enabled,
+                managed_admission: record.managed_admission,
+                reachability,
+                worker_busy,
+                admission_sync_state: serialize_enum_token(
+                    &sync
+                        .map(|s| s.sync_state)
+                        .unwrap_or(AdmissionSyncState::Unknown),
+                ),
+                selector_present: sync.and_then(|s| s.selector_present),
+                resource_target_profile: res.map(|r| serialize_enum_token(&r.target_profile)),
+                resource_effective_state: res.map(|r| serialize_enum_token(&r.effective_state)),
+                effective_cpu_max_percent: res.and_then(|r| r.effective_cpu_max_percent),
+                memory_working_set_mib: res
+                    .and_then(|r| r.memory_working_set_bytes)
+                    .map(|bytes| bytes / (1024 * 1024)),
+                reason_code: res
+                    .and_then(|r| r.reason_code.as_ref().map(|c| c.as_str().to_owned()))
+                    .or_else(|| {
+                        sync.and_then(|s| s.reason_code.as_ref().map(|c| c.as_str().to_owned()))
+                    }),
+            }
+        })
+        .collect();
+
+    MeshNodeSnapshotUpload {
+        schema_version: MESH_PROTOCOL_SCHEMA_VERSION,
+        node_id: node_id.to_owned(),
+        display_alias,
+        session_epoch,
+        sequence,
+        agent_version: snapshot.build.version.clone(),
+        agent_commit: snapshot.build.commit.clone(),
+        observed_at_unix_ms,
+        health,
+        health_reason_code: snapshot
+            .health_reason_code
+            .as_ref()
+            .map(|r| r.as_str().to_owned()),
+        host,
+        activity,
+        policy,
+        resource_capabilities,
+        runners,
+    }
+}
+
+fn serialize_enum_token<T: Serialize>(value: &T) -> String {
+    serde_json::to_string(value)
+        .map(|s| s.trim_matches('"').to_owned())
+        .unwrap_or_else(|_| "UNKNOWN".to_owned())
 }
 
 #[cfg(test)]
@@ -245,6 +446,8 @@ mod tests {
             },
             policy_history: Vec::new(),
             admission_sync_statuses: Vec::new(),
+            mesh_config: crate::MeshConnectorConfig::default(),
+            mesh_status: crate::MeshConnectorStatus::default(),
         };
 
         let record = RunnerRecord {
