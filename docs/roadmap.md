@@ -1,8 +1,8 @@
 # RunnerMesh product roadmap — v0.1 through v1.0
 
-> **Planning roadmap, not a claim that future features are implemented.** The Owner-approved [v0.3–v0.5 delivery plan](../goals/RM-V03-V05-DELIVERY-PLAN.md) and [next bounded activation + v0.4-A train](../goals/RM-V03-LIVE-AND-V04A-MESH-TRAIN-001.md) govern the next development sequence. The [execution ledger](../goals/RM-V0_1-EXECUTION-STATUS.md) preserves accepted evidence; the [historical portfolio plan](../goals/RM-END-TO-END-DELIVERY-PLAN.md) remains a reference for later versions and historical work.
+> **Planning roadmap, not a claim that future features are implemented.** The Owner-approved [v0.3–v0.5 delivery plan](../goals/RM-V03-V05-DELIVERY-PLAN.md) and [next first-use and managed deployment closeout](../goals/RM-V04A-FIRST-USE-AND-DEPLOYMENT-001.md) govern the next development sequence. The [execution ledger](../goals/RM-V0_1-EXECUTION-STATUS.md) preserves accepted evidence; the [historical portfolio plan](../goals/RM-END-TO-END-DELIVERY-PLAN.md) remains a reference for later versions and historical work.
 
-Planning update: **2026-12-20 (v0.4-A headless Mesh observation `0.4.0-rc.1` source candidate on `main`)**. Historical dual-track development has ended: `feat/lrm-productization` (`0.2.0-rc.5` baseline) has been consolidated onto `main` as the single product track. Standalone `v0.1.0` release publication is retired while preserving all v0.1 safety contracts (`runnermesh-admit`, two-phase withdrawal, non-destructive Worker handling, immutable versioned installs) and historical H1 qualification evidence. The detailed multi-runner design is [ADR 0005](adr/0005-local-multi-runner-lifecycle.md).
+Planning update: **2026-12-20 (v0.4-A source accepted; first-use and managed deployment closeout next)**. Historical dual-track development has ended: `feat/lrm-productization` (`0.2.0-rc.5` baseline) has been consolidated onto `main` as the single product track. Standalone `v0.1.0` release publication is retired while preserving all v0.1 safety contracts (`runnermesh-admit`, two-phase withdrawal, non-destructive Worker handling, immutable versioned installs) and historical H1 qualification evidence. The detailed multi-runner design is [ADR 0005](adr/0005-local-multi-runner-lifecycle.md).
 
 ## Why these stages
 
@@ -77,6 +77,10 @@ single GUI in existing Desktop (Local/Mesh views). No Web Console.
 - [x] Opt-in non-blocking Agent outbound publisher (`mesh.enabled = false` default), strict TLS off-loopback, read-only Desktop Mesh view (working in management-only mode without a local Agent), and read-only `runnermesh mesh` CLI.
 - [x] Independent Linux x64 headless Hub package (`runnermesh-hub`, hardened `systemd` unit, example config, `doctor`, SQLite backup/restore & deployment-manager contract) alongside paired Windows Node `0.4.0-rc.1`, plus synthetic multi-node loopback E2E verification.
 - [ ] Real Hub server deployment and live multi-device enrollment (unproven; requires separate Owner deployment authorization).
+
+### v0.4-A closeout — first use and managed deployment
+
+[Executable Goal Train](../goals/RM-V04A-FIRST-USE-AND-DEPLOYMENT-001.md); [external lifecycle contract](../goals/RM-V04A-HUB-LIFECYCLE-HANDOFF.md). Fix supported secure enrollment/viewer setup, bounded retention and operational lifecycle gaps toward `0.4.0-rc.2`. Prepare a native headless Hub deployment under existing external service management, with exact Owner approval, no interference with neighboring services, separate verified Node activation, and actual Owner experience. Real deployment and enrollment remain UNPROVEN; Headscale deferred. No Web UI, remote commands or public Release.
 
 ### v0.4-B — Mesh remote management
 

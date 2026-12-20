@@ -1,6 +1,6 @@
 # RM-V04A-MESH-OBSERVATION-001 — first headless Hub and read-only Mesh
 
-Status: **Owner-approved source-development Goal; next after bounded v0.3 activation decision.**
+Status: **Source, CI and isolated candidate accepted** (PR #86, `main` `a3037dc364d44651aebceeb23c3acf13cbc81c30`, CI 50602570061; Node artifact 17356552497 and Hub artifact 17356386531). Real activation/deployment/enrollment unproven. Historical implementation contract below; next [first-use and managed deployment](RM-V04A-FIRST-USE-AND-DEPLOYMENT-001.md).
 
 ## Authoritative start and scope
 

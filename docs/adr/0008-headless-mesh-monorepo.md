@@ -1,6 +1,6 @@
 # ADR 0008 — Headless Mesh Hub in the RunnerMesh monorepo
 
-Status: **Accepted design direction (implementation deferred until v0.4)**
+Status: **Accepted design; v0.4-A source implementation accepted at `0.4.0-rc.1`.** Read-only observation present; actual managed deployment and real multi-device enrollment pending. Remote management remains deferred.
 
 ## Context
 
