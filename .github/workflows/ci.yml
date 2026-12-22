@@ -320,7 +320,7 @@ jobs:
           import json, sys
           d = json.loads(sys.argv[1])
           assert d["ok"] is True, d
-          assert d["schema_version"] == 1, d
+          assert d["schema_version"] == 2, d
           assert d["integrity_check"] == "ok", d
           ' "$doc_json"
 
