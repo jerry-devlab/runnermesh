@@ -2,6 +2,7 @@ import {
   classifyMeshError,
   filterMeshNodes,
   formatOptionalMetric,
+  formatRemoteCommandKind,
   looksLikeRawSecret,
   validateHubUrl,
   validatePublishConfig,
@@ -14,6 +15,7 @@ function assert(condition: unknown, message: string) {
 }
 
 assert(looksLikeRawSecret('rmv_' + 'a'.repeat(64)) === true, 'raw rmv_ token must be rejected')
+assert(looksLikeRawSecret('rmm_' + 'b'.repeat(64)) === true, 'raw rmm_ token must be rejected')
 assert(looksLikeRawSecret('ghp_secret') === true, 'raw ghp_ PAT must be rejected')
 assert(looksLikeRawSecret('runnermesh-hub-viewer') === false, 'opaque credential key allowed')
 
@@ -84,5 +86,15 @@ assert(classifyMeshError('http 401 hub-token-revoked', 'en').kind === 'auth-revo
 assert(classifyMeshError('mesh-credential-not-found', 'zh').kind === 'credential-missing', 'missing vault key maps cleanly')
 assert(classifyMeshError('mesh-winhttp-send-failed', 'en').kind === 'hub-offline', 'transport error maps to hub-offline')
 assert(classifyMeshError('expected-viewer-read-token-rmv', 'en').kind === 'wrong-scope', 'wrong token prefix maps cleanly')
+assert(classifyMeshError('expected-manager-control-token-rmm', 'en').kind === 'wrong-scope', 'wrong manager token prefix maps cleanly')
+assert(classifyMeshError('http 403 hub-node-remote-control-not-consented', 'en').kind === 'auth-revoked-or-expired', 'missing node consent maps cleanly')
+assert(
+  validateViewerConfig({ hub_url: 'https://hub.example', credential_key: 'runnermesh-mesh-viewer', allow_insecure_loopback: false, manager_credential_key: 'rmm_' + 'c'.repeat(64) }, 'en') !== null,
+  'viewer config rejects raw rmm_ in manager_credential_key',
+)
+assert(
+  formatRemoteCommandKind({ action: 'set-mode', mode: 'work' }, 'en').includes('work'),
+  'command kind formats cleanly',
+)
 
 console.log('mesh helper tests passed')

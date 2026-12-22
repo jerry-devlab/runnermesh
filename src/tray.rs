@@ -1296,6 +1296,7 @@ mod tests {
             admission_sync_statuses: Vec::new(),
             mesh_config: crate::MeshConnectorConfig::default(),
             mesh_status: crate::MeshConnectorStatus::default(),
+            policy_revision: 1,
         }
     }
 

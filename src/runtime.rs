@@ -475,6 +475,9 @@ pub struct AgentSnapshot {
     /// Truthful status of the outbound Mesh observation connector.
     #[serde(default)]
     pub mesh_status: crate::MeshConnectorStatus,
+    /// Monotonic local policy revision bumped on every accepted policy mutation (v0.4-B optimistic concurrency).
+    #[serde(default)]
+    pub policy_revision: u64,
 }
 
 /// A machine-readable doctor check result.
@@ -927,6 +930,7 @@ mod tests {
             admission_sync_statuses: Vec::new(),
             mesh_config: crate::MeshConnectorConfig::default(),
             mesh_status: crate::MeshConnectorStatus::default(),
+            policy_revision: 1,
         }
     }
 

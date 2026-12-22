@@ -267,6 +267,8 @@ pub fn build_mesh_snapshot_upload(
         active_resource_profile: serialize_enum_token(&snapshot.active_resource_profile),
         resource_control_enabled: snapshot.resource_policy.enabled,
         reason_code: snapshot.admission.reason_code.as_str().to_owned(),
+        policy_revision: snapshot.policy_revision,
+        remote_control_enabled: snapshot.mesh_config.remote_control_enabled,
     };
 
     let resource_capabilities = MeshResourceCapabilitiesSummary {
@@ -448,6 +450,7 @@ mod tests {
             admission_sync_statuses: Vec::new(),
             mesh_config: crate::MeshConnectorConfig::default(),
             mesh_status: crate::MeshConnectorStatus::default(),
+            policy_revision: 1,
         };
 
         let record = RunnerRecord {

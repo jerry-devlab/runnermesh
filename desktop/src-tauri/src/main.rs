@@ -509,12 +509,15 @@ fn main() {
             mesh::mesh_health,
             mesh::mesh_test_connection,
             mesh::mesh_prompt_import_viewer,
+            mesh::mesh_prompt_import_manager,
             mesh::mesh_disconnect_viewer,
             mesh::mesh_prepare_node_identity,
             mesh::mesh_prompt_register_node,
             mesh::mesh_nodes,
             mesh::mesh_node_detail,
-            mesh::mesh_node_history
+            mesh::mesh_node_history,
+            mesh::mesh_node_commands,
+            mesh::mesh_send_remote_command
         ])
         .run(tauri::generate_context!())
         .expect("start RunnerMesh desktop");

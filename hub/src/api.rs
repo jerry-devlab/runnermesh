@@ -1,10 +1,10 @@
-//! Pure headless HTTP JSON router for `runnermesh-hub` (v0.4-A).
+//! Pure headless HTTP JSON router for `runnermesh-hub` (v0.4-A / v0.4-B).
 //!
 //! Security boundaries:
 //! - Minimal non-identifying `GET /api/v1/health` only; all other routes require `Authorization: Bearer`.
 //! - Rejects query-string credential attempts (`?token=`, `?access_token=`, etc.).
 //! - Strict 128 KiB body limit (`MAX_SNAPSHOT_PAYLOAD_BYTES`) and bounded per-principal rate limiter.
-//! - Zero HTML routes, zero browser assets, zero remote command/control endpoints.
+//! - Zero HTML routes, zero browser assets; bounded opt-in remote commands require `manager-control` scope + node consent.
 
 use std::{
     collections::HashMap,
@@ -20,9 +20,9 @@ use axum::{
     Json, Router,
 };
 use runnermesh_protocol::{
-    HubHealthResponse, HubVersionResponse, MeshNodeSnapshotUpload, NodeRegisterRequest,
-    MAX_HISTORY_LIMIT, MAX_NODES_PAGE_LIMIT, MAX_SNAPSHOT_PAYLOAD_BYTES,
-    MESH_PROTOCOL_SCHEMA_VERSION,
+    CommandReceiptRequest, CreateRemoteCommandRequest, HubHealthResponse, HubVersionResponse,
+    MeshNodeSnapshotUpload, NodeRegisterRequest, MAX_COMMANDS_HISTORY_LIMIT, MAX_HISTORY_LIMIT,
+    MAX_NODES_PAGE_LIMIT, MAX_SNAPSHOT_PAYLOAD_BYTES, MESH_PROTOCOL_SCHEMA_VERSION,
 };
 use serde::{Deserialize, Serialize};
 
@@ -170,6 +170,15 @@ pub fn build_router(state: Arc<HubAppState>) -> Router {
         .route("/api/v1/nodes", get(list_nodes))
         .route("/api/v1/nodes/{id}", get(get_node))
         .route("/api/v1/nodes/{id}/history", get(get_node_history))
+        .route(
+            "/api/v1/nodes/{id}/commands",
+            get(list_node_commands).post(create_remote_command),
+        )
+        .route(
+            "/api/v1/nodes/{id}/commands/pending",
+            get(get_pending_commands),
+        )
+        .route("/api/v1/nodes/{id}/receipts", post(post_command_receipt))
         .layer(DefaultBodyLimit::max(MAX_SNAPSHOT_PAYLOAD_BYTES))
         .with_state(state)
 }
@@ -180,6 +189,7 @@ fn looks_like_secret_value(val: &str) -> bool {
         "rmb_",
         "rmn_",
         "rmv_",
+        "rmm_",
         "ghp_",
         "github_pat_",
         "gho_",
@@ -385,6 +395,81 @@ async fn get_node_history(
     Ok(Json(resp))
 }
 
+#[derive(Deserialize)]
+struct CommandsQuery {
+    limit: Option<usize>,
+}
+
+/// Issues a bounded, typed v0.4-B remote management command (`manager-control` scope ONLY).
+async fn create_remote_command(
+    State(state): State<Arc<HubAppState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Query(raw_q): Query<HashMap<String, String>>,
+    Json(req): Json<CreateRemoteCommandRequest>,
+) -> Result<Json<runnermesh_protocol::MeshRemoteCommandRecord>, ApiError> {
+    reject_query_secrets(&raw_q)?;
+    let token = extract_bearer(&headers)?;
+    let now = (state.clock)();
+    let principal = authenticate_with_rate_limit(&state, token, now)?;
+    let rec = state
+        .store
+        .create_remote_command(&principal, &id, &req, now)?;
+    Ok(Json(rec))
+}
+
+/// Lists recent remote commands and redacted receipts for one node (`viewer-read` or `manager-control`).
+async fn list_node_commands(
+    State(state): State<Arc<HubAppState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Query(raw_q): Query<HashMap<String, String>>,
+    Query(q): Query<CommandsQuery>,
+) -> Result<Json<runnermesh_protocol::NodeCommandsListResponse>, ApiError> {
+    reject_query_secrets(&raw_q)?;
+    let token = extract_bearer(&headers)?;
+    let now = (state.clock)();
+    let principal = authenticate_with_rate_limit(&state, token, now)?;
+    let limit = q.limit.unwrap_or(50).min(MAX_COMMANDS_HISTORY_LIMIT);
+    let resp = state
+        .store
+        .list_node_commands(&principal, &id, limit, now)?;
+    Ok(Json(resp))
+}
+
+/// Polls active non-expired `PENDING` commands for the bound node (`node-write` for `{id}` ONLY).
+async fn get_pending_commands(
+    State(state): State<Arc<HubAppState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Query(raw_q): Query<HashMap<String, String>>,
+) -> Result<Json<runnermesh_protocol::PendingCommandsResponse>, ApiError> {
+    reject_query_secrets(&raw_q)?;
+    let token = extract_bearer(&headers)?;
+    let now = (state.clock)();
+    let principal = authenticate_with_rate_limit(&state, token, now)?;
+    let resp = state.store.get_pending_commands(&principal, &id, now)?;
+    Ok(Json(resp))
+}
+
+/// Submits a redacted execution receipt for a command targeting `{id}` (`node-write` for `{id}` ONLY).
+async fn post_command_receipt(
+    State(state): State<Arc<HubAppState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Query(raw_q): Query<HashMap<String, String>>,
+    Json(receipt): Json<CommandReceiptRequest>,
+) -> Result<Json<runnermesh_protocol::MeshRemoteCommandRecord>, ApiError> {
+    reject_query_secrets(&raw_q)?;
+    let token = extract_bearer(&headers)?;
+    let now = (state.clock)();
+    let principal = authenticate_with_rate_limit(&state, token, now)?;
+    let rec = state
+        .store
+        .submit_command_receipt(&principal, &id, &receipt, now)?;
+    Ok(Json(rec))
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -461,6 +546,8 @@ mod tests {
                 active_resource_profile: "idle".to_owned(),
                 resource_control_enabled: false,
                 reason_code: "auto-verified-idle".to_owned(),
+                policy_revision: 1,
+                remote_control_enabled: false,
             },
             resource_capabilities: MeshResourceCapabilitiesSummary::default(),
             runners: vec![MeshRunnerSummary {
@@ -817,6 +904,280 @@ mod tests {
         )
         .await;
         assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn v04b_remote_commands_enforce_scope_consent_expiry_idempotency_and_receipts() {
+        use runnermesh_protocol::{
+            MeshCommandStatus, MeshRemoteCommandKind, MeshRemoteCommandRecord,
+            NodeCommandsListResponse, PendingCommandsResponse,
+        };
+
+        let dir = temp_hub_dir("v04b-commands");
+        let clock_ms = Arc::new(AtomicU64::new(1_700_000_000_000));
+        let clock_fn = {
+            let c = Arc::clone(&clock_ms);
+            Arc::new(move || c.load(Ordering::SeqCst))
+        };
+
+        let store = Arc::new(HubStore::open(&dir, HubPolicyBounds::default()).unwrap());
+        let app = build_router(HubAppState::with_clock(Arc::clone(&store), clock_fn));
+
+        let now = clock_ms.load(Ordering::SeqCst);
+        let boot_a = store
+            .provision_node_bootstrap("node-alpha-0001", Some("ws-a".to_owned()), 300, now)
+            .unwrap();
+        let boot_b = store
+            .provision_node_bootstrap("node-beta-0002", Some("ws-b".to_owned()), 300, now)
+            .unwrap();
+        let viewer = store
+            .provision_viewer("readonly-viewer", None, now)
+            .unwrap();
+        let manager = store
+            .provision_manager("operator-manager", None, now)
+            .unwrap();
+
+        let (_, body_a) = send_json(
+            &app,
+            Method::POST,
+            "/api/v1/nodes/register",
+            Some(&boot_a.bootstrap_token),
+            Some(
+                serde_json::to_string(&NodeRegisterRequest {
+                    schema_version: MESH_PROTOCOL_SCHEMA_VERSION,
+                    node_id: "node-alpha-0001".to_owned(),
+                    display_alias: Some("ws-a".to_owned()),
+                    agent_version: "0.4.0-rc.3".to_owned(),
+                })
+                .unwrap(),
+            ),
+        )
+        .await;
+        let reg_a: NodeRegisterResponse = serde_json::from_str(&body_a).unwrap();
+
+        let (_, body_b) = send_json(
+            &app,
+            Method::POST,
+            "/api/v1/nodes/register",
+            Some(&boot_b.bootstrap_token),
+            Some(
+                serde_json::to_string(&NodeRegisterRequest {
+                    schema_version: MESH_PROTOCOL_SCHEMA_VERSION,
+                    node_id: "node-beta-0002".to_owned(),
+                    display_alias: Some("ws-b".to_owned()),
+                    agent_version: "0.4.0-rc.3".to_owned(),
+                })
+                .unwrap(),
+            ),
+        )
+        .await;
+        let reg_b: NodeRegisterResponse = serde_json::from_str(&body_b).unwrap();
+
+        let snap_no_consent = sample_snapshot("node-alpha-0001", 1, 1, "scope-a", 1);
+        let (st, _) = send_json(
+            &app,
+            Method::POST,
+            "/api/v1/nodes/node-alpha-0001/snapshot",
+            Some(&reg_a.node_token),
+            Some(serde_json::to_string(&snap_no_consent).unwrap()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        let cmd_req = CreateRemoteCommandRequest {
+            schema_version: MESH_PROTOCOL_SCHEMA_VERSION,
+            idempotency_key: Some("idem-1".to_owned()),
+            ttl_secs: 60,
+            expected_policy_revision: Some(1),
+            kind: MeshRemoteCommandKind::SetMode {
+                mode: "work".to_owned(),
+            },
+        };
+
+        // 1. Viewer CANNOT issue commands (403).
+        let (st, _) = send_json(
+            &app,
+            Method::POST,
+            "/api/v1/nodes/node-alpha-0001/commands",
+            Some(&viewer.viewer_token),
+            Some(serde_json::to_string(&cmd_req).unwrap()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        // 2. Manager CANNOT command a node without local consent (403).
+        let (st, body) = send_json(
+            &app,
+            Method::POST,
+            "/api/v1/nodes/node-alpha-0001/commands",
+            Some(&manager.manager_token),
+            Some(serde_json::to_string(&cmd_req).unwrap()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert!(body.contains("hub-node-remote-control-not-consented"));
+
+        // 3. Node A explicitly opts in.
+        let mut snap_consent = sample_snapshot("node-alpha-0001", 1, 2, "scope-a", 1);
+        snap_consent.policy.remote_control_enabled = true;
+        snap_consent.policy.policy_revision = 2;
+        let (st, _) = send_json(
+            &app,
+            Method::POST,
+            "/api/v1/nodes/node-alpha-0001/snapshot",
+            Some(&reg_a.node_token),
+            Some(serde_json::to_string(&snap_consent).unwrap()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        // 4. Manager enqueues command; identical idempotency_key returns same record.
+        let (st, body1) = send_json(
+            &app,
+            Method::POST,
+            "/api/v1/nodes/node-alpha-0001/commands",
+            Some(&manager.manager_token),
+            Some(serde_json::to_string(&cmd_req).unwrap()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let rec1: MeshRemoteCommandRecord = serde_json::from_str(&body1).unwrap();
+        assert_eq!(rec1.status, MeshCommandStatus::Pending);
+
+        let (st, body2) = send_json(
+            &app,
+            Method::POST,
+            "/api/v1/nodes/node-alpha-0001/commands",
+            Some(&manager.manager_token),
+            Some(serde_json::to_string(&cmd_req).unwrap()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let rec2: MeshRemoteCommandRecord = serde_json::from_str(&body2).unwrap();
+        assert_eq!(rec1.command_id, rec2.command_id);
+
+        // Reusing the same idempotency_key with a DIFFERENT payload MUST fail with 409 Conflict!
+        let mut conflicting_req = cmd_req.clone();
+        conflicting_req.kind = MeshRemoteCommandKind::SetMode {
+            mode: "gaming".to_owned(),
+        };
+        let (st, _) = send_json(
+            &app,
+            Method::POST,
+            "/api/v1/nodes/node-alpha-0001/commands",
+            Some(&manager.manager_token),
+            Some(serde_json::to_string(&conflicting_req).unwrap()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT);
+
+        // 5. Cross-node polling and manager receipt forgery MUST fail (403).
+        let (st, _) = send_json(
+            &app,
+            Method::GET,
+            "/api/v1/nodes/node-alpha-0001/commands/pending",
+            Some(&reg_b.node_token),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        let receipt = CommandReceiptRequest {
+            schema_version: MESH_PROTOCOL_SCHEMA_VERSION,
+            command_id: rec1.command_id.clone(),
+            status: MeshCommandStatus::Applied,
+            reason_code: "remote-mode-applied".to_owned(),
+            observed_policy_revision: Some(3),
+            observed_user_mode: Some("work".to_owned()),
+            observed_allow_new_work: Some(true),
+            executed_at_unix_ms: now + 1000,
+        };
+        let (st, _) = send_json(
+            &app,
+            Method::POST,
+            "/api/v1/nodes/node-alpha-0001/receipts",
+            Some(&manager.manager_token),
+            Some(serde_json::to_string(&receipt).unwrap()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        // 6. Node A polls pending and posts Applied receipt.
+        let (st, pend_body) = send_json(
+            &app,
+            Method::GET,
+            "/api/v1/nodes/node-alpha-0001/commands/pending",
+            Some(&reg_a.node_token),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let pend: PendingCommandsResponse = serde_json::from_str(&pend_body).unwrap();
+        assert_eq!(pend.commands.len(), 1);
+
+        let (st, done_body) = send_json(
+            &app,
+            Method::POST,
+            "/api/v1/nodes/node-alpha-0001/receipts",
+            Some(&reg_a.node_token),
+            Some(serde_json::to_string(&receipt).unwrap()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let done: MeshRemoteCommandRecord = serde_json::from_str(&done_body).unwrap();
+        assert_eq!(done.status, MeshCommandStatus::Applied);
+
+        // 7. Expired command is never delivered after reconnect.
+        let exp_req = CreateRemoteCommandRequest {
+            schema_version: MESH_PROTOCOL_SCHEMA_VERSION,
+            idempotency_key: Some("idem-expire".to_owned()),
+            ttl_secs: 30,
+            expected_policy_revision: None,
+            kind: MeshRemoteCommandKind::RequestNaturalDrain,
+        };
+        let (st, exp_body) = send_json(
+            &app,
+            Method::POST,
+            "/api/v1/nodes/node-alpha-0001/commands",
+            Some(&manager.manager_token),
+            Some(serde_json::to_string(&exp_req).unwrap()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let exp_rec: MeshRemoteCommandRecord = serde_json::from_str(&exp_body).unwrap();
+
+        clock_ms.fetch_add(35_000, Ordering::SeqCst);
+        let (st, pend_after) = send_json(
+            &app,
+            Method::GET,
+            "/api/v1/nodes/node-alpha-0001/commands/pending",
+            Some(&reg_a.node_token),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let pend_after: PendingCommandsResponse = serde_json::from_str(&pend_after).unwrap();
+        assert!(pend_after.commands.is_empty());
+
+        let (st, list_body) = send_json(
+            &app,
+            Method::GET,
+            "/api/v1/nodes/node-alpha-0001/commands?limit=10",
+            Some(&viewer.viewer_token),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let list: NodeCommandsListResponse = serde_json::from_str(&list_body).unwrap();
+        assert_eq!(list.total, 2);
+        let expired_row = list
+            .commands
+            .iter()
+            .find(|c| c.command_id == exp_rec.command_id)
+            .unwrap();
+        assert_eq!(expired_row.status, MeshCommandStatus::Expired);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

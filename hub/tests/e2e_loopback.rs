@@ -154,6 +154,8 @@ fn build_snap(
             active_resource_profile: if allow_new_work { "idle" } else { "work" }.to_owned(),
             resource_control_enabled: false,
             reason_code: "auto-verified-idle".to_owned(),
+            policy_revision: 1,
+            remote_control_enabled: false,
         },
         resource_capabilities: MeshResourceCapabilitiesSummary::default(),
         runners: vec![MeshRunnerSummary {
@@ -598,4 +600,56 @@ fn readonly_status_offline_retention_prune_and_online_backup_restore() {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(backup_file.parent().unwrap());
     let _ = std::fs::remove_dir_all(&restore_dir);
+}
+
+#[test]
+fn sqlite_v1_to_v2_migration_preserves_existing_viewer_credentials_and_enables_manager_scope() {
+    let dir = temp_dir("v1-to-v2-migrate");
+    let db_path = dir.join("hub.db");
+    let legacy_viewer_token = format!("rmv_{}", "a".repeat(64));
+    let legacy_hash = runnermesh_hub::db::sha256_hex(&legacy_viewer_token);
+
+    // Seed an exact 0.4.0-rc.2 v1 schema database with the strict v1 CHECK constraint.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at_ms INTEGER NOT NULL);
+             CREATE TABLE bootstrap_tokens (token_id TEXT PRIMARY KEY, node_id TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE, display_alias TEXT, created_at_ms INTEGER NOT NULL, expires_at_ms INTEGER NOT NULL, used_at_ms INTEGER, revoked_at_ms INTEGER);
+             CREATE TABLE nodes (node_id TEXT PRIMARY KEY, display_alias TEXT, created_at_ms INTEGER NOT NULL, last_registered_at_ms INTEGER NOT NULL, current_session_epoch INTEGER NOT NULL, last_sequence INTEGER NOT NULL, last_received_at_ms INTEGER, latest_snapshot_json TEXT, revoked_at_ms INTEGER);
+             CREATE TABLE credentials (token_id TEXT PRIMARY KEY, scope TEXT NOT NULL CHECK (scope IN ('node-write', 'viewer-read')), node_id TEXT, token_hash TEXT NOT NULL UNIQUE, label TEXT, created_at_ms INTEGER NOT NULL, expires_at_ms INTEGER, revoked_at_ms INTEGER, last_used_at_ms INTEGER);
+             CREATE TABLE snapshot_history (id INTEGER PRIMARY KEY AUTOINCREMENT, node_id TEXT NOT NULL REFERENCES nodes(node_id) ON DELETE CASCADE, received_at_ms INTEGER NOT NULL, session_epoch INTEGER NOT NULL, sequence INTEGER NOT NULL, point_json TEXT NOT NULL);
+             INSERT INTO schema_migrations (version, applied_at_ms) VALUES (1, 1700000000000);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO credentials (token_id, scope, node_id, token_hash, label, created_at_ms)
+             VALUES ('vt-legacy0001', 'viewer-read', NULL, ?1, 'legacy-viewer', 1700000000000)",
+            rusqlite::params![legacy_hash],
+        )
+        .unwrap();
+    }
+
+    // Open with v2 HubStore -> migrates cleanly in place!
+    let store = HubStore::open(&dir, HubPolicyBounds::default()).unwrap();
+    let doc = store.doctor().unwrap();
+    assert!(doc.ok);
+    assert_eq!(doc.schema_version, 2);
+
+    // Existing v1 viewer token STILL authenticates!
+    let p = store
+        .authenticate(&legacy_viewer_token, 1_700_000_010_000)
+        .unwrap();
+    assert_eq!(p.token_id, "vt-legacy0001");
+
+    // Newly minted manager-control token works cleanly on upgraded DB!
+    let mgr = store
+        .provision_manager("migrated-manager", None, 1_700_000_010_000)
+        .unwrap();
+    let mp = store
+        .authenticate(&mgr.manager_token, 1_700_000_010_000)
+        .unwrap();
+    assert_eq!(mp.token_id, mgr.token_id);
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
 }

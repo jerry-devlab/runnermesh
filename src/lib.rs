@@ -166,15 +166,17 @@ pub use mesh_client::{
     DEFAULT_HUB_HTTP_TIMEOUT,
 };
 pub use mesh_connector::{
-    BackgroundMeshConnector, MeshConnectorConfig, MeshConnectorState, MeshConnectorStatus,
+    BackgroundMeshConnector, InboundRemoteCommand, MeshConnectorConfig, MeshConnectorState,
+    MeshConnectorStatus,
 };
 pub use mesh_onboarding::{
-    clear_viewer_config_file, default_viewer_config_path, enroll_node, import_viewer_credential,
-    load_viewer_config_file, prepare_node_identity, read_secret_from_reader,
-    save_viewer_config_file, validate_owned_mesh_credential_key, InMemoryMeshCredentialStore,
-    MeshCredentialStore, MeshOnboardingError, MeshViewerConfig, NodeEnrollmentReceipt,
-    NodeEnrollmentRequest, PreparedNodeIdentity, ViewerConnectionCheck, ViewerImportReceipt,
-    DEFAULT_MESH_VIEWER_CREDENTIAL_KEY, MESH_CREDENTIAL_KEY_PREFIX,
+    clear_viewer_config_file, default_viewer_config_path, enroll_node, import_manager_credential,
+    import_viewer_credential, load_viewer_config_file, prepare_node_identity,
+    read_secret_from_reader, save_viewer_config_file, validate_owned_mesh_credential_key,
+    InMemoryMeshCredentialStore, MeshCredentialStore, MeshOnboardingError, MeshViewerConfig,
+    NodeEnrollmentReceipt, NodeEnrollmentRequest, PreparedNodeIdentity, ViewerConnectionCheck,
+    ViewerImportReceipt, DEFAULT_MESH_MANAGER_CREDENTIAL_KEY, DEFAULT_MESH_VIEWER_CREDENTIAL_KEY,
+    MESH_CREDENTIAL_KEY_PREFIX,
 };
 #[cfg(windows)]
 pub use mesh_onboarding::{

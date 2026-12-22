@@ -90,6 +90,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         admission_sync_statuses: Vec::new(),
         mesh_config: runnermesh::MeshConnectorConfig::default(),
         mesh_status: runnermesh::MeshConnectorStatus::default(),
+        policy_revision: 1,
     };
 
     let server = IpcServer::bind(IpcEndpoint::for_test_scope(format!(

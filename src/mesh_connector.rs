@@ -10,6 +10,7 @@
 //! - Stores only an opaque `credential_key` in `agent.json` — never a plaintext token.
 
 use std::{
+    collections::{HashSet, VecDeque},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Condvar, Mutex,
@@ -20,7 +21,8 @@ use std::{
 
 use runnermesh_protocol::{
     looks_like_secret, validate_display_alias, validate_hub_endpoint_url, validate_node_id,
-    MeshNodeSnapshotUpload, DEFAULT_HEARTBEAT_INTERVAL_SECS, MAX_HEARTBEAT_INTERVAL_SECS,
+    CommandReceiptRequest, MeshNodeSnapshotUpload, MeshRemoteCommandRecord,
+    DEFAULT_HEARTBEAT_INTERVAL_SECS, MAX_HEARTBEAT_INTERVAL_SECS, MAX_PENDING_COMMANDS_PER_NODE,
     MIN_HEARTBEAT_INTERVAL_SECS,
 };
 use serde::{Deserialize, Serialize};
@@ -59,6 +61,9 @@ pub struct MeshConnectorConfig {
     /// Explicit isolated loopback test opt-in for plain `http://127.0.0.1` / `localhost` / `[::1]`.
     #[serde(default)]
     pub allow_insecure_loopback: bool,
+    /// Explicit local opt-in consent for authorized v0.4-B remote management commands (ALWAYS defaults to `false`).
+    #[serde(default)]
+    pub remote_control_enabled: bool,
 }
 
 const fn default_heartbeat_secs() -> u64 {
@@ -77,6 +82,7 @@ impl Default for MeshConnectorConfig {
             session_epoch: 0,
             heartbeat_interval_secs: DEFAULT_HEARTBEAT_INTERVAL_SECS,
             allow_insecure_loopback: false,
+            remote_control_enabled: false,
         }
     }
 }
@@ -168,6 +174,19 @@ pub struct MeshConnectorStatus {
     pub last_hub_received_unix_ms: Option<u64>,
     pub consecutive_failures: u32,
     pub reason_code: Option<ReasonCode>,
+    #[serde(default)]
+    pub remote_control_enabled: bool,
+    #[serde(default)]
+    pub last_remote_command_id: Option<String>,
+}
+
+/// One polled inbound v0.4-B command anchored to a local monotonic deadline derived from
+/// Hub's own `server_time_unix_ms` so Hub-vs-Node wall-clock skew cannot falsely expire
+/// or over-extend commands.
+#[derive(Clone, Debug)]
+pub struct InboundRemoteCommand {
+    pub record: MeshRemoteCommandRecord,
+    pub deadline: Instant,
 }
 
 struct ConnectorShared {
@@ -176,6 +195,10 @@ struct ConnectorShared {
     force_send: bool,
     status: MeshConnectorStatus,
     next_sequence: u64,
+    inbound_commands: VecDeque<InboundRemoteCommand>,
+    seen_command_ids: HashSet<String>,
+    seen_command_order: VecDeque<String>,
+    outbound_receipts: VecDeque<(CommandReceiptRequest, u32)>,
 }
 
 fn normalized_semantic_snapshot(snapshot: &MeshNodeSnapshotUpload) -> MeshNodeSnapshotUpload {
@@ -238,6 +261,8 @@ impl BackgroundMeshConnector {
             last_hub_received_unix_ms: None,
             consecutive_failures: 0,
             reason_code: Some(static_reason("mesh-connector-starting")),
+            remote_control_enabled: config.remote_control_enabled,
+            last_remote_command_id: None,
         };
         let shared = Arc::new((
             Mutex::new(ConnectorShared {
@@ -246,6 +271,10 @@ impl BackgroundMeshConnector {
                 force_send: false,
                 status: initial_status,
                 next_sequence: initial_sequence,
+                inbound_commands: VecDeque::new(),
+                seen_command_ids: HashSet::new(),
+                seen_command_order: VecDeque::new(),
+                outbound_receipts: VecDeque::new(),
             }),
             Condvar::new(),
         ));
@@ -254,6 +283,8 @@ impl BackgroundMeshConnector {
         let w_shared = Arc::clone(&shared);
         let w_shutdown = Arc::clone(&shutdown);
         let cred_key = config.credential_key.clone().unwrap_or_default();
+        let node_id = config.node_id.clone().unwrap_or_default();
+        let remote_control_enabled = config.remote_control_enabled;
         let heartbeat = Duration::from_secs(config.heartbeat_interval_secs);
 
         let handle = thread::Builder::new()
@@ -263,6 +294,8 @@ impl BackgroundMeshConnector {
                     client,
                     token_source,
                     cred_key,
+                    node_id,
+                    remote_control_enabled,
                     heartbeat,
                     w_shared,
                     w_shutdown,
@@ -319,6 +352,26 @@ impl BackgroundMeshConnector {
         let guard = self.shared.0.lock().unwrap_or_else(|p| p.into_inner());
         guard.status.clone()
     }
+
+    /// Drains any polled inbound v0.4-B remote commands for `AgentCore` execution (non-blocking, <1ms).
+    pub fn take_pending_commands(&self) -> Vec<InboundRemoteCommand> {
+        let mut guard = self.shared.0.lock().unwrap_or_else(|p| p.into_inner());
+        guard.inbound_commands.drain(..).collect()
+    }
+
+    /// Queues one redacted v0.4-B command execution receipt and wakes the background loop immediately.
+    pub fn submit_receipt(&self, receipt: CommandReceiptRequest) {
+        let (lock, cv) = &*self.shared;
+        let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        guard.status.last_remote_command_id = Some(receipt.command_id.clone());
+        if guard.outbound_receipts.len() >= 32 {
+            guard.outbound_receipts.pop_front();
+        }
+        guard.outbound_receipts.push_back((receipt, 0));
+        guard.force_send = true;
+        drop(guard);
+        cv.notify_one();
+    }
 }
 
 impl Drop for BackgroundMeshConnector {
@@ -332,19 +385,26 @@ impl Drop for BackgroundMeshConnector {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn publisher_loop(
     client: MeshHttpClient,
     token_source: Arc<dyn MeshTokenSource>,
     credential_key: String,
+    node_id: String,
+    remote_control_enabled: bool,
     heartbeat: Duration,
     shared: Arc<(Mutex<ConnectorShared>, Condvar)>,
     shutdown: Arc<AtomicBool>,
 ) {
+    const MAX_RECEIPT_RETRIES: u32 = 8;
     let mut next_attempt_at = Instant::now();
+    let mut next_receipt_attempt_at = Instant::now();
+    let mut next_poll_at = Instant::now();
     let mut backoff_secs: u64 = 2;
+    let poll_interval = heartbeat.min(Duration::from_secs(10));
 
     while !shutdown.load(Ordering::Acquire) {
-        let candidate = {
+        let (candidate, receipt_to_send, should_poll_only) = {
             let (lock, cv) = &*shared;
             let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
             loop {
@@ -352,6 +412,12 @@ fn publisher_loop(
                     return;
                 }
                 let now = Instant::now();
+                let has_receipt = !guard.outbound_receipts.is_empty();
+                if has_receipt && now >= next_receipt_attempt_at {
+                    if let Some(entry) = guard.outbound_receipts.pop_front() {
+                        break (None, Some(entry), false);
+                    }
+                }
                 let due = now >= next_attempt_at;
                 let has_snap = guard.pending_snapshot.is_some();
                 if has_snap && (due || (guard.force_send && guard.status.consecutive_failures == 0))
@@ -359,13 +425,27 @@ fn publisher_loop(
                     guard.force_send = false;
                     let mut snap = guard.pending_snapshot.clone().unwrap();
                     snap.sequence = guard.next_sequence;
-                    break snap;
+                    break (Some(snap), None, false);
                 }
-                let wait = if has_snap && next_attempt_at > now {
-                    (next_attempt_at - now).min(Duration::from_secs(1))
-                } else {
-                    Duration::from_millis(250)
-                };
+                if remote_control_enabled
+                    && guard.status.state == MeshConnectorState::Connected
+                    && now >= next_poll_at
+                {
+                    break (None, None, true);
+                }
+                let mut wait = Duration::from_millis(250);
+                if has_receipt && next_receipt_attempt_at > now {
+                    wait = wait.min(next_receipt_attempt_at - now);
+                }
+                if has_snap && next_attempt_at > now {
+                    wait = wait.min(next_attempt_at - now);
+                }
+                if remote_control_enabled
+                    && guard.status.state == MeshConnectorState::Connected
+                    && next_poll_at > now
+                {
+                    wait = wait.min(next_poll_at - now);
+                }
                 let (g, _) = cv
                     .wait_timeout(guard, wait)
                     .unwrap_or_else(|p| p.into_inner());
@@ -377,9 +457,67 @@ fn publisher_loop(
             return;
         }
 
-        let publish_result = match token_source.resolve_token(&credential_key) {
-            Ok(lease) => client.publish_snapshot(&lease, &candidate),
-            Err(err) => Err(err),
+        if let Some((receipt, attempts)) = receipt_to_send {
+            let send_res = match token_source.resolve_token(&credential_key) {
+                Ok(lease) => client.submit_command_receipt(&lease, &node_id, &receipt),
+                Err(err) => Err(err),
+            };
+            match send_res {
+                Ok(_) => {
+                    next_receipt_attempt_at = Instant::now();
+                }
+                Err(MeshClientError::HttpStatus {
+                    status: 401 | 403, ..
+                }) => {
+                    let mut guard = shared.0.lock().unwrap_or_else(|p| p.into_inner());
+                    guard.status.state = MeshConnectorState::AuthFailed;
+                    guard.status.reason_code = Some(static_reason("mesh-auth-rejected"));
+                    // Drop receipt on permanent auth/scope denial rather than spinning.
+                }
+                Err(
+                    MeshClientError::TransportUnavailable(_)
+                    | MeshClientError::CredentialUnavailable(_)
+                    | MeshClientError::HttpStatus {
+                        status: 429 | 500..=599,
+                        ..
+                    },
+                ) => {
+                    let next_attempts = attempts.saturating_add(1);
+                    let mut guard = shared.0.lock().unwrap_or_else(|p| p.into_inner());
+                    guard.status.state = MeshConnectorState::Disconnected;
+                    guard.status.reason_code = Some(static_reason("mesh-hub-unreachable"));
+                    if next_attempts < MAX_RECEIPT_RETRIES && guard.outbound_receipts.len() < 32 {
+                        guard.outbound_receipts.push_front((receipt, next_attempts));
+                    }
+                    let delay_secs = (1u64 << next_attempts.min(5)).min(30);
+                    next_receipt_attempt_at = Instant::now() + Duration::from_secs(delay_secs);
+                }
+                Err(_) => {
+                    // Permanent 4xx (e.g., 400/404/409 already terminal/expired): drop cleanly.
+                    next_receipt_attempt_at = Instant::now();
+                }
+            }
+            continue;
+        }
+
+        if should_poll_only {
+            next_poll_at = Instant::now() + poll_interval;
+            if let Ok(lease) = token_source.resolve_token(&credential_key) {
+                if let Ok(pending) = client.get_pending_commands(&lease, &node_id) {
+                    enqueue_polled_commands(&shared, pending.server_time_unix_ms, pending.commands);
+                }
+            }
+            continue;
+        }
+
+        let Some(candidate) = candidate else {
+            continue;
+        };
+
+        let lease_res = token_source.resolve_token(&credential_key);
+        let publish_result = match &lease_res {
+            Ok(lease) => client.publish_snapshot(lease, &candidate),
+            Err(err) => Err(err.clone()),
         };
 
         let now_unix = SystemTime::now()
@@ -387,77 +525,121 @@ fn publisher_loop(
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
 
-        let (lock, _) = &*shared;
-        let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
-        match publish_result {
-            Ok(accepted) => {
-                guard.next_sequence = accepted.sequence.saturating_add(1).min(i64::MAX as u64);
-                guard.last_published_semantic = Some(normalized_semantic_snapshot(&candidate));
-                guard.status.state = MeshConnectorState::Connected;
-                guard.status.last_published_sequence = accepted.sequence;
-                guard.status.last_published_unix_ms = Some(now_unix);
-                guard.status.last_hub_received_unix_ms = Some(accepted.received_at_unix_ms);
-                guard.status.consecutive_failures = 0;
-                guard.status.reason_code = Some(static_reason("mesh-snapshot-published"));
-                backoff_secs = 2;
-                next_attempt_at = Instant::now() + heartbeat;
-            }
-            Err(MeshClientError::HttpStatus {
-                status: 401 | 403, ..
-            }) => {
-                guard.status.state = MeshConnectorState::AuthFailed;
-                guard.status.consecutive_failures =
-                    guard.status.consecutive_failures.saturating_add(1);
-                guard.status.reason_code = Some(static_reason("mesh-auth-rejected"));
-                let jitter_ms = (now_unix % 750) + 100;
-                next_attempt_at = Instant::now()
-                    + Duration::from_secs(backoff_secs.max(15))
-                    + Duration::from_millis(jitter_ms);
-                backoff_secs = (backoff_secs * 2).min(60);
-            }
-            Err(MeshClientError::HttpStatus {
-                status: 409,
-                ref code,
-            }) => {
-                if code == "hub-sequence-replay-or-stale" {
-                    // Recover monotonically after a clock step or rapid restart without wedging.
-                    guard.next_sequence = guard
-                        .next_sequence
-                        .max(now_unix)
-                        .saturating_add(1_000)
-                        .min(i64::MAX as u64);
+        let mut poll_after_publish = false;
+        {
+            let (lock, _) = &*shared;
+            let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+            match publish_result {
+                Ok(accepted) => {
+                    guard.next_sequence = accepted.sequence.saturating_add(1).min(i64::MAX as u64);
+                    guard.last_published_semantic = Some(normalized_semantic_snapshot(&candidate));
+                    guard.status.state = MeshConnectorState::Connected;
+                    guard.status.last_published_sequence = accepted.sequence;
+                    guard.status.last_published_unix_ms = Some(now_unix);
+                    guard.status.last_hub_received_unix_ms = Some(accepted.received_at_unix_ms);
+                    guard.status.consecutive_failures = 0;
+                    guard.status.reason_code = Some(static_reason("mesh-snapshot-published"));
+                    backoff_secs = 2;
+                    next_attempt_at = Instant::now() + heartbeat;
+                    poll_after_publish = remote_control_enabled;
+                }
+                Err(MeshClientError::HttpStatus {
+                    status: 401 | 403, ..
+                }) => {
+                    guard.status.state = MeshConnectorState::AuthFailed;
+                    guard.status.consecutive_failures =
+                        guard.status.consecutive_failures.saturating_add(1);
+                    guard.status.reason_code = Some(static_reason("mesh-auth-rejected"));
+                    let jitter_ms = (now_unix % 750) + 100;
+                    next_attempt_at = Instant::now()
+                        + Duration::from_secs(backoff_secs.max(15))
+                        + Duration::from_millis(jitter_ms);
+                    backoff_secs = (backoff_secs * 2).min(60);
+                }
+                Err(MeshClientError::HttpStatus {
+                    status: 409,
+                    ref code,
+                }) => {
+                    if code == "hub-sequence-replay-or-stale" {
+                        guard.next_sequence = guard
+                            .next_sequence
+                            .max(now_unix)
+                            .saturating_add(1_000)
+                            .min(i64::MAX as u64);
+                        guard.status.state = MeshConnectorState::Disconnected;
+                        guard.status.consecutive_failures =
+                            guard.status.consecutive_failures.saturating_add(1);
+                        guard.status.reason_code = Some(static_reason("mesh-sequence-resyncing"));
+                        next_attempt_at = Instant::now() + Duration::from_secs(backoff_secs);
+                        backoff_secs = (backoff_secs * 2).min(30);
+                    } else {
+                        guard.status.state = MeshConnectorState::SessionSuperseded;
+                        guard.status.consecutive_failures =
+                            guard.status.consecutive_failures.saturating_add(1);
+                        guard.status.reason_code = Some(static_reason("mesh-session-superseded"));
+                        next_attempt_at = Instant::now() + Duration::from_secs(60);
+                    }
+                }
+                Err(MeshClientError::CredentialUnavailable(_)) => {
+                    guard.status.state = MeshConnectorState::AuthFailed;
+                    guard.status.consecutive_failures =
+                        guard.status.consecutive_failures.saturating_add(1);
+                    guard.status.reason_code = Some(static_reason("mesh-credential-unavailable"));
+                    next_attempt_at = Instant::now() + Duration::from_secs(30);
+                }
+                Err(_) => {
                     guard.status.state = MeshConnectorState::Disconnected;
                     guard.status.consecutive_failures =
                         guard.status.consecutive_failures.saturating_add(1);
-                    guard.status.reason_code = Some(static_reason("mesh-sequence-resyncing"));
-                    next_attempt_at = Instant::now() + Duration::from_secs(backoff_secs);
-                    backoff_secs = (backoff_secs * 2).min(30);
-                } else {
-                    guard.status.state = MeshConnectorState::SessionSuperseded;
-                    guard.status.consecutive_failures =
-                        guard.status.consecutive_failures.saturating_add(1);
-                    guard.status.reason_code = Some(static_reason("mesh-session-superseded"));
-                    next_attempt_at = Instant::now() + Duration::from_secs(60);
+                    guard.status.reason_code = Some(static_reason("mesh-hub-unreachable"));
+                    let jitter_ms = (now_unix % 500) + 50;
+                    next_attempt_at = Instant::now()
+                        + Duration::from_secs(backoff_secs)
+                        + Duration::from_millis(jitter_ms);
+                    backoff_secs = (backoff_secs * 2).min(60);
                 }
             }
-            Err(MeshClientError::CredentialUnavailable(_)) => {
-                guard.status.state = MeshConnectorState::AuthFailed;
-                guard.status.consecutive_failures =
-                    guard.status.consecutive_failures.saturating_add(1);
-                guard.status.reason_code = Some(static_reason("mesh-credential-unavailable"));
-                next_attempt_at = Instant::now() + Duration::from_secs(30);
+        }
+
+        if poll_after_publish {
+            next_poll_at = Instant::now() + poll_interval;
+            if let Ok(lease) = lease_res {
+                if let Ok(pending) = client.get_pending_commands(&lease, &node_id) {
+                    enqueue_polled_commands(&shared, pending.server_time_unix_ms, pending.commands);
+                }
             }
-            Err(_) => {
-                guard.status.state = MeshConnectorState::Disconnected;
-                guard.status.consecutive_failures =
-                    guard.status.consecutive_failures.saturating_add(1);
-                guard.status.reason_code = Some(static_reason("mesh-hub-unreachable"));
-                let jitter_ms = (now_unix % 500) + 50;
-                next_attempt_at = Instant::now()
-                    + Duration::from_secs(backoff_secs)
-                    + Duration::from_millis(jitter_ms);
-                backoff_secs = (backoff_secs * 2).min(60);
+        }
+    }
+}
+
+fn enqueue_polled_commands(
+    shared: &Arc<(Mutex<ConnectorShared>, Condvar)>,
+    server_time_unix_ms: u64,
+    commands: Vec<MeshRemoteCommandRecord>,
+) {
+    const MAX_SEEN_COMMAND_IDS: usize = 256;
+    if commands.is_empty() {
+        return;
+    }
+    let received_instant = Instant::now();
+    let mut guard = shared.0.lock().unwrap_or_else(|p| p.into_inner());
+    for cmd in commands {
+        if guard.inbound_commands.len() >= MAX_PENDING_COMMANDS_PER_NODE {
+            break;
+        }
+        if guard.seen_command_ids.insert(cmd.command_id.clone()) {
+            guard.seen_command_order.push_back(cmd.command_id.clone());
+            while guard.seen_command_order.len() > MAX_SEEN_COMMAND_IDS {
+                if let Some(evicted) = guard.seen_command_order.pop_front() {
+                    guard.seen_command_ids.remove(&evicted);
+                }
             }
+            let remaining_ms = cmd.expires_at_unix_ms.saturating_sub(server_time_unix_ms);
+            let deadline = received_instant + Duration::from_millis(remaining_ms);
+            guard.inbound_commands.push_back(InboundRemoteCommand {
+                record: cmd,
+                deadline,
+            });
         }
     }
 }
