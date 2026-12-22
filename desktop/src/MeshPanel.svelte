@@ -3,12 +3,15 @@
   import {
     meshDisconnectViewer,
     meshHealth,
+    meshNodeCommands,
     meshNodeDetail,
     meshNodeHistory,
     meshNodes,
     meshPrepareNodeIdentity,
+    meshPromptImportManager,
     meshPromptImportViewer,
     meshPromptRegisterNode,
+    meshSendRemoteCommand,
     meshTestConnection,
     meshViewerConfig,
     saveMeshViewerConfig,
@@ -22,6 +25,8 @@
     MeshNodeView,
     MeshNodesListResponse,
     MeshPresenceState,
+    MeshRemoteCommandKind,
+    MeshRemoteCommandRecord,
     MeshViewerConfig,
     NodeEnrollmentReceipt,
     PreparedNodeIdentity,
@@ -31,9 +36,11 @@
   import { resolveUiLocale } from './autoPolicy'
   import {
     classifyMeshError,
+    commandStatusLabels,
     connectorStateLabels,
     filterMeshNodes,
     formatOptionalMetric,
+    formatRemoteCommandKind,
     meshHealthLabels,
     presenceLabels,
     reachabilityLabels,
@@ -59,6 +66,7 @@
     hub_url: '',
     credential_key: '',
     allow_insecure_loopback: false,
+    manager_credential_key: null,
   })
   let viewerValidation = $state('')
   let viewerBusy = $state(false)
@@ -74,6 +82,11 @@
   let selectedNode = $state<MeshNodeView | null>(null)
   let selectedHistory = $state<MeshHistoryPoint[]>([])
   let selectedHistoryMeta = $state<Pick<MeshNodeHistoryResponse, 'retention_hours' | 'max_history_per_node' | 'history_sample_interval_secs'> | null>(null)
+  let selectedCommands = $state<MeshRemoteCommandRecord[]>([])
+  let remoteModeChoice = $state('work')
+  let remoteBusy = $state(false)
+  let remoteNotice = $state('')
+  let remoteError = $state('')
   let detailError = $state('')
 
   // Separate local Agent outbound publish configuration & guided enrollment state (opt-in, default disabled).
@@ -157,6 +170,7 @@
         hub_url: receipt.hub_url,
         credential_key: receipt.credential_key,
         allow_insecure_loopback: viewerCfg.allow_insecure_loopback,
+        manager_credential_key: viewerCfg.manager_credential_key ?? null,
       }
       connCheck = {
         health_status: 'ok',
@@ -176,6 +190,38 @@
     }
   }
 
+  async function importManagerWithOsPrompt() {
+    const urlErr = validateHubUrl(viewerCfg.hub_url, viewerCfg.allow_insecure_loopback, locale)
+    if (urlErr) {
+      viewerValidation = urlErr
+      return
+    }
+    viewerValidation = ''
+    viewerError = ''
+    viewerNotice = ''
+    viewerBusy = true
+    try {
+      const key = viewerCfg.manager_credential_key?.trim() || 'runnermesh-mesh-manager'
+      const receipt = await meshPromptImportManager(
+        viewerCfg.hub_url.trim(),
+        key,
+        viewerCfg.allow_insecure_loopback,
+      )
+      viewerCfg = {
+        ...viewerCfg,
+        hub_url: receipt.hub_url,
+        manager_credential_key: receipt.credential_key,
+      }
+      viewerNotice = isEn
+        ? `Verified & imported manager-control token into Windows Credential Manager key "${receipt.credential_key}" (Hub ${receipt.hub_version}).`
+        : `已校验并将远程管理令牌存入系统凭据键「${receipt.credential_key}」（Hub ${receipt.hub_version}）。`
+    } catch (e) {
+      viewerError = classifyMeshError(e instanceof Error ? e.message : String(e), locale).message
+    } finally {
+      viewerBusy = false
+    }
+  }
+
   async function disconnectLocalViewer() {
     viewerError = ''
     viewerNotice = ''
@@ -186,7 +232,7 @@
         viewerCfg.credential_key.trim() || null,
         deleteLocalCredOnDisconnect,
       )
-      viewerCfg = { hub_url: '', credential_key: '', allow_insecure_loopback: false }
+      viewerCfg = { hub_url: '', credential_key: '', allow_insecure_loopback: false, manager_credential_key: null }
       healthInfo = null
       connCheck = null
       fleet = null
@@ -194,6 +240,7 @@
       selectedNode = null
       selectedHistory = []
       selectedHistoryMeta = null
+      selectedCommands = []
       viewerNotice = isEn
         ? `Disconnected local viewer (local credential deleted: ${receipt.deleted_local_credential ? 'yes' : 'no'}). Remote Hub token was NOT revoked; Hub admin can run "runnermesh-hub revoke-token" if needed.`
         : `已断开本机查看连接（已删除本机凭据：${receipt.deleted_local_credential ? '是' : '否'}）。此操作不会吊销 Hub 远端令牌；如需远端吊销请由 Hub 管理员执行 revoke-token。`
@@ -218,6 +265,7 @@
         hub_url: viewerCfg.hub_url.trim(),
         credential_key: viewerCfg.credential_key.trim(),
         allow_insecure_loopback: viewerCfg.allow_insecure_loopback,
+        manager_credential_key: viewerCfg.manager_credential_key?.trim() || null,
       })
       await refreshFleetInternal()
     } catch (e) {
@@ -269,9 +317,11 @@
   async function selectNode(nodeId: string) {
     selectedNodeId = nodeId
     detailError = ''
+    remoteError = ''
+    remoteNotice = ''
     if (!nodeId || !viewerCfg.hub_url.trim() || !viewerCfg.credential_key.trim()) return
     try {
-      const [detail, hist] = await Promise.all([
+      const [detail, hist, cmds] = await Promise.all([
         meshNodeDetail(
           viewerCfg.hub_url.trim(),
           viewerCfg.credential_key.trim(),
@@ -285,6 +335,13 @@
           nodeId,
           100,
         ),
+        meshNodeCommands(
+          viewerCfg.hub_url.trim(),
+          viewerCfg.credential_key.trim(),
+          viewerCfg.allow_insecure_loopback,
+          nodeId,
+          25,
+        ).catch(() => null),
       ])
       selectedNode = detail
       selectedHistory = [...hist.points].reverse()
@@ -293,8 +350,44 @@
         max_history_per_node: hist.max_history_per_node,
         history_sample_interval_secs: hist.history_sample_interval_secs,
       }
+      selectedCommands = cmds ? cmds.commands : []
     } catch (e) {
       detailError = classifyMeshError(e instanceof Error ? e.message : String(e), locale).message
+    }
+  }
+
+  async function dispatchRemoteCommand(kind: MeshRemoteCommandKind) {
+    if (!activeNode) return
+    const mgrKey = viewerCfg.manager_credential_key?.trim()
+    if (!mgrKey) {
+      remoteError = isEn
+        ? 'Import a separate manager-control token (rmm_) above before sending remote commands.'
+        : '请先在上方导入独立的远程管理令牌（rmm_）后再下发远程命令。'
+      return
+    }
+    remoteError = ''
+    remoteNotice = ''
+    remoteBusy = true
+    try {
+      const expectedRev = activeNode.latest_snapshot?.policy.policy_revision ?? null
+      const rec = await meshSendRemoteCommand(
+        viewerCfg.hub_url.trim(),
+        mgrKey,
+        viewerCfg.allow_insecure_loopback,
+        activeNode.node_id,
+        kind,
+        120,
+        expectedRev,
+        null,
+      )
+      remoteNotice = isEn
+        ? `Queued ${formatRemoteCommandKind(rec.kind, locale)} (${rec.command_id}, status=${rec.status}, TTL=120s). Refresh to inspect node execution receipt.`
+        : `已排队下发「${formatRemoteCommandKind(rec.kind, locale)}」（${rec.command_id}，状态=${commandStatusLabels[locale][rec.status]}，TTL 120 秒）。刷新后可查看节点真实回执。`
+      await selectNode(activeNode.node_id)
+    } catch (e) {
+      remoteError = classifyMeshError(e instanceof Error ? e.message : String(e), locale).message
+    } finally {
+      remoteBusy = false
     }
   }
 
@@ -420,22 +513,25 @@
   }
 </script>
 
-<div class="summary" aria-label={isEn ? 'Mesh Mode Banner' : '网格观测模式说明'}>
-  <strong>{isEn ? 'v0.4-A Read-Only Mesh Observation' : 'v0.4-A 只读网格观测'}</strong>
+<div class="summary" aria-label={isEn ? 'Mesh Mode Banner' : '网格模式说明'}>
+  <strong>{isEn ? 'v0.4-B Mesh Observation & Opt-In Remote Control' : 'v0.4-B 网格观测与按需授权远程管理'}</strong>
   <span>
     {connected
-      ? (isEn ? 'Local Agent connected (Local & Mesh scopes stay separate)' : '本机 Agent 在线（本机控制与远程观测严格分离）')
-      : (isEn ? 'Management-only mode: observing Hub without requiring a local Agent' : '纯管理端模式：无需本机 Agent 即可只读观测 Hub')}
+      ? (isEn ? 'Local Agent connected (Local safety always overrides remote commands)' : '本机 Agent 在线（本机硬安全与禅模式始终高于远程命令）')
+      : (isEn ? 'Management-only mode: observing/managing Hub without requiring a local Agent' : '纯管理端模式：无需本机 Agent 即可访问 Hub')}
   </span>
-  <span>{isEn ? 'No remote mode/command/drain controls in v0.4-A' : 'v0.4-A 不含远程模式切换、排空或命令执行'}</span>
+  <span>{isEn ? 'Viewer (rmv_) & Manager (rmm_) scopes strictly separated; active workers never killed' : '只读(rmv_)与管理(rmm_)凭据严格分离；绝不强杀活跃任务'}</span>
 </div>
 
-<section class="card" aria-label={isEn ? 'Hub Viewer Connection' : 'Hub 只读查看连接'}>
+<section class="card" aria-label={isEn ? 'Hub Viewer Connection' : 'Hub 连接与凭据'}>
   <header class="card-head">
-    <h2>{isEn ? 'Hub Viewer Connection (Read-Only)' : 'Hub 只读观测连接（独立于本机上报凭据）'}</h2>
+    <h2>{isEn ? 'Hub Connection (Viewer & Optional Manager)' : 'Hub 连接（只读查看与可选远程管理凭据）'}</h2>
     <div class="actions">
       <button disabled={viewerBusy || !viewerCfg.hub_url.trim()} onclick={importViewerWithOsPrompt}>
-        {isEn ? 'Import Viewer Token (OS Prompt)' : '系统安全导入只读令牌'}
+        {isEn ? 'Import Viewer Token (rmv_)' : '导入只读令牌 (rmv_)'}
+      </button>
+      <button disabled={viewerBusy || !viewerCfg.hub_url.trim()} onclick={importManagerWithOsPrompt}>
+        {isEn ? 'Import Manager Token (rmm_)' : '导入管理令牌 (rmm_)'}
       </button>
       <button disabled={viewerBusy || !viewerCfg.hub_url.trim()} onclick={testHubHealth}>
         {isEn ? 'Test Auth & Version' : '校验认证与版本'}
@@ -457,6 +553,15 @@
       <label>
         {isEn ? 'Viewer Credential Key (runnermesh-mesh-*)' : '只读查看凭据键名（runnermesh-mesh-*）'}
         <input type="text" placeholder="runnermesh-mesh-viewer" bind:value={viewerCfg.credential_key} />
+      </label>
+      <label>
+        {isEn ? 'Manager Credential Key (optional, rmm_)' : '远程管理凭据键名（可选，rmm_）'}
+        <input
+          type="text"
+          placeholder="runnermesh-mesh-manager"
+          value={viewerCfg.manager_credential_key ?? ''}
+          oninput={(e) => { viewerCfg.manager_credential_key = e.currentTarget.value || null }}
+        />
       </label>
     </div>
     <label class="check">
@@ -546,7 +651,7 @@
 
   <section class="card" aria-label={isEn ? 'Node Detail' : '节点详情'}>
     <header class="card-head">
-      <h2>{isEn ? 'Node Detail (Read-Only)' : '节点观测详情（只读）'}</h2>
+      <h2>{isEn ? 'Node Detail & Remote Control' : '节点详情与远程管理'}</h2>
       {#if activeNode}
         <span class="status" data-state={activeNode.presence}>{presenceLabels[locale][activeNode.presence]}</span>
       {/if}
@@ -573,6 +678,7 @@
             <div><dt>{isEn ? 'Health / Mode' : '健康 / 模式'}</dt><dd>{meshHealthLabels[locale][snap.health]} · {snap.policy.user_mode} ({snap.activity.effective_activity}) · {snap.activity.power_context}</dd></div>
             <div><dt>{isEn ? 'Desired vs Achieved Admission' : '目标准入 vs 实际达成'}</dt><dd>{snap.policy.allow_new_work ? (isEn ? 'ALLOW' : '允许新任务') : (isEn ? 'WITHDRAW' : '撤回准入')} · {snap.policy.desired_node_state} / {snap.policy.achieved_node_state ?? (isEn ? 'UNKNOWN' : '未知')} (<code>{snap.policy.reason_code}</code>)</dd></div>
             <div><dt>{isEn ? 'Resource Capabilities' : '资源控制能力'}</dt><dd>CPU {snap.resource_capabilities.job_object_cpu_rate} · EcoQoS {snap.resource_capabilities.eco_qos} · {snap.policy.resource_control_enabled ? snap.policy.active_resource_profile : (isEn ? 'Observe Only' : '仅观察')}</dd></div>
+            <div><dt>{isEn ? 'Remote Control / Policy Rev' : '远程管理授权 / 策略版本'}</dt><dd>{snap.policy.remote_control_enabled ? (isEn ? 'OPTED IN' : '节点已开启授权') : (isEn ? 'OFF (Observe Only)' : '关闭（仅观测）')} · rev {snap.policy.policy_revision ?? 0}</dd></div>
           {:else}
             <div><dt>{isEn ? 'Snapshot' : '快照'}</dt><dd>{isEn ? 'Registered, awaiting first snapshot' : '已注册，尚未收到首条快照'}</dd></div>
           {/if}
@@ -598,6 +704,70 @@
               </div>
             {/each}
           </div>
+        {/if}
+
+        <h3 class="subsection-title">{isEn ? 'Bounded Remote Control (v0.4-B)' : '有界远程管理（v0.4-B）'}</h3>
+        {@const canRemoteControl = !!viewerCfg.manager_credential_key?.trim() && activeNode.presence === 'ONLINE' && !!snap?.policy.remote_control_enabled}
+        <div class="actions">
+          <select bind:value={remoteModeChoice} disabled={remoteBusy || !canRemoteControl}>
+            <option value="auto">auto</option>
+            <option value="work">work</option>
+            <option value="gaming">gaming</option>
+            <option value="idle">idle</option>
+            <option value="maintenance">maintenance</option>
+            <option value="force-ci">force-ci</option>
+          </select>
+          <button disabled={remoteBusy || !canRemoteControl} onclick={() => dispatchRemoteCommand({ action: 'set-mode', mode: remoteModeChoice })}>
+            {isEn ? 'Set Mode' : '切换模式'}
+          </button>
+          <button disabled={remoteBusy || !canRemoteControl} onclick={() => dispatchRemoteCommand({ action: 'set-zen', enabled: true })}>
+            {isEn ? 'Zen On' : '开启禅模式'}
+          </button>
+          <button disabled={remoteBusy || !canRemoteControl} onclick={() => dispatchRemoteCommand({ action: 'set-zen', enabled: false })}>
+            {isEn ? 'Zen Off' : '关闭禅模式'}
+          </button>
+          <button disabled={remoteBusy || !canRemoteControl} onclick={() => dispatchRemoteCommand({ action: 'set-resource-control', enabled: true })}>
+            {isEn ? 'Resource On' : '启用资源限额'}
+          </button>
+          <button disabled={remoteBusy || !canRemoteControl} onclick={() => dispatchRemoteCommand({ action: 'set-resource-control', enabled: false })}>
+            {isEn ? 'Resource Off' : '关闭资源限额'}
+          </button>
+          <button disabled={remoteBusy || !canRemoteControl} onclick={() => dispatchRemoteCommand({ action: 'suspend-admission', reason_code: 'remote-operator-suspend' })}>
+            {isEn ? 'Suspend Admission' : '暂停接单'}
+          </button>
+          <button disabled={remoteBusy || !canRemoteControl} onclick={() => dispatchRemoteCommand({ action: 'request-natural-drain' })}>
+            {isEn ? 'Natural Drain' : '自然排空'}
+          </button>
+        </div>
+        {#if !canRemoteControl}
+          <small class="muted">
+            {isEn
+              ? 'Remote controls require: (1) Manager token (rmm_) imported above, (2) Node ONLINE, and (3) Node local remote-control consent enabled. Active workers are never killed.'
+              : '远程管理需同时满足：(1) 上方已导入管理令牌(rmm_)；(2) 目标节点在线；(3) 目标节点已在本机开启远程控制授权。绝不强杀活跃任务。'}
+          </small>
+        {/if}
+        {#if remoteNotice}<p class="muted">{remoteNotice}</p>{/if}
+        {#if remoteError}<p class="notice" role="alert">{remoteError}</p>{/if}
+
+        <h3 class="subsection-title">
+          {isEn ? 'Remote Command & Receipt Audit Log' : '远程命令与回执审计记录'} ({selectedCommands.length})
+        </h3>
+        {#if selectedCommands.length}
+          {#each selectedCommands.slice(0, 15) as cmd (cmd.command_id)}
+            <div class="history">
+              <time>{formatTs(cmd.completed_at_unix_ms ?? cmd.issued_at_unix_ms)}</time>
+              <span>
+                <strong>{formatRemoteCommandKind(cmd.kind, locale)} · <span class="status" data-state={cmd.status}>{commandStatusLabels[locale][cmd.status]}</span></strong>
+                <small>
+                  <code>{cmd.command_id}</code>
+                  {#if cmd.result_reason_code} · <code>{cmd.result_reason_code}</code>{/if}
+                  {#if cmd.observed_user_mode} · obs={cmd.observed_user_mode} (rev {cmd.observed_policy_revision ?? '—'}){/if}
+                </small>
+              </span>
+            </div>
+          {/each}
+        {:else}
+          <p class="muted">{isEn ? 'No remote commands recorded for this node.' : '该节点暂无远程命令记录。'}</p>
         {/if}
 
         <h3 class="subsection-title">
@@ -670,6 +840,13 @@
         {isEn
           ? 'Enable outbound sanitized snapshot publishing to Hub (off by default; local policy works completely offline)'
           : '启用本机脱敏快照出站上报（默认关闭；离线时本机策略不受任何影响）'}
+      </label>
+      <label class="check">
+        <input type="checkbox" checked={publishDraft.remote_control_enabled ?? false} disabled={busy}
+          onchange={(e) => { if (publishDraft) { publishDraft.remote_control_enabled = e.currentTarget.checked; markPublishDirty() } }} />
+        {isEn
+          ? 'Allow bounded remote management commands from Hub managers (off by default; local HardSafety & Zen overrides always win)'
+          : '允许 Hub 管理员下发有界远程管理命令（默认关闭；本机硬安全与禅模式始终优先）'}
       </label>
       <div class="sim-grid">
         <label>

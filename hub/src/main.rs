@@ -37,6 +37,7 @@ commands:
   backup (--data-dir <dir> | --config <file.json>) --output <file.db> [--json]
   provision-node (--data-dir <dir> | --config <file.json>) --node-id <id> [--alias <alias>] [--ttl-secs 900] [--json]
   provision-viewer (--data-dir <dir> | --config <file.json>) --label <label> [--ttl-secs <secs>] [--json]
+  provision-manager (--data-dir <dir> | --config <file.json>) --label <label> [--ttl-secs <secs>] [--json]
   revoke-token (--data-dir <dir> | --config <file.json>) --token-id <id> [--json]
   revoke-node (--data-dir <dir> | --config <file.json>) --node-id <id> [--json]
   list-tokens (--data-dir <dir> | --config <file.json>) [--json]"
@@ -79,6 +80,7 @@ async fn main() {
         "backup" => run_backup(rest, as_json),
         "provision-node" => run_provision_node(rest, as_json),
         "provision-viewer" => run_provision_viewer(rest, as_json),
+        "provision-manager" => run_provision_manager(rest, as_json),
         "revoke-token" => run_revoke_token(rest, as_json),
         "revoke-node" => run_revoke_node(rest, as_json),
         "list-tokens" => run_list_tokens(rest, as_json),
@@ -264,6 +266,34 @@ fn run_provision_viewer(args: &[String], as_json: bool) -> Result<(), String> {
         println!(
             "provisioned viewer-read token_id={} label={}\nviewer_token={}",
             res.token_id, res.label, res.viewer_token
+        );
+    }
+    Ok(())
+}
+
+fn run_provision_manager(args: &[String], as_json: bool) -> Result<(), String> {
+    let (dir, bounds) = resolve_store_config(args)?;
+    let label = flag_value(args, "--label")?
+        .ok_or_else(|| "missing required --label <label>".to_owned())?;
+    let ttl_secs: Option<u64> = flag_value(args, "--ttl-secs")?
+        .map(|s| {
+            s.parse::<u64>()
+                .map_err(|_| "invalid --ttl-secs".to_owned())
+        })
+        .transpose()?;
+    let store = HubStore::open(&dir, bounds).map_err(|e| e.to_string())?;
+    let res = store
+        .provision_manager(&label, ttl_secs, now_unix_ms())
+        .map_err(|e| e.to_string())?;
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "provisioned manager-control token_id={} label={}\nmanager_token={}",
+            res.token_id, res.label, res.manager_token
         );
     }
     Ok(())

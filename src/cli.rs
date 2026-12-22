@@ -71,8 +71,25 @@ pub enum MeshCliSubcommand {
     ViewerSetup {
         token_stdin: bool,
     },
+    ManagerSetup {
+        token_stdin: bool,
+    },
     Enable,
     Disable,
+    RemoteControl {
+        enabled: bool,
+    },
+    SendCommand {
+        node_id: String,
+        kind: runnermesh_protocol::MeshRemoteCommandKind,
+        ttl_secs: u64,
+        expected_policy_revision: Option<u64>,
+        idempotency_key: Option<String>,
+    },
+    ListCommands {
+        node_id: String,
+        limit: usize,
+    },
     DeleteCredential,
 }
 
@@ -170,6 +187,9 @@ fn parse_mesh_cli(arguments: &[String]) -> Result<CliCommand, CliError> {
     let mut token_stdin = false;
     let mut limit: usize = 100;
     let mut offset: usize = 0;
+    let mut ttl_secs: u64 = runnermesh_protocol::DEFAULT_COMMAND_TTL_SECS;
+    let mut expected_policy_revision: Option<u64> = None;
+    let mut idempotency_key: Option<String> = None;
     let mut positional: Vec<&str> = Vec::new();
 
     let mut i = 1;
@@ -229,8 +249,30 @@ fn parse_mesh_cli(arguments: &[String]) -> Result<CliCommand, CliError> {
                     .map_err(|_| CliError::Usage)?;
                 i += 2;
             }
+            "--ttl" => {
+                ttl_secs = arguments
+                    .get(i + 1)
+                    .ok_or(CliError::Usage)?
+                    .parse::<u64>()
+                    .map_err(|_| CliError::Usage)?;
+                i += 2;
+            }
+            "--expected-revision" => {
+                expected_policy_revision = Some(
+                    arguments
+                        .get(i + 1)
+                        .ok_or(CliError::Usage)?
+                        .parse::<u64>()
+                        .map_err(|_| CliError::Usage)?,
+                );
+                i += 2;
+            }
+            "--idempotency-key" => {
+                idempotency_key = Some(arguments.get(i + 1).ok_or(CliError::Usage)?.clone());
+                i += 2;
+            }
             // Reject any plaintext secret flags so raw tokens never appear in process argv or shell history.
-            "--token" | "--bootstrap-token" | "--viewer-token" | "--secret" => {
+            "--token" | "--bootstrap-token" | "--viewer-token" | "--manager-token" | "--secret" => {
                 return Err(CliError::Usage);
             }
             val if !val.starts_with("--") => {
@@ -269,8 +311,70 @@ fn parse_mesh_cli(arguments: &[String]) -> Result<CliCommand, CliError> {
             }
             MeshCliSubcommand::ViewerSetup { token_stdin }
         }
+        ["manager-setup"] => {
+            if hub_url.is_none() {
+                return Err(CliError::Usage);
+            }
+            MeshCliSubcommand::ManagerSetup { token_stdin }
+        }
         ["enable"] => MeshCliSubcommand::Enable,
         ["disable"] => MeshCliSubcommand::Disable,
+        ["remote-control", "enable"] => MeshCliSubcommand::RemoteControl { enabled: true },
+        ["remote-control", "disable"] => MeshCliSubcommand::RemoteControl { enabled: false },
+        ["commands", id] => MeshCliSubcommand::ListCommands {
+            node_id: (*id).to_owned(),
+            limit,
+        },
+        ["command", id, "set-mode", mode] => {
+            let parsed = mode.parse::<UserMode>().map_err(CliError::InvalidMode)?;
+            MeshCliSubcommand::SendCommand {
+                node_id: (*id).to_owned(),
+                kind: runnermesh_protocol::MeshRemoteCommandKind::SetMode {
+                    mode: parsed.to_string(),
+                },
+                ttl_secs,
+                expected_policy_revision,
+                idempotency_key,
+            }
+        }
+        ["command", id, "set-zen", state] if *state == "on" || *state == "off" => {
+            MeshCliSubcommand::SendCommand {
+                node_id: (*id).to_owned(),
+                kind: runnermesh_protocol::MeshRemoteCommandKind::SetZen {
+                    enabled: *state == "on",
+                },
+                ttl_secs,
+                expected_policy_revision,
+                idempotency_key,
+            }
+        }
+        ["command", id, "set-resource-control", state] if *state == "on" || *state == "off" => {
+            MeshCliSubcommand::SendCommand {
+                node_id: (*id).to_owned(),
+                kind: runnermesh_protocol::MeshRemoteCommandKind::SetResourceControl {
+                    enabled: *state == "on",
+                },
+                ttl_secs,
+                expected_policy_revision,
+                idempotency_key,
+            }
+        }
+        ["command", id, "suspend-admission"] => MeshCliSubcommand::SendCommand {
+            node_id: (*id).to_owned(),
+            kind: runnermesh_protocol::MeshRemoteCommandKind::SuspendAdmission {
+                reason_code: "remote-operator-suspend".to_owned(),
+            },
+            ttl_secs,
+            expected_policy_revision,
+            idempotency_key,
+        },
+        ["command", id, "drain"] => MeshCliSubcommand::SendCommand {
+            node_id: (*id).to_owned(),
+            kind: runnermesh_protocol::MeshRemoteCommandKind::RequestNaturalDrain,
+            ttl_secs,
+            expected_policy_revision,
+            idempotency_key,
+        },
         ["delete-credential"] => {
             if credential_key.is_none() {
                 return Err(CliError::Usage);
@@ -563,6 +667,41 @@ fn resolve_mesh_cli_viewer_token(
     }
 }
 
+fn resolve_mesh_cli_manager_token(
+    credential_key: Option<&str>,
+) -> Result<crate::CredentialLease, CliError> {
+    let saved = load_saved_viewer_defaults();
+    let effective_key = credential_key
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .or_else(|| {
+            saved
+                .manager_credential_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|k| !k.is_empty())
+        });
+    let Some(key) = effective_key else {
+        return Err(CliError::Mesh(
+            crate::MeshClientError::CredentialUnavailable("mesh-manager-credential-required"),
+        ));
+    };
+    #[cfg(windows)]
+    {
+        use crate::MeshTokenSource;
+        crate::WindowsMeshTokenSource
+            .resolve_token(key)
+            .map_err(CliError::Mesh)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = key;
+        Err(CliError::Mesh(
+            crate::MeshClientError::CredentialUnavailable("mesh-credential-store-unavailable"),
+        ))
+    }
+}
+
 fn execute_mesh_cli(
     subcommand: MeshCliSubcommand,
     hub_url: Option<&str>,
@@ -699,7 +838,15 @@ fn execute_mesh_cli(
                 allow_insecure_loopback,
                 &viewer_lease,
                 &store,
-                |cfg| crate::save_viewer_config_file(&cfg_path, cfg),
+                |cfg| {
+                    let mut merged = cfg.clone();
+                    if let Ok(prev) = crate::load_viewer_config_file(&cfg_path) {
+                        if prev.hub_url == merged.hub_url {
+                            merged.manager_credential_key = prev.manager_credential_key;
+                        }
+                    }
+                    crate::save_viewer_config_file(&cfg_path, &merged)
+                },
             )
             .map_err(CliError::Onboarding)?;
 
@@ -709,6 +856,88 @@ fn execute_mesh_cli(
             return Ok(format!(
                 "viewer_configured hub_url={} credential_key={} hub_version={} nodes={}",
                 receipt.hub_url, receipt.credential_key, receipt.hub_version, receipt.total_nodes
+            ));
+        }
+        MeshCliSubcommand::ManagerSetup { token_stdin } => {
+            let url = hub_url.ok_or(CliError::Usage)?;
+            let effective_key = credential_key
+                .map(str::trim)
+                .filter(|k| !k.is_empty())
+                .unwrap_or(crate::DEFAULT_MESH_MANAGER_CREDENTIAL_KEY);
+
+            #[cfg(windows)]
+            let manager_lease = crate::read_secret_from_console_or_stdin(
+                "Enter Hub manager-control token (rmm_..., input hidden): ",
+                token_stdin,
+            )
+            .map_err(CliError::Onboarding)?;
+            #[cfg(not(windows))]
+            let manager_lease = {
+                let _ = token_stdin;
+                let stdin = std::io::stdin();
+                crate::read_secret_from_reader(stdin.lock()).map_err(CliError::Onboarding)?
+            };
+
+            #[cfg(windows)]
+            let store = crate::WindowsMeshCredentialStore;
+            #[cfg(not(windows))]
+            let store = crate::InMemoryMeshCredentialStore::with_write_failure();
+
+            let cfg_path = crate::default_viewer_config_path().map_err(|code| {
+                CliError::Onboarding(crate::MeshOnboardingError::InvalidInput(code))
+            })?;
+            let receipt = crate::import_manager_credential(
+                url,
+                effective_key,
+                allow_insecure_loopback,
+                &manager_lease,
+                &store,
+                |normalized_url, key, allow_loopback| {
+                    let mut merged =
+                        crate::load_viewer_config_file(&cfg_path).unwrap_or_else(|_| {
+                            crate::MeshViewerConfig {
+                                hub_url: normalized_url.to_owned(),
+                                credential_key: crate::DEFAULT_MESH_VIEWER_CREDENTIAL_KEY
+                                    .to_owned(),
+                                allow_insecure_loopback: allow_loopback,
+                                manager_credential_key: None,
+                            }
+                        });
+                    merged.hub_url = normalized_url.to_owned();
+                    merged.allow_insecure_loopback = allow_loopback;
+                    merged.manager_credential_key = Some(key.to_owned());
+                    crate::save_viewer_config_file(&cfg_path, &merged)
+                },
+            )
+            .map_err(CliError::Onboarding)?;
+
+            if json {
+                return render_json(&receipt);
+            }
+            return Ok(format!(
+                "manager_configured hub_url={} manager_credential_key={} hub_version={} nodes={}",
+                receipt.hub_url, receipt.credential_key, receipt.hub_version, receipt.total_nodes
+            ));
+        }
+        MeshCliSubcommand::RemoteControl { enabled } => {
+            let snap = request_snapshot(transport, AgentCommand::GetSnapshot)?;
+            let mut next = snap.mesh_config.clone();
+            next.remote_control_enabled = enabled;
+            let updated =
+                request_snapshot(transport, AgentCommand::SetMeshConfig { config: next })?;
+            if json {
+                return render_json(&updated.mesh_status);
+            }
+            let note = if enabled {
+                "Local node remote-control consent ENABLED (local HardSafety and Zen overrides still take precedence)."
+            } else {
+                "Local node remote-control consent DISABLED (all remote commands will be rejected locally)."
+            };
+            return Ok(format!(
+                "mesh_remote_control_enabled={} mesh_enabled={} node_id={}\n{note}",
+                updated.mesh_config.remote_control_enabled,
+                updated.mesh_config.enabled,
+                updated.mesh_config.node_id.as_deref().unwrap_or("-")
             ));
         }
         MeshCliSubcommand::Enable | MeshCliSubcommand::Disable => {
@@ -881,11 +1110,70 @@ fn execute_mesh_cli(
                 Ok(lines.join("\n"))
             }
         }
+        MeshCliSubcommand::SendCommand {
+            node_id,
+            kind,
+            ttl_secs,
+            expected_policy_revision,
+            idempotency_key,
+        } => {
+            let lease = resolve_mesh_cli_manager_token(credential_key)?;
+            let req = runnermesh_protocol::CreateRemoteCommandRequest {
+                schema_version: runnermesh_protocol::MESH_PROTOCOL_SCHEMA_VERSION,
+                kind,
+                ttl_secs,
+                idempotency_key,
+                expected_policy_revision,
+            };
+            let record = client
+                .create_remote_command(&lease, &node_id, &req)
+                .map_err(CliError::Mesh)?;
+            if json {
+                render_json(&record)
+            } else {
+                Ok(format!(
+                    "command_id={} target_node_id={} status={:?} expires_at={}",
+                    record.command_id,
+                    record.target_node_id,
+                    record.status,
+                    record.expires_at_unix_ms
+                ))
+            }
+        }
+        MeshCliSubcommand::ListCommands { node_id, limit } => {
+            let lease = resolve_mesh_cli_viewer_token(credential_key)
+                .or_else(|_| resolve_mesh_cli_manager_token(credential_key))?;
+            let list = client
+                .list_node_commands(&lease, &node_id, limit)
+                .map_err(CliError::Mesh)?;
+            if json {
+                render_json(&list)
+            } else {
+                let mut lines = vec![format!(
+                    "node={} commands={}",
+                    list.node_id,
+                    list.commands.len()
+                )];
+                for c in &list.commands {
+                    lines.push(format!(
+                        "- {} status={:?} reason={} obs_rev={:?} obs_mode={}",
+                        c.command_id,
+                        c.status,
+                        c.result_reason_code.as_deref().unwrap_or("-"),
+                        c.observed_policy_revision,
+                        c.observed_user_mode.as_deref().unwrap_or("-")
+                    ));
+                }
+                Ok(lines.join("\n"))
+            }
+        }
         MeshCliSubcommand::InitIdentity { .. }
         | MeshCliSubcommand::Register { .. }
         | MeshCliSubcommand::ViewerSetup { .. }
+        | MeshCliSubcommand::ManagerSetup { .. }
         | MeshCliSubcommand::Enable
         | MeshCliSubcommand::Disable
+        | MeshCliSubcommand::RemoteControl { .. }
         | MeshCliSubcommand::DeleteCredential => unreachable!(),
     }
 }
@@ -910,7 +1198,7 @@ impl fmt::Display for CliError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Usage => formatter.write_str(
-                "usage: status [--json] | doctor [--json] | mode <mode> | zen <on|off> | probe <list|enable|disable> | runner status | runners <list|discover|inspect|enroll|enable|disable|reconcile|forget|status> | mesh <init-identity|register|viewer-setup|enable|disable|delete-credential|health|version|nodes|node|history> [--hub-url <url>] [--credential-key <key>] [--json] | version",
+                "usage: status [--json] | doctor [--json] | mode <mode> | zen <on|off> | probe <list|enable|disable> | runner status | runners <list|discover|inspect|enroll|enable|disable|reconcile|forget|status> | mesh <init-identity|register|viewer-setup|manager-setup|enable|disable|remote-control <enable|disable>|delete-credential|health|version|nodes|node|history|command|commands> [--hub-url <url>] [--credential-key <key>] [--json] | version",
             ),
             Self::InvalidMode(error) => write!(formatter, "invalid mode: {error}"),
             Self::InvalidProbeId(error) => write!(formatter, "invalid probe ID: {error}"),
@@ -1605,6 +1893,7 @@ mod tests {
             admission_sync_statuses: Vec::new(),
             mesh_config: crate::MeshConnectorConfig::default(),
             mesh_status: crate::MeshConnectorStatus::default(),
+            policy_revision: 1,
         }
     }
 
@@ -1741,5 +2030,89 @@ mod tests {
         let transport = FakeTransport::with_response(AgentResponse::Snapshot(snap));
         let out = execute_cli(&arguments(["status", "--diagnostic"]), &transport, "0.1.0").unwrap();
         assert!(out.contains("Diagnostic:"));
+    }
+
+    #[test]
+    fn v04b_mesh_remote_control_cli_parsing_and_secret_flag_rejection() {
+        assert_eq!(
+            parse_cli(&arguments(["mesh", "remote-control", "enable"])).unwrap(),
+            CliCommand::Mesh {
+                subcommand: super::MeshCliSubcommand::RemoteControl { enabled: true },
+                hub_url: None,
+                credential_key: None,
+                allow_insecure_loopback: false,
+                json: false,
+            }
+        );
+        assert_eq!(
+            parse_cli(&arguments([
+                "mesh",
+                "command",
+                "node-1234abcd5678ef90",
+                "set-mode",
+                "work",
+                "--ttl",
+                "90",
+                "--expected-revision",
+                "7",
+                "--idempotency-key",
+                "idem-1",
+            ]))
+            .unwrap(),
+            CliCommand::Mesh {
+                subcommand: super::MeshCliSubcommand::SendCommand {
+                    node_id: "node-1234abcd5678ef90".to_owned(),
+                    kind: runnermesh_protocol::MeshRemoteCommandKind::SetMode {
+                        mode: "work".to_owned(),
+                    },
+                    ttl_secs: 90,
+                    expected_policy_revision: Some(7),
+                    idempotency_key: Some("idem-1".to_owned()),
+                },
+                hub_url: None,
+                credential_key: None,
+                allow_insecure_loopback: false,
+                json: false,
+            }
+        );
+        assert_eq!(
+            parse_cli(&arguments([
+                "mesh",
+                "commands",
+                "node-1234abcd5678ef90",
+                "--limit",
+                "25"
+            ]))
+            .unwrap(),
+            CliCommand::Mesh {
+                subcommand: super::MeshCliSubcommand::ListCommands {
+                    node_id: "node-1234abcd5678ef90".to_owned(),
+                    limit: 25,
+                },
+                hub_url: None,
+                credential_key: None,
+                allow_insecure_loopback: false,
+                json: false,
+            }
+        );
+        // Secret hygiene: plaintext --manager-token and rmm_ in --credential-key must be rejected!
+        assert!(parse_cli(&arguments([
+            "mesh",
+            "manager-setup",
+            "--hub-url",
+            "https://hub.example.test",
+            "--manager-token",
+            "rmm_0123456789abcdef0123456789abcdef0123456789abcdef",
+        ]))
+        .is_err());
+        assert!(parse_cli(&arguments([
+            "mesh",
+            "manager-setup",
+            "--hub-url",
+            "https://hub.example.test",
+            "--credential-key",
+            "rmm_0123456789abcdef0123456789abcdef0123456789abcdef",
+        ]))
+        .is_err());
     }
 }

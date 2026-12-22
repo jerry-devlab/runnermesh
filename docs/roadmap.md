@@ -87,11 +87,14 @@ single GUI in existing Desktop (Local/Mesh views). No Web Console.
 - [x] Linux headless Hub `SIGTERM` graceful stop with WAL checkpoint, strictly read-only `runnermesh-hub status`, and SQLite Online Backup API `runnermesh-hub backup --output <path>` with integrity verification.
 - [ ] Real external deployment-manager Hub deployment, live multi-device enrollment, and Owner hands-on Desktop Mesh experience (unproven; requires explicit Owner admission; Headscale deferred). No Web UI, remote commands, or public Release.
 
-### v0.4-B — Mesh remote management
+### v0.4-B — Mesh remote management (`0.4.0-rc.3` source candidate)
 
-- [ ] Per-node and manager authority, explicit local consent, bounded typed commands with ID/expiry/revision and execution receipts; no secrets/shell/forced Workers.
-- [ ] Unified Desktop/CLI remote mode, resource and safe admission/drain requests with actual observed outcome; local authority and hard safety win.
-- [ ] Verify command retries/expiry/concurrent local changes; independent trust review; prepare deployment-manager-compatible headless service and separately authorized deployment / multi-node qualification. No public ingress changes by default.
+See [v0.4-B Protocol & Safety Contract](mesh-v0.4b.md). **Status: Implemented & CI/loopback-verified (`0.4.0-rc.3`); managed Hub upgrade and live multi-node control verification require explicit Owner admission.**
+
+- [x] Per-node and separated `rmm_` manager authority (`provision-manager`), explicit local consent (`remote_control_enabled = false` default), bounded allowlisted commands with opaque ID, TTL, idempotency, optimistic `expected_policy_revision`, and redacted execution receipts; zero arbitrary shell, secrets, or forced Worker kills.
+- [x] Outbound-only Agent command polling + unified Desktop/CLI remote mode, Zen, resource-control, and non-destructive admission-suspension/natural-drain controls with observed outcome audit trail; local `HardSafety > Zen > manual` precedence always wins.
+- [x] Transactional SQLite `v1 -> v2` migration preserving existing viewer/node credentials, negative auth/consent/expiry/revision/idempotency/concurrency tests, and independent exact-head read-only security review.
+- [ ] Managed Hub upgrade and live multi-node verification (requires explicit Owner admission; no public Release).
 
 ## v0.5 — Dynamic capacity coordination (future design)
 

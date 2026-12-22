@@ -150,6 +150,7 @@ export type MeshConnectorConfig = {
   session_epoch: number
   heartbeat_interval_secs: number
   allow_insecure_loopback: boolean
+  remote_control_enabled?: boolean
 }
 
 export type MeshConnectorState =
@@ -171,12 +172,50 @@ export type MeshConnectorStatus = {
   last_hub_received_unix_ms: number | null
   consecutive_failures: number
   reason_code: string | null
+  remote_control_enabled?: boolean
+  last_remote_command_id?: string | null
 }
 
 export type MeshViewerConfig = {
   hub_url: string
   credential_key: string
   allow_insecure_loopback: boolean
+  manager_credential_key?: string | null
+}
+
+export type MeshCommandStatus = 'PENDING' | 'ACKNOWLEDGED' | 'APPLIED' | 'REJECTED' | 'EXPIRED' | 'FAILED'
+
+export type MeshRemoteCommandKind =
+  | { action: 'set-mode'; mode: string }
+  | { action: 'set-zen'; enabled: boolean }
+  | { action: 'set-resource-control'; enabled: boolean }
+  | { action: 'suspend-admission'; reason_code: string }
+  | { action: 'request-natural-drain' }
+
+export type MeshRemoteCommandRecord = {
+  command_id: string
+  target_node_id: string
+  issued_by_token_id: string
+  idempotency_key: string | null
+  kind: MeshRemoteCommandKind
+  expected_policy_revision: number | null
+  status: MeshCommandStatus
+  issued_at_unix_ms: number
+  expires_at_unix_ms: number
+  acknowledged_at_unix_ms: number | null
+  completed_at_unix_ms: number | null
+  result_reason_code: string | null
+  observed_policy_revision: number | null
+  observed_user_mode: string | null
+  observed_allow_new_work: boolean | null
+}
+
+export type NodeCommandsListResponse = {
+  schema_version: number
+  node_id: string
+  server_time_unix_ms: number
+  commands: MeshRemoteCommandRecord[]
+  total: number
 }
 
 export type MeshPresenceState = 'ONLINE' | 'STALE' | 'OFFLINE' | 'UNKNOWN'
@@ -236,6 +275,8 @@ export type MeshNodeSnapshotUpload = {
     active_resource_profile: string
     resource_control_enabled: boolean
     reason_code: string
+    policy_revision?: number
+    remote_control_enabled?: boolean
   }
   resource_capabilities: {
     job_object_cpu_rate: string
@@ -454,6 +495,7 @@ export type Snapshot = {
   admission_sync_statuses?: RunnerAdmissionSyncStatus[]
   mesh_config?: MeshConnectorConfig
   mesh_status?: MeshConnectorStatus
+  policy_revision?: number
 }
 
 export type ResourceSample = {
@@ -635,6 +677,8 @@ export const meshTestConnection = (hubUrl: string, credentialKey: string, allowI
   invoke<ViewerConnectionCheck>('mesh_test_connection', { hubUrl, credentialKey, allowInsecureLoopback })
 export const meshPromptImportViewer = (hubUrl: string, credentialKey: string | null, allowInsecureLoopback: boolean) =>
   invoke<ViewerImportReceipt>('mesh_prompt_import_viewer', { hubUrl, credentialKey, allowInsecureLoopback })
+export const meshPromptImportManager = (hubUrl: string, managerCredentialKey: string | null, allowInsecureLoopback: boolean) =>
+  invoke<ViewerImportReceipt>('mesh_prompt_import_manager', { hubUrl, managerCredentialKey, allowInsecureLoopback })
 export const meshDisconnectViewer = (credentialKey: string | null, deleteLocalCredential: boolean) =>
   invoke<ViewerDisconnectReceipt>('mesh_disconnect_viewer', { credentialKey, deleteLocalCredential })
 export const meshPrepareNodeIdentity = (existingNodeId: string | null, existingNodeSalt: string | null, displayAlias: string | null) =>
@@ -661,3 +705,25 @@ export const meshNodeDetail = (hubUrl: string, credentialKey: string, allowInsec
   invoke<MeshNodeView>('mesh_node_detail', { hubUrl, credentialKey, allowInsecureLoopback, nodeId })
 export const meshNodeHistory = (hubUrl: string, credentialKey: string, allowInsecureLoopback: boolean, nodeId: string, limit = 100) =>
   invoke<MeshNodeHistoryResponse>('mesh_node_history', { hubUrl, credentialKey, allowInsecureLoopback, nodeId, limit })
+export const meshNodeCommands = (hubUrl: string, credentialKey: string, allowInsecureLoopback: boolean, nodeId: string, limit = 50) =>
+  invoke<NodeCommandsListResponse>('mesh_node_commands', { hubUrl, credentialKey, allowInsecureLoopback, nodeId, limit })
+export const meshSendRemoteCommand = (
+  hubUrl: string,
+  managerCredentialKey: string,
+  allowInsecureLoopback: boolean,
+  nodeId: string,
+  kind: MeshRemoteCommandKind,
+  ttlSecs = 120,
+  expectedPolicyRevision: number | null = null,
+  idempotencyKey: string | null = null,
+) =>
+  invoke<MeshRemoteCommandRecord>('mesh_send_remote_command', {
+    hubUrl,
+    managerCredentialKey,
+    allowInsecureLoopback,
+    nodeId,
+    kind,
+    ttlSecs,
+    expectedPolicyRevision,
+    idempotencyKey,
+  })

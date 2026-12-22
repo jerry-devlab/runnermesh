@@ -1,14 +1,14 @@
-//! Management-only read-only Mesh Hub viewer & guided native-OS-prompted onboarding backend
-//! for RunnerMesh Desktop (v0.4-A G05 / A01).
+//! Management-only Mesh Hub viewer, guided native-OS-prompted onboarding, and bounded v0.4-B
+//! remote management backend for RunnerMesh Desktop (v0.4-A / v0.4-B).
 //!
 //! Security boundaries:
-//! - Independent of local Agent IPC for viewing: works even when no local Agent is running.
-//! - Separate from local Agent outbound publish credentials.
-//! - Resolves and prompts for Bearer / bootstrap tokens ONLY inside Rust via Windows Credential
+//! - Independent of local Agent IPC for viewing & remote management: works even when no local Agent is running.
+//! - Separate from local Agent outbound publish credentials; viewer (`rmv_`) and manager (`rmm_`) scopes stay distinct.
+//! - Resolves and prompts for Bearer / bootstrap / manager tokens ONLY inside Rust via Windows Credential
 //!   Manager (`CredReadW`/`CredWriteW`/`CredDeleteW`) and inbox Windows OS secure dialog
 //!   (`CredUIPromptForWindowsCredentialsW`). Raw tokens NEVER enter WebView JS renderer, IPC JSON,
 //!   config files, URLs, or logs.
-//! - Strictly read-only remote observation (zero remote mode/command/drain/upgrade endpoints).
+//! - Remote commands are strictly allowlisted, TTL-bounded, revision-checked, and never kill active workers.
 
 use std::time::Duration;
 
@@ -16,12 +16,14 @@ use runnermesh::{
     clear_viewer_config_file, default_viewer_config_path, load_viewer_config_file,
     looks_like_secret_token, prepare_node_identity,
     runnermesh_protocol::{
-        looks_like_secret, HubHealthResponse, MeshNodeHistoryResponse, MeshNodeView,
-        MeshNodesListResponse,
+        looks_like_secret, CreateRemoteCommandRequest, HubHealthResponse, MeshNodeHistoryResponse,
+        MeshNodeView, MeshNodesListResponse, MeshRemoteCommandKind, MeshRemoteCommandRecord,
+        NodeCommandsListResponse, DEFAULT_COMMAND_TTL_SECS, MESH_PROTOCOL_SCHEMA_VERSION,
     },
     save_viewer_config_file, validate_owned_mesh_credential_key, AgentCommand, AgentResponse,
     MeshHttpClient, MeshViewerConfig, NodeEnrollmentReceipt, PreparedNodeIdentity,
-    ViewerConnectionCheck, ViewerImportReceipt, DEFAULT_MESH_VIEWER_CREDENTIAL_KEY,
+    ViewerConnectionCheck, ViewerImportReceipt, DEFAULT_MESH_MANAGER_CREDENTIAL_KEY,
+    DEFAULT_MESH_VIEWER_CREDENTIAL_KEY,
 };
 use serde::Serialize;
 
@@ -168,7 +170,77 @@ pub async fn mesh_prompt_import_viewer(
                 allow_insecure_loopback,
                 &lease,
                 &runnermesh::WindowsMeshCredentialStore,
-                |cfg| save_viewer_config_file(&cfg_path, cfg),
+                |cfg| {
+                    let mut merged = cfg.clone();
+                    if let Ok(prev) = load_viewer_config_file(&cfg_path) {
+                        if prev.hub_url == merged.hub_url {
+                            merged.manager_credential_key = prev.manager_credential_key;
+                        }
+                    }
+                    save_viewer_config_file(&cfg_path, &merged)
+                },
+            )
+            .map_err(|e| e.to_string())
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (hub_url, allow_insecure_loopback, sandbox);
+            Err("native Windows OS credential prompt is only available on Windows".to_owned())
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn mesh_prompt_import_manager(
+    hub_url: String,
+    manager_credential_key: Option<String>,
+    allow_insecure_loopback: bool,
+    connection: tauri::State<'_, super::DesktopConnection>,
+) -> Result<ViewerImportReceipt, String> {
+    let sandbox = connection.sandbox;
+    tauri::async_runtime::spawn_blocking(move || {
+        let key = manager_credential_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+            .unwrap_or(DEFAULT_MESH_MANAGER_CREDENTIAL_KEY)
+            .to_owned();
+        validate_owned_mesh_credential_key(&key).map_err(|e| e.to_owned())?;
+
+        #[cfg(windows)]
+        {
+            if sandbox {
+                return Err("sandbox mode disables OS credential vault writes".to_owned());
+            }
+            let lease = runnermesh::prompt_windows_os_secret(
+                "RunnerMesh — Import Hub Manager-Control Token (v0.4-B)",
+                "Paste the Hub manager-control token (rmm_...) into the Password field. This token is strictly separate from read-only viewer tokens and never enters the WebView.",
+                "runnermesh-manager",
+            )
+            .map_err(|e| e.to_string())?;
+            let cfg_path = default_viewer_config_path().map_err(|e| e.to_owned())?;
+            runnermesh::import_manager_credential(
+                &hub_url,
+                &key,
+                allow_insecure_loopback,
+                &lease,
+                &runnermesh::WindowsMeshCredentialStore,
+                |normalized_url, mgr_key, allow_loopback| {
+                    let mut merged = load_viewer_config_file(&cfg_path).unwrap_or_else(|_| {
+                        MeshViewerConfig {
+                            hub_url: normalized_url.to_owned(),
+                            credential_key: DEFAULT_MESH_VIEWER_CREDENTIAL_KEY.to_owned(),
+                            allow_insecure_loopback: allow_loopback,
+                            manager_credential_key: None,
+                        }
+                    });
+                    merged.hub_url = normalized_url.to_owned();
+                    merged.allow_insecure_loopback = allow_loopback;
+                    merged.manager_credential_key = Some(mgr_key.to_owned());
+                    save_viewer_config_file(&cfg_path, &merged)
+                },
             )
             .map_err(|e| e.to_string())
         }
@@ -389,6 +461,58 @@ pub async fn mesh_node_history(
     .map_err(|e| e.to_string())?
 }
 
+#[tauri::command]
+pub async fn mesh_node_commands(
+    hub_url: String,
+    credential_key: String,
+    allow_insecure_loopback: bool,
+    node_id: String,
+    limit: Option<usize>,
+) -> Result<NodeCommandsListResponse, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let client =
+            MeshHttpClient::new(&hub_url, allow_insecure_loopback).map_err(|e| e.to_string())?;
+        let lease = resolve_viewer_lease(&credential_key)?;
+        client
+            .list_node_commands(&lease, &node_id, limit.unwrap_or(50))
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn mesh_send_remote_command(
+    hub_url: String,
+    manager_credential_key: String,
+    allow_insecure_loopback: bool,
+    node_id: String,
+    kind: MeshRemoteCommandKind,
+    ttl_secs: Option<u64>,
+    expected_policy_revision: Option<u64>,
+    idempotency_key: Option<String>,
+) -> Result<MeshRemoteCommandRecord, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let req = CreateRemoteCommandRequest {
+            schema_version: MESH_PROTOCOL_SCHEMA_VERSION,
+            idempotency_key,
+            ttl_secs: ttl_secs.unwrap_or(DEFAULT_COMMAND_TTL_SECS),
+            expected_policy_revision,
+            kind,
+        };
+        req.validate().map_err(|e| e.to_owned())?;
+        let client =
+            MeshHttpClient::new(&hub_url, allow_insecure_loopback).map_err(|e| e.to_string())?;
+        let lease = resolve_viewer_lease(&manager_credential_key)?;
+        client
+            .create_remote_command(&lease, &node_id, &req)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[cfg(test)]
 mod tests {
     use super::MeshViewerConfig;
@@ -399,13 +523,23 @@ mod tests {
             hub_url: "https://hub.example:8443".to_owned(),
             credential_key: format!("rmv_{}", "a".repeat(64)),
             allow_insecure_loopback: false,
+            manager_credential_key: None,
         };
         assert!(bad_tok.validate().is_err());
+
+        let bad_mgr_tok = MeshViewerConfig {
+            hub_url: "https://hub.example:8443".to_owned(),
+            credential_key: "runnermesh-mesh-viewer".to_owned(),
+            allow_insecure_loopback: false,
+            manager_credential_key: Some(format!("rmm_{}", "b".repeat(64))),
+        };
+        assert!(bad_mgr_tok.validate().is_err());
 
         let bad_http = MeshViewerConfig {
             hub_url: "http://hub.example:8787".to_owned(),
             credential_key: "runnermesh-mesh-viewer".to_owned(),
             allow_insecure_loopback: true,
+            manager_credential_key: None,
         };
         assert!(bad_http.validate().is_err());
 
@@ -413,6 +547,7 @@ mod tests {
             hub_url: "https://hub.example:8443".to_owned(),
             credential_key: "runnermesh-mesh-viewer".to_owned(),
             allow_insecure_loopback: false,
+            manager_credential_key: Some("runnermesh-mesh-manager".to_owned()),
         };
         assert!(good.validate().is_ok());
     }

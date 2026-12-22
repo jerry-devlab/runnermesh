@@ -1,9 +1,11 @@
 import type {
+  MeshCommandStatus,
   MeshConnectorConfig,
   MeshConnectorState,
   MeshHealthState,
   MeshNodeView,
   MeshPresenceState,
+  MeshRemoteCommandKind,
   MeshRunnerReachability,
   MeshViewerConfig,
 } from './bridge'
@@ -79,6 +81,44 @@ export const connectorStateLabels: Record<UiLocale, Record<MeshConnectorState, s
   },
 }
 
+export const commandStatusLabels: Record<UiLocale, Record<MeshCommandStatus, string>> = {
+  zh: {
+    PENDING: '待执行',
+    ACKNOWLEDGED: '已签收',
+    APPLIED: '已生效',
+    REJECTED: '已拒绝',
+    EXPIRED: '已过期',
+    FAILED: '执行失败',
+  },
+  en: {
+    PENDING: 'Pending',
+    ACKNOWLEDGED: 'Acknowledged',
+    APPLIED: 'Applied',
+    REJECTED: 'Rejected',
+    EXPIRED: 'Expired',
+    FAILED: 'Failed',
+  },
+}
+
+export function formatRemoteCommandKind(kind: MeshRemoteCommandKind, locale: UiLocale = 'zh'): string {
+  switch (kind.action) {
+    case 'set-mode':
+      return locale === 'en' ? `Set Mode → ${kind.mode}` : `切换模式 → ${kind.mode}`
+    case 'set-zen':
+      return locale === 'en'
+        ? `Zen → ${kind.enabled ? 'ON' : 'OFF'}`
+        : `禅模式 → ${kind.enabled ? '开启' : '关闭'}`
+    case 'set-resource-control':
+      return locale === 'en'
+        ? `Resource Control → ${kind.enabled ? 'ON' : 'OFF'}`
+        : `资源控制 → ${kind.enabled ? '开启' : '关闭'}`
+    case 'suspend-admission':
+      return locale === 'en' ? `Suspend Admission (${kind.reason_code})` : `暂停接单（${kind.reason_code}）`
+    case 'request-natural-drain':
+      return locale === 'en' ? 'Request Natural Drain' : '请求自然排空'
+  }
+}
+
 export function looksLikeRawSecret(value: string): boolean {
   const lower = value.trim().toLowerCase()
   return (
@@ -88,6 +128,7 @@ export function looksLikeRawSecret(value: string): boolean {
     || lower.startsWith('rmn_')
     || lower.startsWith('rmb_')
     || lower.startsWith('rmv_')
+    || lower.startsWith('rmm_')
     || lower.includes('bearer ')
     || /\s/.test(value.trim())
   )
@@ -140,6 +181,12 @@ export function validateViewerConfig(cfg: MeshViewerConfig, locale: UiLocale = '
     return locale === 'en'
       ? 'Enter a Windows Credential Manager key name, never paste a raw token'
       : '请填写凭据管理器键名，切勿粘贴明文 Token 或 PAT'
+  }
+  const mgrKey = cfg.manager_credential_key?.trim()
+  if (mgrKey && looksLikeRawSecret(mgrKey)) {
+    return locale === 'en'
+      ? 'Manager credential key must be a Windows Credential Manager key name, never a raw rmm_ token'
+      : '管理凭据键名必须填写系统凭据管理器键名，切勿粘贴明文 rmm_ 令牌'
   }
   return null
 }
@@ -201,12 +248,24 @@ export function classifyMeshError(raw: string, locale: UiLocale = 'zh'): { kind:
       message: locale === 'en' ? 'OS secure prompt cancelled; no changes were made.' : '已取消系统安全输入框，未作任何更改。',
     }
   }
-  if (lower.includes('expected-viewer-read-token-rmv') || lower.includes('expected-one-time-bootstrap-token-rmb')) {
+  if (
+    lower.includes('expected-viewer-read-token-rmv')
+    || lower.includes('expected-one-time-bootstrap-token-rmb')
+    || lower.includes('expected-manager-control-token-rmm')
+  ) {
     return {
       kind: 'wrong-scope',
       message: locale === 'en'
-        ? `Wrong token role (${raw}). Viewer setup requires an rmv_ token; node registration requires a one-time rmb_ bootstrap token.`
-        : `Token 角色不匹配（${raw}）。只读查看需要 rmv_ 令牌；节点注册需要一次性 rmb_ 引导令牌。`,
+        ? `Wrong token role (${raw}). Viewer requires rmv_, Manager requires rmm_, and node registration requires a one-time rmb_ token.`
+        : `Token 角色不匹配（${raw}）。只读查看需 rmv_，远程管理需 rmm_，节点注册需一次性 rmb_ 令牌。`,
+    }
+  }
+  if (lower.includes('hub-remote-control-not-consented') || lower.includes('remote-control-disabled-locally')) {
+    return {
+      kind: 'auth-revoked-or-expired',
+      message: locale === 'en'
+        ? `Target node has not opted into remote control (${raw}). Enable remote-control consent locally on that node first.`
+        : `目标节点未开启本机远程管理授权（${raw}）。请先在该节点本机显式开启远程控制授权。`,
     }
   }
   if (lower.includes('401') || lower.includes('403') || lower.includes('revoked') || lower.includes('expired') || lower.includes('unauthorized')) {

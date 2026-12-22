@@ -37,6 +37,8 @@ use crate::{
 pub const MESH_CREDENTIAL_KEY_PREFIX: &str = "runnermesh-mesh-";
 /// Default owned Windows Credential Manager key for the read-only Mesh viewer role.
 pub const DEFAULT_MESH_VIEWER_CREDENTIAL_KEY: &str = "runnermesh-mesh-viewer";
+/// Default owned Windows Credential Manager key for the v0.4-B remote manager-control role.
+pub const DEFAULT_MESH_MANAGER_CREDENTIAL_KEY: &str = "runnermesh-mesh-manager";
 
 /// Validates that a credential key belongs strictly to the owned `runnermesh-mesh-*` namespace
 /// and is never a raw secret token. Leading/trailing whitespace and control characters are rejected.
@@ -61,7 +63,7 @@ pub fn validate_owned_mesh_credential_key(key: &str) -> Result<(), &'static str>
     Ok(())
 }
 
-/// Non-secret local Mesh viewer settings persisted atomically at
+/// Non-secret local Mesh viewer/manager settings persisted atomically at
 /// `%LOCALAPPDATA%\RunnerMesh\config\mesh-viewer.json` (shared between Desktop and CLI).
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -72,6 +74,9 @@ pub struct MeshViewerConfig {
     pub credential_key: String,
     #[serde(default)]
     pub allow_insecure_loopback: bool,
+    /// Optional separate owned Windows Credential Manager key for `manager-control` (`rmm_`) role.
+    #[serde(default)]
+    pub manager_credential_key: Option<String>,
 }
 
 impl MeshViewerConfig {
@@ -85,6 +90,13 @@ impl MeshViewerConfig {
             && (key.len() > 128 || looks_like_secret_token(key) || looks_like_secret(key))
         {
             return Err("mesh-credential-key-invalid");
+        }
+        if let Some(mkey) = self.manager_credential_key.as_deref().map(str::trim) {
+            if !mkey.is_empty()
+                && (mkey.len() > 128 || looks_like_secret_token(mkey) || looks_like_secret(mkey))
+            {
+                return Err("mesh-credential-key-invalid");
+            }
         }
         Ok(())
     }
@@ -543,7 +555,7 @@ where
 
     let heartbeat_secs = reg_resp.heartbeat_interval_secs.clamp(5, 120);
     let mesh_cfg = MeshConnectorConfig {
-        // Explicit opt-in invariant: registration NEVER auto-enables outbound publishing.
+        // Explicit opt-in invariants: registration NEVER auto-enables publishing or remote control.
         enabled: false,
         hub_url: Some(hub_url.clone()),
         node_id: Some(reg_resp.node_id.clone()),
@@ -553,6 +565,7 @@ where
         session_epoch: reg_resp.session_epoch,
         heartbeat_interval_secs: heartbeat_secs,
         allow_insecure_loopback: req.allow_insecure_loopback,
+        remote_control_enabled: false,
     };
 
     if let Err(reason) = persist_config(mesh_cfg) {
@@ -626,6 +639,7 @@ where
         hub_url: normalized_url.clone(),
         credential_key: credential_key.to_owned(),
         allow_insecure_loopback,
+        manager_credential_key: None,
     };
     if let Err(reason) = persist_viewer_config(&cfg) {
         let vault_cleaned = cred_store.delete_secret(credential_key).unwrap_or(false);
@@ -638,6 +652,65 @@ where
     Ok(ViewerImportReceipt {
         hub_url: normalized_url,
         credential_key: cfg.credential_key,
+        hub_version: ver.version,
+        hub_commit: ver.commit,
+        protocol_schema_version: ver.protocol_schema_version,
+        total_nodes: nodes.total,
+    })
+}
+
+/// Imports and verifies a separate `rmm_` manager-control credential for v0.4-B remote management.
+/// Rejects `rmv_`, `rmn_`, `rmb_`, and GitHub PAT tokens.
+pub fn import_manager_credential<F>(
+    hub_url: &str,
+    credential_key: &str,
+    allow_insecure_loopback: bool,
+    manager_token: &CredentialLease,
+    cred_store: &dyn MeshCredentialStore,
+    persist_manager_config: F,
+) -> Result<ViewerImportReceipt, MeshOnboardingError>
+where
+    F: FnOnce(&str, &str, bool) -> Result<(), String>,
+{
+    let normalized_url = validate_hub_endpoint_url(hub_url, allow_insecure_loopback)
+        .map_err(MeshOnboardingError::InvalidInput)?;
+    validate_owned_mesh_credential_key(credential_key)
+        .map_err(MeshOnboardingError::InvalidInput)?;
+
+    let raw_tok = std::str::from_utf8(manager_token.expose_for_transport())
+        .map_err(|_| MeshOnboardingError::InvalidInput("mesh-manager-token-invalid"))?;
+    if !raw_tok.starts_with("rmm_") || raw_tok.len() < 40 {
+        return Err(MeshOnboardingError::WrongTokenScope(
+            "expected-manager-control-token-rmm",
+        ));
+    }
+
+    let client = MeshHttpClient::new(&normalized_url, allow_insecure_loopback)
+        .map_err(MeshOnboardingError::Client)?;
+    let ver = client
+        .version(manager_token)
+        .map_err(MeshOnboardingError::Client)?;
+    let nodes = client
+        .list_nodes(manager_token, 1, 0)
+        .map_err(MeshOnboardingError::Client)?;
+
+    cred_store
+        .write_secret(credential_key, manager_token)
+        .map_err(MeshOnboardingError::InvalidInput)?;
+
+    if let Err(reason) =
+        persist_manager_config(&normalized_url, credential_key, allow_insecure_loopback)
+    {
+        let vault_cleaned = cred_store.delete_secret(credential_key).unwrap_or(false);
+        return Err(MeshOnboardingError::ViewerPersistFailed {
+            vault_cleaned,
+            reason,
+        });
+    }
+
+    Ok(ViewerImportReceipt {
+        hub_url: normalized_url,
+        credential_key: credential_key.to_owned(),
         hub_version: ver.version,
         hub_commit: ver.commit,
         protocol_schema_version: ver.protocol_schema_version,

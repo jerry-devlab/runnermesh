@@ -1331,6 +1331,7 @@ mod tests {
             admission_sync_statuses: Vec::new(),
             mesh_config: runnermesh::MeshConnectorConfig::default(),
             mesh_status: runnermesh::MeshConnectorStatus::default(),
+            policy_revision: 1,
         };
 
         assert_eq!(

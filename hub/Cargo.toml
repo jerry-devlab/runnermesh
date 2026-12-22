@@ -1,10 +1,10 @@
 [package]
 name = "runnermesh-hub"
-version = "0.4.0-rc.2"
+version = "0.4.0-rc.3"
 edition = "2021"
 build = "build.rs"
 license = "MIT"
-description = "Pure headless observation Hub for RunnerMesh v0.4-A (Rust/Axum + SQLite, zero Web UI)."
+description = "Pure headless observation & opt-in remote management Hub for RunnerMesh v0.4-B (Rust/Axum + SQLite, zero Web UI)."
 
 [dependencies]
 axum = "0.8.4"

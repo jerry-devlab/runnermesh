@@ -16,9 +16,11 @@ use std::{
 };
 
 use runnermesh_protocol::{
-    validate_hub_endpoint_url, HubHealthResponse, HubVersionResponse, MeshNodeHistoryResponse,
-    MeshNodeSnapshotUpload, MeshNodeView, MeshNodesListResponse, NodeRegisterRequest,
-    NodeRegisterResponse, SnapshotAcceptedResponse, MAX_HISTORY_LIMIT, MAX_NODES_PAGE_LIMIT,
+    validate_hub_endpoint_url, CommandReceiptRequest, CreateRemoteCommandRequest,
+    HubHealthResponse, HubVersionResponse, MeshNodeHistoryResponse, MeshNodeSnapshotUpload,
+    MeshNodeView, MeshNodesListResponse, MeshRemoteCommandRecord, NodeCommandsListResponse,
+    NodeRegisterRequest, NodeRegisterResponse, PendingCommandsResponse, SnapshotAcceptedResponse,
+    MAX_COMMANDS_HISTORY_LIMIT, MAX_HISTORY_LIMIT, MAX_NODES_PAGE_LIMIT,
 };
 
 use crate::CredentialLease;
@@ -27,8 +29,8 @@ use crate::CredentialProvider;
 
 /// Maximum response body size accepted from the Hub (1 MiB).
 const MAX_HUB_RESPONSE_BYTES: usize = 1024 * 1024;
-/// Default connect/read/write timeout for Hub HTTP requests.
-pub const DEFAULT_HUB_HTTP_TIMEOUT: Duration = Duration::from_secs(5);
+/// Default connect/read/write timeout for Hub HTTP requests (15s accommodates Windows Schannel OCSP/CRL checks).
+pub const DEFAULT_HUB_HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Secret-safe trait for resolving a Mesh Bearer token (node-write, bootstrap, or viewer-read).
 pub trait MeshTokenSource: Send + Sync {
@@ -268,6 +270,68 @@ impl MeshHttpClient {
             None => format!("/api/v1/nodes/{node_id}/history?limit={bounded}"),
         };
         let bytes = self.request("GET", &path, Some(viewer_bearer), None)?;
+        serde_json::from_slice(&bytes)
+            .map_err(|_| MeshClientError::InvalidResponse("hub-invalid-json"))
+    }
+
+    /// Issues a bounded, typed v0.4-B remote management command (`manager-control` scope ONLY).
+    pub fn create_remote_command(
+        &self,
+        manager_bearer: &CredentialLease,
+        node_id: &str,
+        req: &CreateRemoteCommandRequest,
+    ) -> Result<MeshRemoteCommandRecord, MeshClientError> {
+        runnermesh_protocol::validate_node_id(node_id).map_err(MeshClientError::InvalidConfig)?;
+        req.validate().map_err(MeshClientError::InvalidConfig)?;
+        let body = serde_json::to_vec(req)
+            .map_err(|_| MeshClientError::InvalidConfig("hub-encode-err"))?;
+        let path = format!("/api/v1/nodes/{node_id}/commands");
+        let bytes = self.request("POST", &path, Some(manager_bearer), Some(&body))?;
+        serde_json::from_slice(&bytes)
+            .map_err(|_| MeshClientError::InvalidResponse("hub-invalid-json"))
+    }
+
+    /// Lists bounded recent remote commands & receipts for one node (`viewer-read` or `manager-control`).
+    pub fn list_node_commands(
+        &self,
+        bearer: &CredentialLease,
+        node_id: &str,
+        limit: usize,
+    ) -> Result<NodeCommandsListResponse, MeshClientError> {
+        runnermesh_protocol::validate_node_id(node_id).map_err(MeshClientError::InvalidConfig)?;
+        let bounded = limit.clamp(1, MAX_COMMANDS_HISTORY_LIMIT);
+        let path = format!("/api/v1/nodes/{node_id}/commands?limit={bounded}");
+        let bytes = self.request("GET", &path, Some(bearer), None)?;
+        serde_json::from_slice(&bytes)
+            .map_err(|_| MeshClientError::InvalidResponse("hub-invalid-json"))
+    }
+
+    /// Polls active non-expired pending remote commands for this node (`node-write` scope ONLY).
+    pub fn get_pending_commands(
+        &self,
+        node_bearer: &CredentialLease,
+        node_id: &str,
+    ) -> Result<PendingCommandsResponse, MeshClientError> {
+        runnermesh_protocol::validate_node_id(node_id).map_err(MeshClientError::InvalidConfig)?;
+        let path = format!("/api/v1/nodes/{node_id}/commands/pending");
+        let bytes = self.request("GET", &path, Some(node_bearer), None)?;
+        serde_json::from_slice(&bytes)
+            .map_err(|_| MeshClientError::InvalidResponse("hub-invalid-json"))
+    }
+
+    /// Submits a redacted execution receipt for a remote command (`node-write` scope ONLY).
+    pub fn submit_command_receipt(
+        &self,
+        node_bearer: &CredentialLease,
+        node_id: &str,
+        receipt: &CommandReceiptRequest,
+    ) -> Result<MeshRemoteCommandRecord, MeshClientError> {
+        runnermesh_protocol::validate_node_id(node_id).map_err(MeshClientError::InvalidConfig)?;
+        receipt.validate().map_err(MeshClientError::InvalidConfig)?;
+        let body = serde_json::to_vec(receipt)
+            .map_err(|_| MeshClientError::InvalidConfig("hub-encode-err"))?;
+        let path = format!("/api/v1/nodes/{node_id}/receipts");
+        let bytes = self.request("POST", &path, Some(node_bearer), Some(&body))?;
         serde_json::from_slice(&bytes)
             .map_err(|_| MeshClientError::InvalidResponse("hub-invalid-json"))
     }

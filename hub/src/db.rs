@@ -9,21 +9,24 @@ use std::{
 };
 
 use runnermesh_protocol::{
-    compute_presence, history_point_from_snapshot, summarize_fleet, validate_display_alias,
-    validate_node_id, MeshHistoryPoint, MeshNodeHistoryResponse, MeshNodeSnapshotUpload,
-    MeshNodeView, MeshNodesListResponse, NodeRegisterRequest, NodeRegisterResponse,
+    compute_presence, history_point_from_snapshot, summarize_fleet, validate_command_id,
+    validate_display_alias, validate_node_id, CommandReceiptRequest, CreateRemoteCommandRequest,
+    MeshCommandStatus, MeshHistoryPoint, MeshNodeHistoryResponse, MeshNodeSnapshotUpload,
+    MeshNodeView, MeshNodesListResponse, MeshRemoteCommandKind, MeshRemoteCommandRecord,
+    NodeCommandsListResponse, NodeRegisterRequest, NodeRegisterResponse, PendingCommandsResponse,
     SnapshotAcceptedResponse, DEFAULT_HEARTBEAT_INTERVAL_SECS, DEFAULT_HISTORY_RETENTION_HOURS,
     DEFAULT_HISTORY_SAMPLE_INTERVAL_SECS, DEFAULT_MAX_HISTORY_PER_NODE, DEFAULT_OFFLINE_AFTER_SECS,
-    DEFAULT_STALE_AFTER_SECS, MAX_HISTORY_LIMIT, MAX_NODES_PAGE_LIMIT,
-    MESH_PROTOCOL_SCHEMA_VERSION,
+    DEFAULT_STALE_AFTER_SECS, MAX_COMMANDS_HISTORY_LIMIT, MAX_HISTORY_LIMIT, MAX_NODES_PAGE_LIMIT,
+    MAX_PENDING_COMMANDS_PER_NODE, MESH_PROTOCOL_SCHEMA_VERSION,
 };
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
-pub const HUB_DB_SCHEMA_VERSION: u32 = 1;
+pub const HUB_DB_SCHEMA_VERSION: u32 = 2;
 pub const DEFAULT_MAX_NODES: usize = 128;
+pub const MAX_COMMANDS_RETAINED_PER_NODE: usize = 500;
 
 type BootstrapRow = (
     String,
@@ -142,6 +145,7 @@ impl HubPolicyBounds {
 pub enum CredentialScope {
     NodeWrite,
     ViewerRead,
+    ManagerControl,
 }
 
 impl CredentialScope {
@@ -149,6 +153,7 @@ impl CredentialScope {
         match self {
             Self::NodeWrite => "node-write",
             Self::ViewerRead => "viewer-read",
+            Self::ManagerControl => "manager-control",
         }
     }
 
@@ -156,8 +161,13 @@ impl CredentialScope {
         match s {
             "node-write" => Some(Self::NodeWrite),
             "viewer-read" => Some(Self::ViewerRead),
+            "manager-control" => Some(Self::ManagerControl),
             _ => None,
         }
+    }
+
+    pub const fn can_read_fleet(self) -> bool {
+        matches!(self, Self::ViewerRead | Self::ManagerControl)
     }
 }
 
@@ -198,6 +208,15 @@ pub struct ProvisionedViewer {
     pub token_id: String,
     pub label: String,
     pub viewer_token: String,
+    pub expires_at_ms: Option<u64>,
+}
+
+/// One-time output of local admin `provision-manager` (v0.4-B remote management authority).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProvisionedManager {
+    pub token_id: String,
+    pub label: String,
+    pub manager_token: String,
     pub expires_at_ms: Option<u64>,
 }
 
@@ -442,6 +461,15 @@ impl HubStore {
                 params![cutoff_i64, limit],
             )
             .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+        let _ = tx.execute(
+            "DELETE FROM remote_commands
+             WHERE command_id IN (
+                 SELECT command_id FROM remote_commands
+                 WHERE issued_at_ms < ?1 AND status != 'PENDING'
+                 LIMIT ?2
+             )",
+            params![cutoff_i64, limit],
+        );
         tx.commit()
             .map_err(|e| HubStoreError::Internal(e.to_string()))?;
         Ok(deleted)
@@ -723,6 +751,53 @@ impl HubStore {
         })
     }
 
+    /// Local-admin provisioning: mints a revocable `manager-control` token (`rmm_`, v0.4-B).
+    /// Separate from `viewer-read` (`rmv_`) and `node-write` (`rmn_`).
+    pub fn provision_manager(
+        &self,
+        label: &str,
+        ttl_secs: Option<u64>,
+        now_ms: u64,
+    ) -> Result<ProvisionedManager, HubStoreError> {
+        let label_opt = Some(label.to_owned());
+        validate_display_alias(&label_opt).map_err(HubStoreError::BadRequest)?;
+        let expires_at_ms = match ttl_secs {
+            Some(secs) => {
+                if !(60..=365 * 86_400).contains(&secs) {
+                    return Err(HubStoreError::BadRequest("hub-manager-ttl-out-of-range"));
+                }
+                Some(now_ms.saturating_add(secs.saturating_mul(1_000)))
+            }
+            None => None,
+        };
+
+        let token_id = format!("mt-{}", random_hex(8)?);
+        let raw_token = format!("rmm_{}", random_hex(32)?);
+        let token_hash = sha256_hex(&raw_token);
+
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        conn.execute(
+            "INSERT INTO credentials (token_id, scope, node_id, token_hash, label, created_at_ms, expires_at_ms)
+             VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6)",
+            params![
+                token_id,
+                CredentialScope::ManagerControl.as_db_str(),
+                token_hash,
+                label.trim(),
+                now_ms as i64,
+                expires_at_ms.map(|v| v as i64),
+            ],
+        )
+        .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+
+        Ok(ProvisionedManager {
+            token_id,
+            label: label.trim().to_owned(),
+            manager_token: raw_token,
+            expires_at_ms,
+        })
+    }
+
     /// Revokes either a `credentials` token or an unused `bootstrap_tokens` entry by `token_id`.
     pub fn revoke_token(&self, token_id: &str, now_ms: u64) -> Result<bool, HubStoreError> {
         let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
@@ -973,13 +1048,16 @@ impl HubStore {
         })
     }
 
-    /// Authenticates an active `node-write` or `viewer-read` Bearer token.
+    /// Authenticates an active `node-write`, `viewer-read`, or `manager-control` Bearer token.
     pub fn authenticate(
         &self,
         raw_token: &str,
         now_ms: u64,
     ) -> Result<AuthenticatedPrincipal, HubStoreError> {
-        if !(raw_token.starts_with("rmn_") || raw_token.starts_with("rmv_")) || raw_token.len() < 40
+        if !(raw_token.starts_with("rmn_")
+            || raw_token.starts_with("rmv_")
+            || raw_token.starts_with("rmm_"))
+            || raw_token.len() < 40
         {
             return Err(HubStoreError::Unauthorized("hub-token-invalid"));
         }
@@ -1198,7 +1276,7 @@ impl HubStore {
         })
     }
 
-    /// Lists nodes with truthful Hub-clock presence and fresh-only fleet summary (`viewer-read` ONLY).
+    /// Lists nodes with truthful Hub-clock presence and fresh-only fleet summary (`viewer-read` or `manager-control`).
     pub fn list_nodes(
         &self,
         principal: &AuthenticatedPrincipal,
@@ -1206,7 +1284,7 @@ impl HubStore {
         offset: usize,
         server_now_ms: u64,
     ) -> Result<MeshNodesListResponse, HubStoreError> {
-        if principal.scope != CredentialScope::ViewerRead {
+        if !principal.scope.can_read_fleet() {
             return Err(HubStoreError::Forbidden("hub-viewer-read-scope-required"));
         }
         let bounded_limit = limit.clamp(1, MAX_NODES_PAGE_LIMIT);
@@ -1296,14 +1374,14 @@ impl HubStore {
         })
     }
 
-    /// Returns one node view (`viewer-read` ONLY).
+    /// Returns one node view (`viewer-read` or `manager-control`).
     pub fn get_node(
         &self,
         principal: &AuthenticatedPrincipal,
         node_id: &str,
         server_now_ms: u64,
     ) -> Result<MeshNodeView, HubStoreError> {
-        if principal.scope != CredentialScope::ViewerRead {
+        if !principal.scope.can_read_fleet() {
             return Err(HubStoreError::Forbidden("hub-viewer-read-scope-required"));
         }
         validate_node_id(node_id).map_err(HubStoreError::BadRequest)?;
@@ -1369,7 +1447,7 @@ impl HubStore {
         })
     }
 
-    /// Returns bounded coalesced history for one node (`viewer-read` ONLY).
+    /// Returns bounded coalesced history for one node (`viewer-read` or `manager-control`).
     pub fn get_node_history(
         &self,
         principal: &AuthenticatedPrincipal,
@@ -1378,7 +1456,7 @@ impl HubStore {
         since_ms: Option<u64>,
         server_now_ms: u64,
     ) -> Result<MeshNodeHistoryResponse, HubStoreError> {
-        if principal.scope != CredentialScope::ViewerRead {
+        if !principal.scope.can_read_fleet() {
             return Err(HubStoreError::Forbidden("hub-viewer-read-scope-required"));
         }
         validate_node_id(node_id).map_err(HubStoreError::BadRequest)?;
@@ -1441,6 +1519,457 @@ impl HubStore {
             points,
         })
     }
+
+    /// Enqueues a bounded, typed v0.4-B remote management command (`manager-control` ONLY).
+    pub fn create_remote_command(
+        &self,
+        principal: &AuthenticatedPrincipal,
+        node_id: &str,
+        req: &CreateRemoteCommandRequest,
+        now_ms: u64,
+    ) -> Result<MeshRemoteCommandRecord, HubStoreError> {
+        if principal.scope != CredentialScope::ManagerControl {
+            return Err(HubStoreError::Forbidden(
+                "hub-manager-control-scope-required",
+            ));
+        }
+        validate_node_id(node_id).map_err(HubStoreError::BadRequest)?;
+        req.validate().map_err(HubStoreError::BadRequest)?;
+
+        let kind_json =
+            serde_json::to_string(&req.kind).map_err(|e| HubStoreError::Internal(e.to_string()))?;
+
+        let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+
+        let node_row: Option<(Option<String>, Option<i64>)> = tx
+            .query_row(
+                "SELECT latest_snapshot_json, revoked_at_ms FROM nodes WHERE node_id = ?1",
+                params![node_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+        let Some((latest_json, revoked_at)) = node_row else {
+            return Err(HubStoreError::NotFound("hub-node-not-found"));
+        };
+        if revoked_at.is_some() {
+            return Err(HubStoreError::Conflict("hub-node-revoked"));
+        }
+        let consented = latest_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<MeshNodeSnapshotUpload>(raw).ok())
+            .is_some_and(|snap| snap.policy.remote_control_enabled);
+        if !consented {
+            return Err(HubStoreError::Forbidden(
+                "hub-node-remote-control-not-consented",
+            ));
+        }
+
+        if let Some(idem) = req.idempotency_key.as_deref() {
+            if let Some(existing) = query_command_by_idempotency(&tx, node_id, idem)? {
+                tx.commit()
+                    .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+                return Ok(existing);
+            }
+        }
+
+        expire_overdue_commands(&tx, node_id, now_ms)?;
+
+        let pending_count: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM remote_commands WHERE node_id = ?1 AND status = 'PENDING'",
+                params![node_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+        if pending_count as usize >= MAX_PENDING_COMMANDS_PER_NODE {
+            return Err(HubStoreError::Conflict("hub-pending-commands-limit"));
+        }
+
+        let command_id = format!("cmd-{}", random_hex(12)?);
+        let expires_at_ms = now_ms.saturating_add(req.ttl_secs.saturating_mul(1_000));
+        let expected_rev_i64 = req
+            .expected_policy_revision
+            .map(|v| i64::try_from(v).unwrap_or(i64::MAX));
+
+        tx.execute(
+            "INSERT INTO remote_commands (
+                 command_id, node_id, issued_by_token_id, idempotency_key, kind_json,
+                 expected_policy_revision, status, issued_at_ms, expires_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'PENDING', ?7, ?8)",
+            params![
+                command_id,
+                node_id,
+                principal.token_id,
+                req.idempotency_key,
+                kind_json,
+                expected_rev_i64,
+                now_ms as i64,
+                expires_at_ms as i64,
+            ],
+        )
+        .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+
+        tx.execute(
+            "DELETE FROM remote_commands
+             WHERE node_id = ?1 AND status != 'PENDING'
+               AND command_id NOT IN (
+                   SELECT command_id FROM remote_commands
+                   WHERE node_id = ?1
+                   ORDER BY issued_at_ms DESC LIMIT ?2
+               )",
+            params![node_id, MAX_COMMANDS_RETAINED_PER_NODE as i64],
+        )
+        .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+
+        let created = query_command_by_id(&tx, &command_id)?
+            .ok_or_else(|| HubStoreError::Internal("inserted command missing".to_owned()))?;
+        tx.commit()
+            .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+        Ok(created)
+    }
+
+    /// Returns active, non-expired `PENDING` commands for one node (`node-write` for `{node_id}` ONLY).
+    pub fn get_pending_commands(
+        &self,
+        principal: &AuthenticatedPrincipal,
+        node_id: &str,
+        now_ms: u64,
+    ) -> Result<PendingCommandsResponse, HubStoreError> {
+        if principal.scope != CredentialScope::NodeWrite {
+            return Err(HubStoreError::Forbidden("hub-node-write-scope-required"));
+        }
+        validate_node_id(node_id).map_err(HubStoreError::BadRequest)?;
+        if principal.node_id.as_deref() != Some(node_id) {
+            return Err(HubStoreError::Forbidden(
+                "hub-cross-node-command-access-denied",
+            ));
+        }
+
+        let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+
+        let revoked: Option<Option<i64>> = tx
+            .query_row(
+                "SELECT revoked_at_ms FROM nodes WHERE node_id = ?1",
+                params![node_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+        let Some(revoked_at) = revoked else {
+            return Err(HubStoreError::NotFound("hub-node-not-registered"));
+        };
+        if revoked_at.is_some() {
+            return Err(HubStoreError::Unauthorized("hub-node-revoked"));
+        }
+
+        expire_overdue_commands(&tx, node_id, now_ms)?;
+        let commands = query_commands_for_node(
+            &tx,
+            node_id,
+            Some("PENDING"),
+            MAX_PENDING_COMMANDS_PER_NODE,
+            true,
+        )?;
+        tx.commit()
+            .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+
+        Ok(PendingCommandsResponse {
+            schema_version: MESH_PROTOCOL_SCHEMA_VERSION,
+            node_id: node_id.to_owned(),
+            server_time_unix_ms: now_ms,
+            commands,
+        })
+    }
+
+    /// Records a redacted execution receipt from the target node (`node-write` for `{node_id}` ONLY).
+    pub fn submit_command_receipt(
+        &self,
+        principal: &AuthenticatedPrincipal,
+        node_id: &str,
+        receipt: &CommandReceiptRequest,
+        now_ms: u64,
+    ) -> Result<MeshRemoteCommandRecord, HubStoreError> {
+        if principal.scope != CredentialScope::NodeWrite {
+            return Err(HubStoreError::Forbidden("hub-node-write-scope-required"));
+        }
+        validate_node_id(node_id).map_err(HubStoreError::BadRequest)?;
+        if principal.node_id.as_deref() != Some(node_id) {
+            return Err(HubStoreError::Forbidden(
+                "hub-cross-node-command-access-denied",
+            ));
+        }
+        receipt.validate().map_err(HubStoreError::BadRequest)?;
+        validate_command_id(&receipt.command_id).map_err(HubStoreError::BadRequest)?;
+
+        let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+
+        let existing = query_command_by_id(&tx, &receipt.command_id)?
+            .ok_or(HubStoreError::NotFound("hub-command-not-found"))?;
+        if existing.target_node_id != node_id {
+            return Err(HubStoreError::Forbidden(
+                "hub-cross-node-command-access-denied",
+            ));
+        }
+
+        if existing.status.is_terminal() {
+            if existing.status == receipt.status {
+                tx.commit()
+                    .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+                return Ok(existing);
+            }
+            return Err(HubStoreError::Conflict("hub-command-already-terminal"));
+        }
+
+        if now_ms > existing.expires_at_unix_ms
+            && matches!(
+                receipt.status,
+                MeshCommandStatus::Accepted | MeshCommandStatus::Applied
+            )
+        {
+            tx.execute(
+                "UPDATE remote_commands
+                 SET status = 'EXPIRED',
+                     completed_at_ms = COALESCE(completed_at_ms, ?1),
+                     result_reason_code = COALESCE(result_reason_code, 'command-expired-before-receipt')
+                 WHERE command_id = ?2",
+                params![now_ms as i64, receipt.command_id],
+            )
+            .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+            tx.commit()
+                .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+            return Err(HubStoreError::Conflict("hub-command-already-expired"));
+        }
+
+        let ack_ms = existing.acknowledged_at_unix_ms.unwrap_or(now_ms) as i64;
+        let completed_ms = if receipt.status.is_terminal() {
+            Some(now_ms as i64)
+        } else {
+            None
+        };
+        let obs_rev = receipt
+            .observed_policy_revision
+            .map(|v| i64::try_from(v).unwrap_or(i64::MAX));
+        let obs_allow = receipt.observed_allow_new_work.map(i64::from);
+
+        tx.execute(
+            "UPDATE remote_commands
+             SET status = ?1,
+                 acknowledged_at_ms = ?2,
+                 completed_at_ms = ?3,
+                 result_reason_code = ?4,
+                 observed_policy_revision = COALESCE(?5, observed_policy_revision),
+                 observed_user_mode = COALESCE(?6, observed_user_mode),
+                 observed_allow_new_work = COALESCE(?7, observed_allow_new_work)
+             WHERE command_id = ?8",
+            params![
+                receipt.status.as_db_str(),
+                ack_ms,
+                completed_ms,
+                receipt.reason_code,
+                obs_rev,
+                receipt.observed_user_mode,
+                obs_allow,
+                receipt.command_id,
+            ],
+        )
+        .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+
+        let updated = query_command_by_id(&tx, &receipt.command_id)?
+            .ok_or_else(|| HubStoreError::Internal("updated command missing".to_owned()))?;
+        tx.commit()
+            .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+        Ok(updated)
+    }
+
+    /// Lists bounded recent remote commands & receipts for one node (`viewer-read` or `manager-control`).
+    pub fn list_node_commands(
+        &self,
+        principal: &AuthenticatedPrincipal,
+        node_id: &str,
+        limit: usize,
+        now_ms: u64,
+    ) -> Result<NodeCommandsListResponse, HubStoreError> {
+        if !principal.scope.can_read_fleet() {
+            return Err(HubStoreError::Forbidden("hub-viewer-read-scope-required"));
+        }
+        validate_node_id(node_id).map_err(HubStoreError::BadRequest)?;
+        let bounded = limit.clamp(1, MAX_COMMANDS_HISTORY_LIMIT);
+
+        let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+
+        let exists: Option<String> = tx
+            .query_row(
+                "SELECT node_id FROM nodes WHERE node_id = ?1",
+                params![node_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+        if exists.is_none() {
+            return Err(HubStoreError::NotFound("hub-node-not-found"));
+        }
+
+        expire_overdue_commands(&tx, node_id, now_ms)?;
+        let total: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM remote_commands WHERE node_id = ?1",
+                params![node_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+        let commands = query_commands_for_node(&tx, node_id, None, bounded, false)?;
+        tx.commit()
+            .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+
+        Ok(NodeCommandsListResponse {
+            schema_version: MESH_PROTOCOL_SCHEMA_VERSION,
+            node_id: node_id.to_owned(),
+            server_time_unix_ms: now_ms,
+            commands,
+            total: total.max(0) as usize,
+        })
+    }
+}
+
+fn expire_overdue_commands(
+    conn: &Connection,
+    node_id: &str,
+    now_ms: u64,
+) -> Result<(), HubStoreError> {
+    conn.execute(
+        "UPDATE remote_commands
+         SET status = 'EXPIRED',
+             completed_at_ms = COALESCE(completed_at_ms, ?1),
+             result_reason_code = COALESCE(result_reason_code, 'command-expired-before-delivery')
+         WHERE node_id = ?2 AND status = 'PENDING' AND expires_at_ms <= ?1",
+        params![now_ms as i64, node_id],
+    )
+    .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+    Ok(())
+}
+
+fn map_command_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MeshRemoteCommandRecord> {
+    let kind_json: String = row.get(4)?;
+    let kind: MeshRemoteCommandKind =
+        serde_json::from_str(&kind_json).unwrap_or(MeshRemoteCommandKind::RequestNaturalDrain);
+    let status_raw: String = row.get(6)?;
+    let status = MeshCommandStatus::from_db_str(&status_raw).unwrap_or(MeshCommandStatus::Failed);
+    Ok(MeshRemoteCommandRecord {
+        command_id: row.get(0)?,
+        target_node_id: row.get(1)?,
+        issued_by_token_id: row.get(2)?,
+        idempotency_key: row.get(3)?,
+        kind,
+        expected_policy_revision: row.get::<_, Option<i64>>(5)?.map(|v| v.max(0) as u64),
+        status,
+        issued_at_unix_ms: row.get::<_, i64>(7)?.max(0) as u64,
+        expires_at_unix_ms: row.get::<_, i64>(8)?.max(0) as u64,
+        acknowledged_at_unix_ms: row.get::<_, Option<i64>>(9)?.map(|v| v.max(0) as u64),
+        completed_at_unix_ms: row.get::<_, Option<i64>>(10)?.map(|v| v.max(0) as u64),
+        result_reason_code: row.get(11)?,
+        observed_policy_revision: row.get::<_, Option<i64>>(12)?.map(|v| v.max(0) as u64),
+        observed_user_mode: row.get(13)?,
+        observed_allow_new_work: row.get::<_, Option<i64>>(14)?.map(|v| v != 0),
+    })
+}
+
+fn query_command_by_id(
+    conn: &Connection,
+    command_id: &str,
+) -> Result<Option<MeshRemoteCommandRecord>, HubStoreError> {
+    conn.query_row(
+        "SELECT command_id, node_id, issued_by_token_id, idempotency_key, kind_json,
+                expected_policy_revision, status, issued_at_ms, expires_at_ms,
+                acknowledged_at_ms, completed_at_ms, result_reason_code,
+                observed_policy_revision, observed_user_mode, observed_allow_new_work
+         FROM remote_commands WHERE command_id = ?1",
+        params![command_id],
+        map_command_row,
+    )
+    .optional()
+    .map_err(|e| HubStoreError::Internal(e.to_string()))
+}
+
+fn query_command_by_idempotency(
+    conn: &Connection,
+    node_id: &str,
+    idempotency_key: &str,
+) -> Result<Option<MeshRemoteCommandRecord>, HubStoreError> {
+    conn.query_row(
+        "SELECT command_id, node_id, issued_by_token_id, idempotency_key, kind_json,
+                expected_policy_revision, status, issued_at_ms, expires_at_ms,
+                acknowledged_at_ms, completed_at_ms, result_reason_code,
+                observed_policy_revision, observed_user_mode, observed_allow_new_work
+         FROM remote_commands WHERE node_id = ?1 AND idempotency_key = ?2",
+        params![node_id, idempotency_key],
+        map_command_row,
+    )
+    .optional()
+    .map_err(|e| HubStoreError::Internal(e.to_string()))
+}
+
+fn query_commands_for_node(
+    conn: &Connection,
+    node_id: &str,
+    status_filter: Option<&str>,
+    limit: usize,
+    ascending: bool,
+) -> Result<Vec<MeshRemoteCommandRecord>, HubStoreError> {
+    let order = if ascending { "ASC" } else { "DESC" };
+    let mut out = Vec::new();
+    if let Some(status) = status_filter {
+        let sql = format!(
+            "SELECT command_id, node_id, issued_by_token_id, idempotency_key, kind_json,
+                    expected_policy_revision, status, issued_at_ms, expires_at_ms,
+                    acknowledged_at_ms, completed_at_ms, result_reason_code,
+                    observed_policy_revision, observed_user_mode, observed_allow_new_work
+             FROM remote_commands
+             WHERE node_id = ?1 AND status = ?2
+             ORDER BY issued_at_ms {order} LIMIT ?3"
+        );
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![node_id, status, limit as i64], map_command_row)
+            .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+        for r in rows {
+            out.push(r.map_err(|e| HubStoreError::Internal(e.to_string()))?);
+        }
+    } else {
+        let sql = format!(
+            "SELECT command_id, node_id, issued_by_token_id, idempotency_key, kind_json,
+                    expected_policy_revision, status, issued_at_ms, expires_at_ms,
+                    acknowledged_at_ms, completed_at_ms, result_reason_code,
+                    observed_policy_revision, observed_user_mode, observed_allow_new_work
+             FROM remote_commands
+             WHERE node_id = ?1
+             ORDER BY issued_at_ms {order} LIMIT ?2"
+        );
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![node_id, limit as i64], map_command_row)
+            .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+        for r in rows {
+            out.push(r.map_err(|e| HubStoreError::Internal(e.to_string()))?);
+        }
+    }
+    Ok(out)
 }
 
 fn material_state_changed(a: &MeshHistoryPoint, b: &MeshHistoryPoint) -> bool {
@@ -1486,7 +2015,7 @@ fn migrate(conn: &Connection) -> Result<(), HubStoreError> {
          );
          CREATE TABLE IF NOT EXISTS credentials (
              token_id TEXT PRIMARY KEY,
-             scope TEXT NOT NULL CHECK (scope IN ('node-write', 'viewer-read')),
+             scope TEXT NOT NULL CHECK (scope IN ('node-write', 'viewer-read', 'manager-control')),
              node_id TEXT,
              token_hash TEXT NOT NULL UNIQUE,
              label TEXT,
@@ -1506,7 +2035,64 @@ fn migrate(conn: &Connection) -> Result<(), HubStoreError> {
          CREATE INDEX IF NOT EXISTS idx_snapshot_history_node_time
              ON snapshot_history (node_id, received_at_ms DESC);",
     )
-    .map_err(|e| HubStoreError::Internal(format!("sqlite migration failed: {e}")))?;
+    .map_err(|e| HubStoreError::Internal(format!("sqlite migration v1 failed: {e}")))?;
+
+    let current_ver: u32 = conn
+        .query_row(
+            "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+
+    if current_ver < 2 {
+        conn.execute_batch(
+            "BEGIN IMMEDIATE;
+             CREATE TABLE IF NOT EXISTS credentials_v2 (
+                 token_id TEXT PRIMARY KEY,
+                 scope TEXT NOT NULL CHECK (scope IN ('node-write', 'viewer-read', 'manager-control')),
+                 node_id TEXT,
+                 token_hash TEXT NOT NULL UNIQUE,
+                 label TEXT,
+                 created_at_ms INTEGER NOT NULL,
+                 expires_at_ms INTEGER,
+                 revoked_at_ms INTEGER,
+                 last_used_at_ms INTEGER
+             );
+             INSERT OR IGNORE INTO credentials_v2 (
+                 token_id, scope, node_id, token_hash, label,
+                 created_at_ms, expires_at_ms, revoked_at_ms, last_used_at_ms
+             )
+             SELECT token_id, scope, node_id, token_hash, label,
+                    created_at_ms, expires_at_ms, revoked_at_ms, last_used_at_ms
+             FROM credentials;
+             DROP TABLE credentials;
+             ALTER TABLE credentials_v2 RENAME TO credentials;
+             CREATE TABLE IF NOT EXISTS remote_commands (
+                 command_id TEXT PRIMARY KEY,
+                 node_id TEXT NOT NULL REFERENCES nodes(node_id) ON DELETE CASCADE,
+                 issued_by_token_id TEXT NOT NULL,
+                 idempotency_key TEXT,
+                 kind_json TEXT NOT NULL,
+                 expected_policy_revision INTEGER,
+                 status TEXT NOT NULL CHECK (status IN ('PENDING', 'ACCEPTED', 'APPLIED', 'REJECTED', 'EXPIRED', 'FAILED')),
+                 issued_at_ms INTEGER NOT NULL,
+                 expires_at_ms INTEGER NOT NULL,
+                 acknowledged_at_ms INTEGER,
+                 completed_at_ms INTEGER,
+                 result_reason_code TEXT,
+                 observed_policy_revision INTEGER,
+                 observed_user_mode TEXT,
+                 observed_allow_new_work INTEGER
+             );
+             CREATE UNIQUE INDEX IF NOT EXISTS idx_remote_commands_idempotency
+                 ON remote_commands (node_id, idempotency_key) WHERE idempotency_key IS NOT NULL;
+             CREATE INDEX IF NOT EXISTS idx_remote_commands_node_status
+                 ON remote_commands (node_id, status, issued_at_ms DESC);
+             COMMIT;",
+        )
+        .map_err(|e| HubStoreError::Internal(format!("sqlite migration v2 failed: {e}")))?;
+    }
 
     conn.execute(
         "INSERT OR IGNORE INTO schema_migrations (version, applied_at_ms) VALUES (?1, ?2)",

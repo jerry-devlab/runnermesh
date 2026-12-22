@@ -32,6 +32,14 @@ pub const MAX_IDENTIFIER_LEN: usize = 64;
 pub const MAX_HISTORY_LIMIT: usize = 500;
 /// Maximum number of nodes returned in a single paginated list query.
 pub const MAX_NODES_PAGE_LIMIT: usize = 200;
+/// Maximum number of concurrent pending remote commands per node (v0.4-B).
+pub const MAX_PENDING_COMMANDS_PER_NODE: usize = 16;
+/// Maximum number of remote command records returned in a single query (v0.4-B).
+pub const MAX_COMMANDS_HISTORY_LIMIT: usize = 200;
+/// Bounded TTL window for typed remote management commands in seconds (v0.4-B).
+pub const MIN_COMMAND_TTL_SECS: u64 = 15;
+pub const MAX_COMMAND_TTL_SECS: u64 = 3_600;
+pub const DEFAULT_COMMAND_TTL_SECS: u64 = 120;
 
 /// Default timing & retention policy constants (seconds / hours).
 pub const DEFAULT_HEARTBEAT_INTERVAL_SECS: u64 = 30;
@@ -129,6 +137,12 @@ pub struct MeshPolicySummary {
     pub active_resource_profile: String,
     pub resource_control_enabled: bool,
     pub reason_code: String,
+    /// Monotonic local policy revision used for v0.4-B optimistic concurrency checks.
+    #[serde(default)]
+    pub policy_revision: u64,
+    /// Explicit local opt-in consent for authorized v0.4-B remote management (default `false`).
+    #[serde(default)]
+    pub remote_control_enabled: bool,
 }
 
 /// Portable summary of host resource enforcement capabilities.
@@ -333,6 +347,220 @@ pub struct MeshNodeHistoryResponse {
     #[serde(default)]
     pub history_sample_interval_secs: Option<u64>,
     pub points: Vec<MeshHistoryPoint>,
+}
+
+/// Lifecycle state of one typed v0.4-B remote management command.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum MeshCommandStatus {
+    Pending,
+    Accepted,
+    Applied,
+    Rejected,
+    Expired,
+    Failed,
+}
+
+impl MeshCommandStatus {
+    pub const fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            Self::Applied | Self::Rejected | Self::Expired | Self::Failed
+        )
+    }
+
+    pub const fn as_db_str(self) -> &'static str {
+        match self {
+            Self::Pending => "PENDING",
+            Self::Accepted => "ACCEPTED",
+            Self::Applied => "APPLIED",
+            Self::Rejected => "REJECTED",
+            Self::Expired => "EXPIRED",
+            Self::Failed => "FAILED",
+        }
+    }
+
+    pub fn from_db_str(raw: &str) -> Option<Self> {
+        match raw {
+            "PENDING" => Some(Self::Pending),
+            "ACCEPTED" => Some(Self::Accepted),
+            "APPLIED" => Some(Self::Applied),
+            "REJECTED" => Some(Self::Rejected),
+            "EXPIRED" => Some(Self::Expired),
+            "FAILED" => Some(Self::Failed),
+            _ => None,
+        }
+    }
+}
+
+/// Strictly bounded v0.4-B remote command allowlist.
+///
+/// Explicitly forbids arbitrary shell execution, PAT transport, Runner registration/install,
+/// hard memory OOM limits, and forced Worker termination by type construction.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "action", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum MeshRemoteCommandKind {
+    SetMode { mode: String },
+    SetZen { enabled: bool },
+    SetResourceControl { enabled: bool },
+    SuspendAdmission { reason_code: String },
+    RequestNaturalDrain,
+}
+
+impl MeshRemoteCommandKind {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        match self {
+            Self::SetMode { mode } => {
+                if matches!(
+                    mode.as_str(),
+                    "auto" | "work" | "gaming" | "idle" | "force-ci" | "maintenance"
+                ) {
+                    Ok(())
+                } else {
+                    Err("mesh-command-mode-invalid")
+                }
+            }
+            Self::SetZen { .. } | Self::SetResourceControl { .. } | Self::RequestNaturalDrain => {
+                Ok(())
+            }
+            Self::SuspendAdmission { reason_code } => {
+                validate_short_token(reason_code, MAX_REASON_CODE_LEN, "mesh-reason-code-invalid")
+            }
+        }
+    }
+}
+
+const fn default_command_ttl_secs() -> u64 {
+    DEFAULT_COMMAND_TTL_SECS
+}
+
+/// Request body for `POST /api/v1/nodes/{id}/commands` (`manager-control` scope ONLY).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateRemoteCommandRequest {
+    pub schema_version: u32,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+    #[serde(default = "default_command_ttl_secs")]
+    pub ttl_secs: u64,
+    #[serde(default)]
+    pub expected_policy_revision: Option<u64>,
+    pub kind: MeshRemoteCommandKind,
+}
+
+impl CreateRemoteCommandRequest {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.schema_version != MESH_PROTOCOL_SCHEMA_VERSION {
+            return Err("mesh-schema-version-unsupported");
+        }
+        if !(MIN_COMMAND_TTL_SECS..=MAX_COMMAND_TTL_SECS).contains(&self.ttl_secs) {
+            return Err("mesh-command-ttl-out-of-range");
+        }
+        if let Some(key) = self.idempotency_key.as_deref() {
+            validate_short_token(key, MAX_IDENTIFIER_LEN, "mesh-idempotency-key-invalid")?;
+        }
+        self.kind.validate()?;
+        Ok(())
+    }
+}
+
+/// Durable Hub record for one v0.4-B remote management command and its redacted receipt.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct MeshRemoteCommandRecord {
+    pub command_id: String,
+    pub target_node_id: String,
+    pub issued_by_token_id: String,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+    pub kind: MeshRemoteCommandKind,
+    #[serde(default)]
+    pub expected_policy_revision: Option<u64>,
+    pub status: MeshCommandStatus,
+    pub issued_at_unix_ms: u64,
+    pub expires_at_unix_ms: u64,
+    #[serde(default)]
+    pub acknowledged_at_unix_ms: Option<u64>,
+    #[serde(default)]
+    pub completed_at_unix_ms: Option<u64>,
+    #[serde(default)]
+    pub result_reason_code: Option<String>,
+    #[serde(default)]
+    pub observed_policy_revision: Option<u64>,
+    #[serde(default)]
+    pub observed_user_mode: Option<String>,
+    #[serde(default)]
+    pub observed_allow_new_work: Option<bool>,
+}
+
+/// Response body for `GET /api/v1/nodes/{id}/commands/pending` (`node-write` scope for `{id}` ONLY).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct PendingCommandsResponse {
+    pub schema_version: u32,
+    pub node_id: String,
+    pub server_time_unix_ms: u64,
+    pub commands: Vec<MeshRemoteCommandRecord>,
+}
+
+/// Request body for `POST /api/v1/nodes/{id}/receipts` (`node-write` scope for `{id}` ONLY).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommandReceiptRequest {
+    pub schema_version: u32,
+    pub command_id: String,
+    pub status: MeshCommandStatus,
+    pub reason_code: String,
+    #[serde(default)]
+    pub observed_policy_revision: Option<u64>,
+    #[serde(default)]
+    pub observed_user_mode: Option<String>,
+    #[serde(default)]
+    pub observed_allow_new_work: Option<bool>,
+    pub executed_at_unix_ms: u64,
+}
+
+impl CommandReceiptRequest {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.schema_version != MESH_PROTOCOL_SCHEMA_VERSION {
+            return Err("mesh-schema-version-unsupported");
+        }
+        validate_command_id(&self.command_id)?;
+        if self.status == MeshCommandStatus::Pending {
+            return Err("mesh-receipt-status-invalid");
+        }
+        validate_short_token(
+            &self.reason_code,
+            MAX_REASON_CODE_LEN,
+            "mesh-reason-code-invalid",
+        )?;
+        if let Some(mode) = self.observed_user_mode.as_deref() {
+            validate_short_token(mode, 48, "mesh-policy-field-invalid")?;
+        }
+        Ok(())
+    }
+}
+
+/// Response body for `GET /api/v1/nodes/{id}/commands` (`viewer-read` or `manager-control`).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct NodeCommandsListResponse {
+    pub schema_version: u32,
+    pub node_id: String,
+    pub server_time_unix_ms: u64,
+    pub commands: Vec<MeshRemoteCommandRecord>,
+    pub total: usize,
+}
+
+/// Validates a Hub-issued opaque command identifier (`^cmd-[0-9a-f]{16,32}$`).
+pub fn validate_command_id(id: &str) -> Result<(), &'static str> {
+    let Some(hex) = id.strip_prefix("cmd-") else {
+        return Err("mesh-command-id-invalid");
+    };
+    if hex.len() < 16
+        || hex.len() > 32
+        || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err("mesh-command-id-invalid");
+    }
+    Ok(())
 }
 
 /// Computes a privacy-safe SHA-256 fingerprint for an arbitrary scope string.
@@ -557,6 +785,7 @@ pub fn looks_like_secret(value: &str) -> bool {
         || lower.starts_with("rmn_")
         || lower.starts_with("rmb_")
         || lower.starts_with("rmv_")
+        || lower.starts_with("rmm_")
         || lower.contains("bearer ")
 }
 
@@ -874,6 +1103,8 @@ mod tests {
                 active_resource_profile: "idle".to_owned(),
                 resource_control_enabled: false,
                 reason_code: "auto-verified-idle".to_owned(),
+                policy_revision: 1,
+                remote_control_enabled: false,
             },
             resource_capabilities: MeshResourceCapabilitiesSummary::default(),
             runners: vec![runner],
@@ -914,5 +1145,63 @@ mod tests {
         let mut bloated = snap.clone();
         bloated.activity.effective_activity = "A".repeat(128);
         assert_eq!(bloated.validate(), Err("mesh-activity-field-invalid"));
+    }
+
+    #[test]
+    fn remote_command_allowlist_and_receipt_validation_enforce_bounds() {
+        let valid_cmd = CreateRemoteCommandRequest {
+            schema_version: MESH_PROTOCOL_SCHEMA_VERSION,
+            idempotency_key: Some("op-1234".to_owned()),
+            ttl_secs: 120,
+            expected_policy_revision: Some(4),
+            kind: MeshRemoteCommandKind::SetMode {
+                mode: "work".to_owned(),
+            },
+        };
+        assert!(valid_cmd.validate().is_ok());
+
+        let bad_mode = CreateRemoteCommandRequest {
+            kind: MeshRemoteCommandKind::SetMode {
+                mode: "shell-exec".to_owned(),
+            },
+            ..valid_cmd.clone()
+        };
+        assert_eq!(bad_mode.validate(), Err("mesh-command-mode-invalid"));
+
+        let bad_ttl = CreateRemoteCommandRequest {
+            ttl_secs: 5,
+            ..valid_cmd.clone()
+        };
+        assert_eq!(bad_ttl.validate(), Err("mesh-command-ttl-out-of-range"));
+
+        let secret_reason = CreateRemoteCommandRequest {
+            kind: MeshRemoteCommandKind::SuspendAdmission {
+                reason_code: "rmm_secret_leak".to_owned(),
+            },
+            ..valid_cmd
+        };
+        assert_eq!(secret_reason.validate(), Err("mesh-reason-code-invalid"));
+
+        let valid_receipt = CommandReceiptRequest {
+            schema_version: MESH_PROTOCOL_SCHEMA_VERSION,
+            command_id: "cmd-0123456789abcdef".to_owned(),
+            status: MeshCommandStatus::Applied,
+            reason_code: "remote-mode-applied".to_owned(),
+            observed_policy_revision: Some(5),
+            observed_user_mode: Some("work".to_owned()),
+            observed_allow_new_work: Some(true),
+            executed_at_unix_ms: 1_700_000_000_000,
+        };
+        assert!(valid_receipt.validate().is_ok());
+
+        let pending_receipt = CommandReceiptRequest {
+            status: MeshCommandStatus::Pending,
+            ..valid_receipt
+        };
+        assert_eq!(
+            pending_receipt.validate(),
+            Err("mesh-receipt-status-invalid")
+        );
+        assert!(looks_like_secret("rmm_abcdef"));
     }
 }

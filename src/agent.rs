@@ -1,6 +1,6 @@
 use std::{
     cell::RefCell,
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     fmt,
     fs::{self, OpenOptions},
     io::{self, Write},
@@ -2172,6 +2172,9 @@ pub struct AgentCore<O, R, S> {
     mesh_token_source: Option<Arc<dyn crate::MeshTokenSource>>,
     mesh_connector: Option<crate::BackgroundMeshConnector>,
     mesh_connector_error: Option<ReasonCode>,
+    policy_revision: u64,
+    processed_remote_commands: VecDeque<(String, runnermesh_protocol::CommandReceiptRequest)>,
+    last_remote_command_id: Option<String>,
 }
 
 impl<O, R, S> AgentCore<O, R, S>
@@ -2261,6 +2264,9 @@ where
             mesh_token_source: None,
             mesh_connector: None,
             mesh_connector_error: None,
+            policy_revision: 1,
+            processed_remote_commands: VecDeque::new(),
+            last_remote_command_id: None,
         };
         core.reconfigure_mesh_connector();
         Ok(core)
@@ -2317,7 +2323,12 @@ where
         }
     }
 
-    fn publish_mesh_snapshot_if_enabled(&self, snapshot: &AgentSnapshot, wall_unix_ms: u64) {
+    fn publish_mesh_snapshot_if_enabled(
+        &self,
+        snapshot: &AgentSnapshot,
+        wall_unix_ms: u64,
+        urgent: bool,
+    ) {
         let Some(ref connector) = self.mesh_connector else {
             return;
         };
@@ -2336,7 +2347,193 @@ where
             1,
             wall_unix_ms,
         );
-        connector.submit_snapshot(upload, false);
+        connector.submit_snapshot(upload, urgent);
+    }
+
+    /// Evaluates and optionally executes a single allowlisted v0.4-B remote management command
+    /// under strict local authority: local consent (`remote_control_enabled`), exact `node_id`,
+    /// bounded deduplication, TTL expiry, optimistic `expected_policy_revision`, and local
+    /// `HardSafety > Zen > manual` precedence always win. Never kills active Worker processes.
+    pub fn execute_remote_command(
+        &mut self,
+        cmd: runnermesh_protocol::MeshRemoteCommandRecord,
+        now_unix_ms: u64,
+    ) -> runnermesh_protocol::CommandReceiptRequest {
+        const MAX_PROCESSED_REMOTE_COMMANDS: usize = 128;
+
+        if let Some((_, cached)) = self
+            .processed_remote_commands
+            .iter()
+            .find(|(id, _)| id == &cmd.command_id)
+        {
+            return cached.clone();
+        }
+
+        let make_receipt =
+            |core: &Self, status: runnermesh_protocol::MeshCommandStatus, reason_code: &str| {
+                runnermesh_protocol::CommandReceiptRequest {
+                    schema_version: runnermesh_protocol::MESH_PROTOCOL_SCHEMA_VERSION,
+                    command_id: cmd.command_id.clone(),
+                    status,
+                    reason_code: reason_code.to_owned(),
+                    observed_policy_revision: Some(core.policy_revision),
+                    observed_user_mode: Some(core.config.user_mode.to_string()),
+                    observed_allow_new_work: Some(core.decision.allow_new_work),
+                    executed_at_unix_ms: now_unix_ms,
+                }
+            };
+
+        let receipt = if !self.config.mesh.remote_control_enabled {
+            make_receipt(
+                self,
+                runnermesh_protocol::MeshCommandStatus::Rejected,
+                "remote-control-disabled-locally",
+            )
+        } else if self.config.mesh.node_id.as_deref() != Some(cmd.target_node_id.as_str()) {
+            make_receipt(
+                self,
+                runnermesh_protocol::MeshCommandStatus::Rejected,
+                "remote-command-node-mismatch",
+            )
+        } else if cmd.expires_at_unix_ms <= now_unix_ms {
+            make_receipt(
+                self,
+                runnermesh_protocol::MeshCommandStatus::Expired,
+                "remote-command-expired",
+            )
+        } else if cmd
+            .expected_policy_revision
+            .is_some_and(|expected| expected != self.policy_revision)
+        {
+            make_receipt(
+                self,
+                runnermesh_protocol::MeshCommandStatus::Rejected,
+                "remote-policy-revision-mismatch",
+            )
+        } else {
+            match cmd.kind {
+                runnermesh_protocol::MeshRemoteCommandKind::SetMode { mode } => {
+                    match mode.parse::<UserMode>() {
+                        Err(_) => make_receipt(
+                            self,
+                            runnermesh_protocol::MeshCommandStatus::Rejected,
+                            "remote-command-invalid-mode",
+                        ),
+                        Ok(parsed_mode) => {
+                            if self.observation.hard_safety == HardSafetyState::Unsafe
+                                && parsed_mode == UserMode::ForceCi
+                            {
+                                make_receipt(
+                                    self,
+                                    runnermesh_protocol::MeshCommandStatus::Rejected,
+                                    "local-hard-safety-precedence",
+                                )
+                            } else if self.config.zen == ZenOverride::Enabled {
+                                make_receipt(
+                                    self,
+                                    runnermesh_protocol::MeshCommandStatus::Rejected,
+                                    "local-zen-precedence",
+                                )
+                            } else {
+                                match self.update_config(|cfg| cfg.user_mode = parsed_mode) {
+                                    Ok(()) => make_receipt(
+                                        self,
+                                        runnermesh_protocol::MeshCommandStatus::Applied,
+                                        "remote-mode-applied",
+                                    ),
+                                    Err(_) => make_receipt(
+                                        self,
+                                        runnermesh_protocol::MeshCommandStatus::Failed,
+                                        "remote-command-config-save-failed",
+                                    ),
+                                }
+                            }
+                        }
+                    }
+                }
+                runnermesh_protocol::MeshRemoteCommandKind::SetZen { enabled } => {
+                    let target_zen = if enabled {
+                        ZenOverride::Enabled
+                    } else {
+                        ZenOverride::Disabled
+                    };
+                    match self.update_config(|cfg| cfg.zen = target_zen) {
+                        Ok(()) => make_receipt(
+                            self,
+                            runnermesh_protocol::MeshCommandStatus::Applied,
+                            if enabled {
+                                "remote-zen-enabled"
+                            } else {
+                                "remote-zen-disabled"
+                            },
+                        ),
+                        Err(_) => make_receipt(
+                            self,
+                            runnermesh_protocol::MeshCommandStatus::Failed,
+                            "remote-command-config-save-failed",
+                        ),
+                    }
+                }
+                runnermesh_protocol::MeshRemoteCommandKind::SetResourceControl { enabled } => {
+                    match self.update_config(|cfg| cfg.resource_policy.enabled = enabled) {
+                        Ok(()) => make_receipt(
+                            self,
+                            runnermesh_protocol::MeshCommandStatus::Applied,
+                            if enabled {
+                                "remote-resource-control-enabled"
+                            } else {
+                                "remote-resource-control-disabled"
+                            },
+                        ),
+                        Err(_) => make_receipt(
+                            self,
+                            runnermesh_protocol::MeshCommandStatus::Failed,
+                            "remote-command-config-save-failed",
+                        ),
+                    }
+                }
+                runnermesh_protocol::MeshRemoteCommandKind::SuspendAdmission { reason_code: _ } => {
+                    // Non-destructive admission withdrawal: switches to Maintenance mode so
+                    // selectors are withdrawn while any active Worker finishes naturally.
+                    match self.update_config(|cfg| cfg.user_mode = UserMode::Maintenance) {
+                        Ok(()) => make_receipt(
+                            self,
+                            runnermesh_protocol::MeshCommandStatus::Applied,
+                            "remote-admission-suspended",
+                        ),
+                        Err(_) => make_receipt(
+                            self,
+                            runnermesh_protocol::MeshCommandStatus::Failed,
+                            "remote-command-config-save-failed",
+                        ),
+                    }
+                }
+                runnermesh_protocol::MeshRemoteCommandKind::RequestNaturalDrain => {
+                    // Non-destructive natural drain: withdraws new admission and allows active
+                    // jobs to finish without killing Worker processes.
+                    match self.update_config(|cfg| cfg.user_mode = UserMode::Maintenance) {
+                        Ok(()) => make_receipt(
+                            self,
+                            runnermesh_protocol::MeshCommandStatus::Applied,
+                            "remote-natural-drain-requested",
+                        ),
+                        Err(_) => make_receipt(
+                            self,
+                            runnermesh_protocol::MeshCommandStatus::Failed,
+                            "remote-command-config-save-failed",
+                        ),
+                    }
+                }
+            }
+        };
+
+        self.last_remote_command_id = Some(cmd.command_id.clone());
+        if self.processed_remote_commands.len() >= MAX_PROCESSED_REMOTE_COMMANDS {
+            self.processed_remote_commands.pop_front();
+        }
+        self.processed_remote_commands
+            .push_back((cmd.command_id, receipt.clone()));
+        receipt
     }
 
     /// Seeds inventory without enabling the discovery override used by enroll fixtures.
@@ -3303,9 +3500,18 @@ where
             }
         }
         let mesh_status = if !self.config.mesh.enabled {
-            crate::MeshConnectorStatus::default()
+            crate::MeshConnectorStatus {
+                remote_control_enabled: self.config.mesh.remote_control_enabled,
+                last_remote_command_id: self.last_remote_command_id.clone(),
+                ..crate::MeshConnectorStatus::default()
+            }
         } else if let Some(ref connector) = self.mesh_connector {
-            connector.status()
+            let mut st = connector.status();
+            st.remote_control_enabled = self.config.mesh.remote_control_enabled;
+            if st.last_remote_command_id.is_none() {
+                st.last_remote_command_id = self.last_remote_command_id.clone();
+            }
+            st
         } else {
             crate::MeshConnectorStatus {
                 enabled: true,
@@ -3317,6 +3523,8 @@ where
                 last_hub_received_unix_ms: None,
                 consecutive_failures: 0,
                 reason_code: self.mesh_connector_error.clone(),
+                remote_control_enabled: self.config.mesh.remote_control_enabled,
+                last_remote_command_id: self.last_remote_command_id.clone(),
             }
         };
         let mut probes = effective_probes;
@@ -3363,6 +3571,7 @@ where
             admission_sync_statuses,
             mesh_config: self.config.mesh.clone(),
             mesh_status,
+            policy_revision: self.policy_revision,
         }
     }
 
@@ -3422,6 +3631,25 @@ where
             .as_ref()
             .map_or(elapsed_ms, |ev| ev.observed_at_ms.max(elapsed_ms));
         self.observation = observation;
+
+        // v0.4-B: Drain any remote commands fetched by the background outbound Mesh connector
+        // and evaluate them under strict local authority BEFORE deciding and reconciling.
+        let pending_remote = self
+            .mesh_connector
+            .as_ref()
+            .map(|c| c.take_pending_commands())
+            .unwrap_or_default();
+        let mut any_remote_applied = false;
+        for cmd in pending_remote {
+            let receipt = self.execute_remote_command(cmd, wall_unix_ms);
+            if receipt.status == runnermesh_protocol::MeshCommandStatus::Applied {
+                any_remote_applied = true;
+            }
+            if let Some(ref connector) = self.mesh_connector {
+                connector.submit_receipt(receipt);
+            }
+        }
+
         let effective_probes = self.effective_probes();
         let evidence = self
             .observation
@@ -3464,7 +3692,7 @@ where
 
         let snap = self.snapshot();
         // Non-blocking outbound Mesh observation publish (default disabled; never blocks local control).
-        self.publish_mesh_snapshot_if_enabled(&snap, wall_unix_ms);
+        self.publish_mesh_snapshot_if_enabled(&snap, wall_unix_ms, any_remote_applied);
 
         Ok(snap)
     }
@@ -4411,6 +4639,7 @@ where
         update(&mut next);
         self.store.save(&next)?;
         self.config = next;
+        self.policy_revision = self.policy_revision.saturating_add(1);
         self.decision = decide(&self.config, &self.observation);
         Ok(())
     }
@@ -8937,5 +9166,244 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn v04b_remote_command_enforces_consent_safety_precedence_expiry_revision_and_dedup() {
+        use runnermesh_protocol::{
+            MeshCommandStatus, MeshRemoteCommandKind, MeshRemoteCommandRecord,
+        };
+
+        let mut obs = healthy_observation();
+        obs.hard_safety = HardSafetyState::Clear;
+        let observer = QueueObserver::new(vec![obs.clone(), obs.clone(), obs.clone(), obs]);
+        let store = MemoryConfigStore::default();
+        let mut core =
+            AgentCore::new(observer, RecordingReconciler::default(), store, build()).unwrap();
+
+        // Configure Mesh node identity with remote_control_enabled = false (default).
+        let mut mesh_cfg = crate::MeshConnectorConfig {
+            node_id: Some("node-1234abcd5678ef90".to_owned()),
+            node_salt: Some("salt-1234567890abcdef".to_owned()),
+            hub_url: Some("https://hub.example.test".to_owned()),
+            credential_key: Some("runnermesh-mesh-node".to_owned()),
+            remote_control_enabled: false,
+            ..Default::default()
+        };
+        core.handle_command(AgentCommand::SetMeshConfig {
+            config: mesh_cfg.clone(),
+        })
+        .unwrap();
+
+        let make_cmd = |id: &str,
+                        node: &str,
+                        kind: MeshRemoteCommandKind,
+                        expires_at: u64,
+                        expected_rev: Option<u64>| MeshRemoteCommandRecord {
+            command_id: id.to_owned(),
+            target_node_id: node.to_owned(),
+            kind,
+            status: MeshCommandStatus::Pending,
+            issued_by_token_id: "mt-test".to_owned(),
+            idempotency_key: None,
+            expected_policy_revision: expected_rev,
+            issued_at_unix_ms: 1_000,
+            expires_at_unix_ms: expires_at,
+            acknowledged_at_unix_ms: None,
+            completed_at_unix_ms: None,
+            result_reason_code: None,
+            observed_policy_revision: None,
+            observed_user_mode: None,
+            observed_allow_new_work: None,
+        };
+
+        // 1. Local consent OFF -> Rejected without mutation.
+        let r1 = core.execute_remote_command(
+            make_cmd(
+                "cmd-0000000000000001",
+                "node-1234abcd5678ef90",
+                MeshRemoteCommandKind::SetMode {
+                    mode: "work".to_owned(),
+                },
+                10_000,
+                None,
+            ),
+            2_000,
+        );
+        assert_eq!(r1.status, MeshCommandStatus::Rejected);
+        assert_eq!(r1.reason_code, "remote-control-disabled-locally");
+        assert_eq!(core.config().user_mode, UserMode::Auto);
+
+        // Enable local consent explicitly.
+        mesh_cfg.remote_control_enabled = true;
+        core.handle_command(AgentCommand::SetMeshConfig { config: mesh_cfg })
+            .unwrap();
+        let current_rev = core.snapshot().policy_revision;
+
+        // 2. Wrong target node -> Rejected.
+        let r2 = core.execute_remote_command(
+            make_cmd(
+                "cmd-0000000000000002",
+                "node-deadbeefcafebabe",
+                MeshRemoteCommandKind::SetMode {
+                    mode: "work".to_owned(),
+                },
+                10_000,
+                None,
+            ),
+            2_000,
+        );
+        assert_eq!(r2.status, MeshCommandStatus::Rejected);
+        assert_eq!(r2.reason_code, "remote-command-node-mismatch");
+
+        // 3. Expired command -> Expired without mutation.
+        let r3 = core.execute_remote_command(
+            make_cmd(
+                "cmd-0000000000000003",
+                "node-1234abcd5678ef90",
+                MeshRemoteCommandKind::SetMode {
+                    mode: "work".to_owned(),
+                },
+                2_000,
+                None,
+            ),
+            2_500,
+        );
+        assert_eq!(r3.status, MeshCommandStatus::Expired);
+        assert_eq!(r3.reason_code, "remote-command-expired");
+
+        // 4. Stale expected_policy_revision -> Rejected.
+        let r4 = core.execute_remote_command(
+            make_cmd(
+                "cmd-0000000000000004",
+                "node-1234abcd5678ef90",
+                MeshRemoteCommandKind::SetMode {
+                    mode: "work".to_owned(),
+                },
+                10_000,
+                Some(current_rev + 99),
+            ),
+            2_000,
+        );
+        assert_eq!(r4.status, MeshCommandStatus::Rejected);
+        assert_eq!(r4.reason_code, "remote-policy-revision-mismatch");
+
+        // 5. Valid SetMode with matching expected_policy_revision -> Applied & bumps revision.
+        let r5 = core.execute_remote_command(
+            make_cmd(
+                "cmd-0000000000000005",
+                "node-1234abcd5678ef90",
+                MeshRemoteCommandKind::SetMode {
+                    mode: "work".to_owned(),
+                },
+                10_000,
+                Some(current_rev),
+            ),
+            2_000,
+        );
+        assert_eq!(r5.status, MeshCommandStatus::Applied);
+        assert_eq!(core.config().user_mode, UserMode::Work);
+        assert_eq!(r5.observed_policy_revision, Some(current_rev + 1));
+
+        // 6. Duplicate command_id -> idempotent cached receipt, no second revision bump.
+        let r5_dup = core.execute_remote_command(
+            make_cmd(
+                "cmd-0000000000000005",
+                "node-1234abcd5678ef90",
+                MeshRemoteCommandKind::SetMode {
+                    mode: "gaming".to_owned(),
+                },
+                10_000,
+                None,
+            ),
+            2_100,
+        );
+        assert_eq!(r5_dup, r5);
+        assert_eq!(core.config().user_mode, UserMode::Work);
+        assert_eq!(core.snapshot().policy_revision, current_rev + 1);
+
+        // 7. Local Zen precedence blocks remote SetMode.
+        let r6 = core.execute_remote_command(
+            make_cmd(
+                "cmd-0000000000000006",
+                "node-1234abcd5678ef90",
+                MeshRemoteCommandKind::SetZen { enabled: true },
+                10_000,
+                None,
+            ),
+            2_200,
+        );
+        assert_eq!(r6.status, MeshCommandStatus::Applied);
+        assert_eq!(core.config().zen, ZenOverride::Enabled);
+
+        let r7 = core.execute_remote_command(
+            make_cmd(
+                "cmd-0000000000000007",
+                "node-1234abcd5678ef90",
+                MeshRemoteCommandKind::SetMode {
+                    mode: "force-ci".to_owned(),
+                },
+                10_000,
+                None,
+            ),
+            2_300,
+        );
+        assert_eq!(r7.status, MeshCommandStatus::Rejected);
+        assert_eq!(r7.reason_code, "local-zen-precedence");
+
+        // 8. Disable Zen, then enable HardSafety Unsafe -> blocks remote ForceCi.
+        core.execute_remote_command(
+            make_cmd(
+                "cmd-0000000000000008",
+                "node-1234abcd5678ef90",
+                MeshRemoteCommandKind::SetZen { enabled: false },
+                10_000,
+                None,
+            ),
+            2_400,
+        );
+        core.observation.hard_safety = HardSafetyState::Unsafe;
+        let r8 = core.execute_remote_command(
+            make_cmd(
+                "cmd-0000000000000009",
+                "node-1234abcd5678ef90",
+                MeshRemoteCommandKind::SetMode {
+                    mode: "force-ci".to_owned(),
+                },
+                10_000,
+                None,
+            ),
+            2_500,
+        );
+        assert_eq!(r8.status, MeshCommandStatus::Rejected);
+        assert_eq!(r8.reason_code, "local-hard-safety-precedence");
+
+        // 9. SetResourceControl & RequestNaturalDrain apply cleanly without killing workers.
+        let r9 = core.execute_remote_command(
+            make_cmd(
+                "cmd-000000000000000a",
+                "node-1234abcd5678ef90",
+                MeshRemoteCommandKind::SetResourceControl { enabled: true },
+                10_000,
+                None,
+            ),
+            2_600,
+        );
+        assert_eq!(r9.status, MeshCommandStatus::Applied);
+        assert!(core.config().resource_policy.enabled);
+
+        let r10 = core.execute_remote_command(
+            make_cmd(
+                "cmd-000000000000000b",
+                "node-1234abcd5678ef90",
+                MeshRemoteCommandKind::RequestNaturalDrain,
+                10_000,
+                None,
+            ),
+            2_700,
+        );
+        assert_eq!(r10.status, MeshCommandStatus::Applied);
+        assert_eq!(core.config().user_mode, UserMode::Maintenance);
+        assert_eq!(r10.observed_allow_new_work, Some(false));
     }
 }
