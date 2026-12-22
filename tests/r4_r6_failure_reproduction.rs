@@ -3160,28 +3160,28 @@ fn regression_c5b_immutable_rc_sandbox_install_upgrade_rollback_uninstall() {
         std::fs::copy(staging_1.join(name), destination).unwrap();
     }
     let receipt_2 = installation
-        .install_with_manifest("0.4.0-rc.3", &staging_2, &accepted_members)
+        .install_with_manifest("0.4.0-rc.4", &staging_2, &accepted_members)
         .unwrap();
     assert!(
         !receipt_2.activated,
         "Second version slot installation must not automatically activate"
     );
-    assert_eq!(receipt_2.version, "0.4.0-rc.3");
+    assert_eq!(receipt_2.version, "0.4.0-rc.4");
 
-    // Slot switch: select active 0.4.0-rc.3
-    installation.select_active("0.4.0-rc.3").unwrap();
+    // Slot switch: select active 0.4.0-rc.4
+    installation.select_active("0.4.0-rc.4").unwrap();
     assert_eq!(
         installation.active_agent_path().unwrap(),
         install_root
             .join("versions")
-            .join("0.4.0-rc.3")
+            .join("0.4.0-rc.4")
             .join("runnermesh-agent.exe")
     );
 
     // Real byte execution proof on switched slot
     let upgraded_cli = install_root
         .join("versions")
-        .join("0.4.0-rc.3")
+        .join("0.4.0-rc.4")
         .join("runnermesh.exe");
     let run_upgraded = std::process::Command::new(&upgraded_cli)
         .arg("version")
