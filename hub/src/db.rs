@@ -350,7 +350,7 @@ impl HubStore {
         restrict_dir_permissions(data_dir)?;
 
         let db_path = data_dir.join("hub.db");
-        let conn = Connection::open(&db_path)
+        let mut conn = Connection::open(&db_path)
             .map_err(|e| HubStoreError::Internal(format!("open sqlite failed: {e}")))?;
         restrict_file_permissions(&db_path)?;
 
@@ -362,7 +362,7 @@ impl HubStore {
         )
         .map_err(|e| HubStoreError::Internal(format!("sqlite pragma failed: {e}")))?;
 
-        migrate(&conn)?;
+        migrate(&mut conn)?;
 
         Ok(Self {
             conn: Mutex::new(conn),
@@ -1568,15 +1568,21 @@ impl HubStore {
             ));
         }
 
+        expire_overdue_commands(&tx, node_id, now_ms)?;
+
         if let Some(idem) = req.idempotency_key.as_deref() {
             if let Some(existing) = query_command_by_idempotency(&tx, node_id, idem)? {
+                if existing.kind != req.kind
+                    || existing.expected_policy_revision != req.expected_policy_revision
+                    || existing.issued_by_token_id != principal.token_id
+                {
+                    return Err(HubStoreError::Conflict("hub-idempotency-key-conflict"));
+                }
                 tx.commit()
                     .map_err(|e| HubStoreError::Internal(e.to_string()))?;
                 return Ok(existing);
             }
         }
-
-        expire_overdue_commands(&tx, node_id, now_ms)?;
 
         let pending_count: i64 = tx
             .query_row(
@@ -1713,6 +1719,21 @@ impl HubStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| HubStoreError::Internal(e.to_string()))?;
 
+        let node_revoked: Option<Option<i64>> = tx
+            .query_row(
+                "SELECT revoked_at_ms FROM nodes WHERE node_id = ?1",
+                params![node_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+        let Some(revoked_at) = node_revoked else {
+            return Err(HubStoreError::NotFound("hub-node-not-found"));
+        };
+        if revoked_at.is_some() {
+            return Err(HubStoreError::Forbidden("hub-node-revoked"));
+        }
+
         let existing = query_command_by_id(&tx, &receipt.command_id)?
             .ok_or(HubStoreError::NotFound("hub-command-not-found"))?;
         if existing.target_node_id != node_id {
@@ -1730,7 +1751,7 @@ impl HubStore {
             return Err(HubStoreError::Conflict("hub-command-already-terminal"));
         }
 
-        if now_ms > existing.expires_at_unix_ms
+        if now_ms >= existing.expires_at_unix_ms
             && matches!(
                 receipt.status,
                 MeshCommandStatus::Accepted | MeshCommandStatus::Applied
@@ -1863,10 +1884,20 @@ fn expire_overdue_commands(
 
 fn map_command_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MeshRemoteCommandRecord> {
     let kind_json: String = row.get(4)?;
-    let kind: MeshRemoteCommandKind =
-        serde_json::from_str(&kind_json).unwrap_or(MeshRemoteCommandKind::RequestNaturalDrain);
+    let kind: MeshRemoteCommandKind = serde_json::from_str(&kind_json).map_err(|err| {
+        rusqlite::Error::FromSqlConversionFailure(4, rusqlite::types::Type::Text, Box::new(err))
+    })?;
     let status_raw: String = row.get(6)?;
-    let status = MeshCommandStatus::from_db_str(&status_raw).unwrap_or(MeshCommandStatus::Failed);
+    let status = MeshCommandStatus::from_db_str(&status_raw).ok_or_else(|| {
+        rusqlite::Error::FromSqlConversionFailure(
+            6,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("corrupted command status: {status_raw}"),
+            )),
+        )
+    })?;
     Ok(MeshRemoteCommandRecord {
         command_id: row.get(0)?,
         target_node_id: row.get(1)?,
@@ -1986,7 +2017,7 @@ fn material_state_changed(a: &MeshHistoryPoint, b: &MeshHistoryPoint) -> bool {
         || a.runners_unknown != b.runners_unknown
 }
 
-fn migrate(conn: &Connection) -> Result<(), HubStoreError> {
+fn migrate(conn: &mut Connection) -> Result<(), HubStoreError> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS schema_migrations (
              version INTEGER PRIMARY KEY,
@@ -2046,9 +2077,13 @@ fn migrate(conn: &Connection) -> Result<(), HubStoreError> {
         .map_err(|e| HubStoreError::Internal(e.to_string()))?;
 
     if current_ver < 2 {
-        conn.execute_batch(
-            "BEGIN IMMEDIATE;
-             CREATE TABLE IF NOT EXISTS credentials_v2 (
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| {
+                HubStoreError::Internal(format!("sqlite migration v2 begin failed: {e}"))
+            })?;
+        tx.execute_batch(
+            "CREATE TABLE credentials_v2 (
                  token_id TEXT PRIMARY KEY,
                  scope TEXT NOT NULL CHECK (scope IN ('node-write', 'viewer-read', 'manager-control')),
                  node_id TEXT,
@@ -2059,7 +2094,7 @@ fn migrate(conn: &Connection) -> Result<(), HubStoreError> {
                  revoked_at_ms INTEGER,
                  last_used_at_ms INTEGER
              );
-             INSERT OR IGNORE INTO credentials_v2 (
+             INSERT INTO credentials_v2 (
                  token_id, scope, node_id, token_hash, label,
                  created_at_ms, expires_at_ms, revoked_at_ms, last_used_at_ms
              )
@@ -2088,16 +2123,23 @@ fn migrate(conn: &Connection) -> Result<(), HubStoreError> {
              CREATE UNIQUE INDEX IF NOT EXISTS idx_remote_commands_idempotency
                  ON remote_commands (node_id, idempotency_key) WHERE idempotency_key IS NOT NULL;
              CREATE INDEX IF NOT EXISTS idx_remote_commands_node_status
-                 ON remote_commands (node_id, status, issued_at_ms DESC);
-             COMMIT;",
+                 ON remote_commands (node_id, status, issued_at_ms DESC);",
         )
         .map_err(|e| HubStoreError::Internal(format!("sqlite migration v2 failed: {e}")))?;
+        tx.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at_ms) VALUES (?1, ?2)",
+            params![HUB_DB_SCHEMA_VERSION as i64, now_unix_ms() as i64],
+        )
+        .map_err(|e| HubStoreError::Internal(format!("record migration v2 failed: {e}")))?;
+        tx.commit().map_err(|e| {
+            HubStoreError::Internal(format!("sqlite migration v2 commit failed: {e}"))
+        })?;
+    } else {
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at_ms) VALUES (?1, ?2)",
+            params![HUB_DB_SCHEMA_VERSION as i64, now_unix_ms() as i64],
+        )
+        .map_err(|e| HubStoreError::Internal(format!("record migration failed: {e}")))?;
     }
-
-    conn.execute(
-        "INSERT OR IGNORE INTO schema_migrations (version, applied_at_ms) VALUES (?1, ?2)",
-        params![HUB_DB_SCHEMA_VERSION as i64, now_unix_ms() as i64],
-    )
-    .map_err(|e| HubStoreError::Internal(format!("record migration failed: {e}")))?;
     Ok(())
 }

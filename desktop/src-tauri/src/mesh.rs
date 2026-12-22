@@ -51,25 +51,53 @@ fn persist_viewer_config(sandbox: bool, config: &MeshViewerConfig) -> Result<(),
     save_viewer_config_file(&path, config)
 }
 
-fn resolve_viewer_lease(credential_key: &str) -> Result<runnermesh::CredentialLease, String> {
+fn resolve_owned_mesh_lease(
+    credential_key: &str,
+    expected_prefixes: &[&str],
+    wrong_scope_code: &'static str,
+) -> Result<runnermesh::CredentialLease, String> {
     let trimmed = credential_key.trim();
     if trimmed.is_empty() {
-        return Err("mesh-viewer-credential-key-required".to_owned());
+        return Err("mesh-credential-key-required".to_owned());
     }
     if looks_like_secret_token(trimmed) || looks_like_secret(trimmed) {
         return Err("mesh-credential-key-invalid".to_owned());
     }
+    validate_owned_mesh_credential_key(trimmed).map_err(|e| e.to_owned())?;
     #[cfg(windows)]
     {
         use runnermesh::MeshTokenSource;
-        runnermesh::WindowsMeshTokenSource
+        let lease = runnermesh::WindowsMeshTokenSource
             .resolve_token(trimmed)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        let raw = std::str::from_utf8(lease.expose_for_transport())
+            .map_err(|_| "mesh-credential-invalid".to_owned())?;
+        if !expected_prefixes.iter().any(|p| raw.starts_with(p)) {
+            return Err(wrong_scope_code.to_owned());
+        }
+        Ok(lease)
     }
     #[cfg(not(windows))]
     {
+        let _ = (expected_prefixes, wrong_scope_code);
         Err("mesh-credential-store-unavailable".to_owned())
     }
+}
+
+fn resolve_viewer_lease(credential_key: &str) -> Result<runnermesh::CredentialLease, String> {
+    resolve_owned_mesh_lease(
+        credential_key,
+        &["rmv_", "rmm_"],
+        "expected-viewer-read-token-rmv",
+    )
+}
+
+fn resolve_manager_lease(credential_key: &str) -> Result<runnermesh::CredentialLease, String> {
+    resolve_owned_mesh_lease(
+        credential_key,
+        &["rmm_"],
+        "expected-manager-control-token-rmm",
+    )
 }
 
 #[tauri::command]
@@ -271,7 +299,8 @@ pub async fn mesh_disconnect_viewer(
         }
         let path = default_viewer_config_path().map_err(|e| e.to_owned())?;
         let existing = load_viewer_config_file(&path).unwrap_or_default();
-        let target_key = if delete_local_credential {
+        let mut keys_to_delete: Vec<String> = Vec::new();
+        if delete_local_credential {
             let candidate = credential_key
                 .as_deref()
                 .map(str::trim)
@@ -279,22 +308,32 @@ pub async fn mesh_disconnect_viewer(
                 .unwrap_or(existing.credential_key.trim());
             if !candidate.is_empty() {
                 validate_owned_mesh_credential_key(candidate).map_err(|e| e.to_owned())?;
-                Some(candidate.to_owned())
-            } else {
-                None
+                keys_to_delete.push(candidate.to_owned());
             }
-        } else {
-            None
-        };
+            if let Some(mgr) = existing
+                .manager_credential_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|k| !k.is_empty())
+            {
+                validate_owned_mesh_credential_key(mgr).map_err(|e| e.to_owned())?;
+                if !keys_to_delete.iter().any(|k| k == mgr) {
+                    keys_to_delete.push(mgr.to_owned());
+                }
+            }
+        }
         clear_viewer_config_file(&path)?;
         let mut deleted_local_credential = false;
-        if let Some(ref key_to_delete) = target_key {
+        for key_to_delete in &keys_to_delete {
             #[cfg(windows)]
             {
                 use runnermesh::MeshCredentialStore;
-                deleted_local_credential = runnermesh::WindowsMeshCredentialStore
+                if runnermesh::WindowsMeshCredentialStore
                     .delete_secret(key_to_delete)
-                    .map_err(|e| e.to_owned())?;
+                    .map_err(|e| e.to_owned())?
+                {
+                    deleted_local_credential = true;
+                }
             }
         }
         Ok(ViewerDisconnectReceipt {
@@ -504,7 +543,7 @@ pub async fn mesh_send_remote_command(
         req.validate().map_err(|e| e.to_owned())?;
         let client =
             MeshHttpClient::new(&hub_url, allow_insecure_loopback).map_err(|e| e.to_string())?;
-        let lease = resolve_viewer_lease(&manager_credential_key)?;
+        let lease = resolve_manager_lease(&manager_credential_key)?;
         client
             .create_remote_command(&lease, &node_id, &req)
             .map_err(|e| e.to_string())

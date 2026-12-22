@@ -1,10 +1,10 @@
-//! Pure headless HTTP JSON router for `runnermesh-hub` (v0.4-A).
+//! Pure headless HTTP JSON router for `runnermesh-hub` (v0.4-A / v0.4-B).
 //!
 //! Security boundaries:
 //! - Minimal non-identifying `GET /api/v1/health` only; all other routes require `Authorization: Bearer`.
 //! - Rejects query-string credential attempts (`?token=`, `?access_token=`, etc.).
 //! - Strict 128 KiB body limit (`MAX_SNAPSHOT_PAYLOAD_BYTES`) and bounded per-principal rate limiter.
-//! - Zero HTML routes, zero browser assets, zero remote command/control endpoints.
+//! - Zero HTML routes, zero browser assets; bounded opt-in remote commands require `manager-control` scope + node consent.
 
 use std::{
     collections::HashMap,
@@ -1057,6 +1057,21 @@ mod tests {
         assert_eq!(st, StatusCode::OK);
         let rec2: MeshRemoteCommandRecord = serde_json::from_str(&body2).unwrap();
         assert_eq!(rec1.command_id, rec2.command_id);
+
+        // Reusing the same idempotency_key with a DIFFERENT payload MUST fail with 409 Conflict!
+        let mut conflicting_req = cmd_req.clone();
+        conflicting_req.kind = MeshRemoteCommandKind::SetMode {
+            mode: "gaming".to_owned(),
+        };
+        let (st, _) = send_json(
+            &app,
+            Method::POST,
+            "/api/v1/nodes/node-alpha-0001/commands",
+            Some(&manager.manager_token),
+            Some(serde_json::to_string(&conflicting_req).unwrap()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT);
 
         // 5. Cross-node polling and manager receipt forgery MUST fail (403).
         let (st, _) = send_json(

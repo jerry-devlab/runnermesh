@@ -84,7 +84,7 @@ export const connectorStateLabels: Record<UiLocale, Record<MeshConnectorState, s
 export const commandStatusLabels: Record<UiLocale, Record<MeshCommandStatus, string>> = {
   zh: {
     PENDING: '待执行',
-    ACKNOWLEDGED: '已签收',
+    ACCEPTED: '已签收',
     APPLIED: '已生效',
     REJECTED: '已拒绝',
     EXPIRED: '已过期',
@@ -92,7 +92,7 @@ export const commandStatusLabels: Record<UiLocale, Record<MeshCommandStatus, str
   },
   en: {
     PENDING: 'Pending',
-    ACKNOWLEDGED: 'Acknowledged',
+    ACCEPTED: 'Accepted',
     APPLIED: 'Applied',
     REJECTED: 'Rejected',
     EXPIRED: 'Expired',
@@ -260,7 +260,7 @@ export function classifyMeshError(raw: string, locale: UiLocale = 'zh'): { kind:
         : `Token 角色不匹配（${raw}）。只读查看需 rmv_，远程管理需 rmm_，节点注册需一次性 rmb_ 令牌。`,
     }
   }
-  if (lower.includes('hub-remote-control-not-consented') || lower.includes('remote-control-disabled-locally')) {
+  if (lower.includes('hub-node-remote-control-not-consented') || lower.includes('remote-control-disabled-locally')) {
     return {
       kind: 'auth-revoked-or-expired',
       message: locale === 'en'

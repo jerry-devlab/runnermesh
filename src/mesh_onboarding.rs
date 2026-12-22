@@ -86,16 +86,12 @@ impl MeshViewerConfig {
             validate_hub_endpoint_url(url, self.allow_insecure_loopback)?;
         }
         let key = self.credential_key.trim();
-        if !key.is_empty()
-            && (key.len() > 128 || looks_like_secret_token(key) || looks_like_secret(key))
-        {
-            return Err("mesh-credential-key-invalid");
+        if !key.is_empty() {
+            validate_owned_mesh_credential_key(key)?;
         }
         if let Some(mkey) = self.manager_credential_key.as_deref().map(str::trim) {
-            if !mkey.is_empty()
-                && (mkey.len() > 128 || looks_like_secret_token(mkey) || looks_like_secret(mkey))
-            {
-                return Err("mesh-credential-key-invalid");
+            if !mkey.is_empty() {
+                validate_owned_mesh_credential_key(mkey)?;
             }
         }
         Ok(())

@@ -166,7 +166,8 @@ pub use mesh_client::{
     DEFAULT_HUB_HTTP_TIMEOUT,
 };
 pub use mesh_connector::{
-    BackgroundMeshConnector, MeshConnectorConfig, MeshConnectorState, MeshConnectorStatus,
+    BackgroundMeshConnector, InboundRemoteCommand, MeshConnectorConfig, MeshConnectorState,
+    MeshConnectorStatus,
 };
 pub use mesh_onboarding::{
     clear_viewer_config_file, default_viewer_config_path, enroll_node, import_manager_credential,

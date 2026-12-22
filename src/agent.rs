@@ -2173,6 +2173,7 @@ pub struct AgentCore<O, R, S> {
     mesh_connector: Option<crate::BackgroundMeshConnector>,
     mesh_connector_error: Option<ReasonCode>,
     policy_revision: u64,
+    zen_locally_enabled: bool,
     processed_remote_commands: VecDeque<(String, runnermesh_protocol::CommandReceiptRequest)>,
     last_remote_command_id: Option<String>,
 }
@@ -2229,6 +2230,7 @@ where
         let mut resource_controller = crate::WindowsResourceController::new();
         let resource_capabilities = resource_controller.capabilities();
 
+        let initial_zen_local = config.zen == ZenOverride::Enabled;
         let mut core = Self {
             observer,
             reconciler,
@@ -2265,6 +2267,7 @@ where
             mesh_connector: None,
             mesh_connector_error: None,
             policy_revision: 1,
+            zen_locally_enabled: initial_zen_local,
             processed_remote_commands: VecDeque::new(),
             last_remote_command_id: None,
         };
@@ -2359,6 +2362,16 @@ where
         cmd: runnermesh_protocol::MeshRemoteCommandRecord,
         now_unix_ms: u64,
     ) -> runnermesh_protocol::CommandReceiptRequest {
+        let expired = cmd.expires_at_unix_ms <= now_unix_ms;
+        self.execute_remote_command_inner(cmd, now_unix_ms, expired)
+    }
+
+    fn execute_remote_command_inner(
+        &mut self,
+        cmd: runnermesh_protocol::MeshRemoteCommandRecord,
+        now_unix_ms: u64,
+        is_expired: bool,
+    ) -> runnermesh_protocol::CommandReceiptRequest {
         const MAX_PROCESSED_REMOTE_COMMANDS: usize = 128;
 
         if let Some((_, cached)) = self
@@ -2395,7 +2408,7 @@ where
                 runnermesh_protocol::MeshCommandStatus::Rejected,
                 "remote-command-node-mismatch",
             )
-        } else if cmd.expires_at_unix_ms <= now_unix_ms {
+        } else if is_expired {
             make_receipt(
                 self,
                 runnermesh_protocol::MeshCommandStatus::Expired,
@@ -2420,8 +2433,12 @@ where
                             "remote-command-invalid-mode",
                         ),
                         Ok(parsed_mode) => {
-                            if self.observation.hard_safety == HardSafetyState::Unsafe
-                                && parsed_mode == UserMode::ForceCi
+                            let admission_enabling = matches!(
+                                parsed_mode,
+                                UserMode::ForceCi | UserMode::Idle | UserMode::Auto
+                            );
+                            if self.observation.hard_safety != HardSafetyState::Clear
+                                && admission_enabling
                             {
                                 make_receipt(
                                     self,
@@ -2452,26 +2469,42 @@ where
                     }
                 }
                 runnermesh_protocol::MeshRemoteCommandKind::SetZen { enabled } => {
-                    let target_zen = if enabled {
-                        ZenOverride::Enabled
+                    if !enabled
+                        && self.config.zen == ZenOverride::Enabled
+                        && self.zen_locally_enabled
+                    {
+                        make_receipt(
+                            self,
+                            runnermesh_protocol::MeshCommandStatus::Rejected,
+                            "local-zen-precedence",
+                        )
                     } else {
-                        ZenOverride::Disabled
-                    };
-                    match self.update_config(|cfg| cfg.zen = target_zen) {
-                        Ok(()) => make_receipt(
-                            self,
-                            runnermesh_protocol::MeshCommandStatus::Applied,
-                            if enabled {
-                                "remote-zen-enabled"
-                            } else {
-                                "remote-zen-disabled"
-                            },
-                        ),
-                        Err(_) => make_receipt(
-                            self,
-                            runnermesh_protocol::MeshCommandStatus::Failed,
-                            "remote-command-config-save-failed",
-                        ),
+                        let target_zen = if enabled {
+                            ZenOverride::Enabled
+                        } else {
+                            ZenOverride::Disabled
+                        };
+                        match self.update_config(|cfg| cfg.zen = target_zen) {
+                            Ok(()) => {
+                                if !enabled {
+                                    self.zen_locally_enabled = false;
+                                }
+                                make_receipt(
+                                    self,
+                                    runnermesh_protocol::MeshCommandStatus::Applied,
+                                    if enabled {
+                                        "remote-zen-enabled"
+                                    } else {
+                                        "remote-zen-disabled"
+                                    },
+                                )
+                            }
+                            Err(_) => make_receipt(
+                                self,
+                                runnermesh_protocol::MeshCommandStatus::Failed,
+                                "remote-command-config-save-failed",
+                            ),
+                        }
                     }
                 }
                 runnermesh_protocol::MeshRemoteCommandKind::SetResourceControl { enabled } => {
@@ -3634,20 +3667,23 @@ where
 
         // v0.4-B: Drain any remote commands fetched by the background outbound Mesh connector
         // and evaluate them under strict local authority BEFORE deciding and reconciling.
+        // Monotonic deadlines are derived from Hub's server_time_unix_ms to stay immune to wall-clock skew.
         let pending_remote = self
             .mesh_connector
             .as_ref()
             .map(|c| c.take_pending_commands())
             .unwrap_or_default();
+        let now_instant = std::time::Instant::now();
         let mut any_remote_applied = false;
-        for cmd in pending_remote {
-            let receipt = self.execute_remote_command(cmd, wall_unix_ms);
+        let mut pending_receipts = Vec::with_capacity(pending_remote.len());
+        for inbound in pending_remote {
+            let is_expired = now_instant >= inbound.deadline;
+            let receipt =
+                self.execute_remote_command_inner(inbound.record, wall_unix_ms, is_expired);
             if receipt.status == runnermesh_protocol::MeshCommandStatus::Applied {
                 any_remote_applied = true;
             }
-            if let Some(ref connector) = self.mesh_connector {
-                connector.submit_receipt(receipt);
-            }
+            pending_receipts.push(receipt);
         }
 
         let effective_probes = self.effective_probes();
@@ -3671,6 +3707,21 @@ where
         let desired = DesiredAdmissionState::from_decision(&decision);
         self.last_auto_eval = Some(eval);
         self.decision = decision;
+
+        // Refresh receipt observed_allow_new_work from authoritative post-auto_engine decision, then submit.
+        if let Some(ref connector) = self.mesh_connector {
+            for mut receipt in pending_receipts {
+                receipt.observed_allow_new_work = Some(self.decision.allow_new_work);
+                if let Some((_, cached)) = self
+                    .processed_remote_commands
+                    .iter_mut()
+                    .find(|(id, _)| id == &receipt.command_id)
+                {
+                    cached.observed_allow_new_work = receipt.observed_allow_new_work;
+                }
+                connector.submit_receipt(receipt);
+            }
+        }
 
         if self.multi_runner_backend.is_some() {
             // Multi-runner backend owns selector/SCM mutation. Aggregate admission
@@ -3715,6 +3766,7 @@ where
             }
             AgentCommand::SetZen { zen } => {
                 self.update_config(|config| config.zen = zen)?;
+                self.zen_locally_enabled = zen == ZenOverride::Enabled;
                 self.accept_after_reconcile()
             }
             AgentCommand::SetProbeEnabled { probe_id, enabled } => {
@@ -9351,8 +9403,43 @@ mod tests {
         assert_eq!(r7.status, MeshCommandStatus::Rejected);
         assert_eq!(r7.reason_code, "local-zen-precedence");
 
-        // 8. Disable Zen, then enable HardSafety Unsafe -> blocks remote ForceCi.
+        // 7b. Locally-enabled Zen CANNOT be disabled remotely (local-zen-precedence)!
+        core.handle_command(AgentCommand::SetZen {
+            zen: ZenOverride::Enabled,
+        })
+        .unwrap();
+        let r_local_zen_off = core.execute_remote_command(
+            make_cmd(
+                "cmd-000000000000000c",
+                "node-1234abcd5678ef90",
+                MeshRemoteCommandKind::SetZen { enabled: false },
+                10_000,
+                None,
+            ),
+            2_350,
+        );
+        assert_eq!(r_local_zen_off.status, MeshCommandStatus::Rejected);
+        assert_eq!(r_local_zen_off.reason_code, "local-zen-precedence");
+        assert_eq!(core.config().zen, ZenOverride::Enabled);
+        // Disable local Zen locally, then verify remote-enabled Zen CAN be turned off remotely.
+        core.handle_command(AgentCommand::SetZen {
+            zen: ZenOverride::Disabled,
+        })
+        .unwrap();
         core.execute_remote_command(
+            make_cmd(
+                "cmd-000000000000000d",
+                "node-1234abcd5678ef90",
+                MeshRemoteCommandKind::SetZen { enabled: true },
+                10_000,
+                None,
+            ),
+            2_360,
+        );
+        assert_eq!(core.config().zen, ZenOverride::Enabled);
+
+        // 8. Disable remote-enabled Zen, then enable HardSafety Unsafe -> blocks remote ForceCi.
+        let r8_zen_off = core.execute_remote_command(
             make_cmd(
                 "cmd-0000000000000008",
                 "node-1234abcd5678ef90",
@@ -9362,6 +9449,8 @@ mod tests {
             ),
             2_400,
         );
+        assert_eq!(r8_zen_off.status, MeshCommandStatus::Applied);
+        assert_eq!(core.config().zen, ZenOverride::Disabled);
         core.observation.hard_safety = HardSafetyState::Unsafe;
         let r8 = core.execute_remote_command(
             make_cmd(

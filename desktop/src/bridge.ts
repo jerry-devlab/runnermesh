@@ -183,7 +183,7 @@ export type MeshViewerConfig = {
   manager_credential_key?: string | null
 }
 
-export type MeshCommandStatus = 'PENDING' | 'ACKNOWLEDGED' | 'APPLIED' | 'REJECTED' | 'EXPIRED' | 'FAILED'
+export type MeshCommandStatus = 'PENDING' | 'ACCEPTED' | 'APPLIED' | 'REJECTED' | 'EXPIRED' | 'FAILED'
 
 export type MeshRemoteCommandKind =
   | { action: 'set-mode'; mode: string }

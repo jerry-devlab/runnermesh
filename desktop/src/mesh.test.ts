@@ -87,7 +87,7 @@ assert(classifyMeshError('mesh-credential-not-found', 'zh').kind === 'credential
 assert(classifyMeshError('mesh-winhttp-send-failed', 'en').kind === 'hub-offline', 'transport error maps to hub-offline')
 assert(classifyMeshError('expected-viewer-read-token-rmv', 'en').kind === 'wrong-scope', 'wrong token prefix maps cleanly')
 assert(classifyMeshError('expected-manager-control-token-rmm', 'en').kind === 'wrong-scope', 'wrong manager token prefix maps cleanly')
-assert(classifyMeshError('http 403 hub-remote-control-not-consented', 'en').kind === 'auth-revoked-or-expired', 'missing node consent maps cleanly')
+assert(classifyMeshError('http 403 hub-node-remote-control-not-consented', 'en').kind === 'auth-revoked-or-expired', 'missing node consent maps cleanly')
 assert(
   validateViewerConfig({ hub_url: 'https://hub.example', credential_key: 'runnermesh-mesh-viewer', allow_insecure_loopback: false, manager_credential_key: 'rmm_' + 'c'.repeat(64) }, 'en') !== null,
   'viewer config rejects raw rmm_ in manager_credential_key',

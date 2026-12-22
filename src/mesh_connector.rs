@@ -180,15 +180,25 @@ pub struct MeshConnectorStatus {
     pub last_remote_command_id: Option<String>,
 }
 
+/// One polled inbound v0.4-B command anchored to a local monotonic deadline derived from
+/// Hub's own `server_time_unix_ms` so Hub-vs-Node wall-clock skew cannot falsely expire
+/// or over-extend commands.
+#[derive(Clone, Debug)]
+pub struct InboundRemoteCommand {
+    pub record: MeshRemoteCommandRecord,
+    pub deadline: Instant,
+}
+
 struct ConnectorShared {
     pending_snapshot: Option<MeshNodeSnapshotUpload>,
     last_published_semantic: Option<MeshNodeSnapshotUpload>,
     force_send: bool,
     status: MeshConnectorStatus,
     next_sequence: u64,
-    inbound_commands: VecDeque<MeshRemoteCommandRecord>,
+    inbound_commands: VecDeque<InboundRemoteCommand>,
     seen_command_ids: HashSet<String>,
-    outbound_receipts: VecDeque<CommandReceiptRequest>,
+    seen_command_order: VecDeque<String>,
+    outbound_receipts: VecDeque<(CommandReceiptRequest, u32)>,
 }
 
 fn normalized_semantic_snapshot(snapshot: &MeshNodeSnapshotUpload) -> MeshNodeSnapshotUpload {
@@ -263,6 +273,7 @@ impl BackgroundMeshConnector {
                 next_sequence: initial_sequence,
                 inbound_commands: VecDeque::new(),
                 seen_command_ids: HashSet::new(),
+                seen_command_order: VecDeque::new(),
                 outbound_receipts: VecDeque::new(),
             }),
             Condvar::new(),
@@ -343,7 +354,7 @@ impl BackgroundMeshConnector {
     }
 
     /// Drains any polled inbound v0.4-B remote commands for `AgentCore` execution (non-blocking, <1ms).
-    pub fn take_pending_commands(&self) -> Vec<MeshRemoteCommandRecord> {
+    pub fn take_pending_commands(&self) -> Vec<InboundRemoteCommand> {
         let mut guard = self.shared.0.lock().unwrap_or_else(|p| p.into_inner());
         guard.inbound_commands.drain(..).collect()
     }
@@ -356,7 +367,7 @@ impl BackgroundMeshConnector {
         if guard.outbound_receipts.len() >= 32 {
             guard.outbound_receipts.pop_front();
         }
-        guard.outbound_receipts.push_back(receipt);
+        guard.outbound_receipts.push_back((receipt, 0));
         guard.force_send = true;
         drop(guard);
         cv.notify_one();
@@ -385,7 +396,9 @@ fn publisher_loop(
     shared: Arc<(Mutex<ConnectorShared>, Condvar)>,
     shutdown: Arc<AtomicBool>,
 ) {
+    const MAX_RECEIPT_RETRIES: u32 = 8;
     let mut next_attempt_at = Instant::now();
+    let mut next_receipt_attempt_at = Instant::now();
     let mut next_poll_at = Instant::now();
     let mut backoff_secs: u64 = 2;
     let poll_interval = heartbeat.min(Duration::from_secs(10));
@@ -398,10 +411,13 @@ fn publisher_loop(
                 if shutdown.load(Ordering::Acquire) {
                     return;
                 }
-                if let Some(receipt) = guard.outbound_receipts.pop_front() {
-                    break (None, Some(receipt), false);
-                }
                 let now = Instant::now();
+                let has_receipt = !guard.outbound_receipts.is_empty();
+                if has_receipt && now >= next_receipt_attempt_at {
+                    if let Some(entry) = guard.outbound_receipts.pop_front() {
+                        break (None, Some(entry), false);
+                    }
+                }
                 let due = now >= next_attempt_at;
                 let has_snap = guard.pending_snapshot.is_some();
                 if has_snap && (due || (guard.force_send && guard.status.consecutive_failures == 0))
@@ -418,6 +434,9 @@ fn publisher_loop(
                     break (None, None, true);
                 }
                 let mut wait = Duration::from_millis(250);
+                if has_receipt && next_receipt_attempt_at > now {
+                    wait = wait.min(next_receipt_attempt_at - now);
+                }
                 if has_snap && next_attempt_at > now {
                     wait = wait.min(next_attempt_at - now);
                 }
@@ -438,15 +457,44 @@ fn publisher_loop(
             return;
         }
 
-        if let Some(receipt) = receipt_to_send {
-            if let Ok(lease) = token_source.resolve_token(&credential_key) {
-                let res = client.submit_command_receipt(&lease, &node_id, &receipt);
-                if let Err(MeshClientError::TransportUnavailable(_)) = res {
+        if let Some((receipt, attempts)) = receipt_to_send {
+            let send_res = match token_source.resolve_token(&credential_key) {
+                Ok(lease) => client.submit_command_receipt(&lease, &node_id, &receipt),
+                Err(err) => Err(err),
+            };
+            match send_res {
+                Ok(_) => {
+                    next_receipt_attempt_at = Instant::now();
+                }
+                Err(MeshClientError::HttpStatus {
+                    status: 401 | 403, ..
+                }) => {
                     let mut guard = shared.0.lock().unwrap_or_else(|p| p.into_inner());
-                    if guard.outbound_receipts.len() < 32 {
-                        guard.outbound_receipts.push_back(receipt);
+                    guard.status.state = MeshConnectorState::AuthFailed;
+                    guard.status.reason_code = Some(static_reason("mesh-auth-rejected"));
+                    // Drop receipt on permanent auth/scope denial rather than spinning.
+                }
+                Err(
+                    MeshClientError::TransportUnavailable(_)
+                    | MeshClientError::CredentialUnavailable(_)
+                    | MeshClientError::HttpStatus {
+                        status: 429 | 500..=599,
+                        ..
+                    },
+                ) => {
+                    let next_attempts = attempts.saturating_add(1);
+                    let mut guard = shared.0.lock().unwrap_or_else(|p| p.into_inner());
+                    guard.status.state = MeshConnectorState::Disconnected;
+                    guard.status.reason_code = Some(static_reason("mesh-hub-unreachable"));
+                    if next_attempts < MAX_RECEIPT_RETRIES && guard.outbound_receipts.len() < 32 {
+                        guard.outbound_receipts.push_front((receipt, next_attempts));
                     }
-                    next_attempt_at = Instant::now() + Duration::from_secs(2);
+                    let delay_secs = (1u64 << next_attempts.min(5)).min(30);
+                    next_receipt_attempt_at = Instant::now() + Duration::from_secs(delay_secs);
+                }
+                Err(_) => {
+                    // Permanent 4xx (e.g., 400/404/409 already terminal/expired): drop cleanly.
+                    next_receipt_attempt_at = Instant::now();
                 }
             }
             continue;
@@ -456,7 +504,7 @@ fn publisher_loop(
             next_poll_at = Instant::now() + poll_interval;
             if let Ok(lease) = token_source.resolve_token(&credential_key) {
                 if let Ok(pending) = client.get_pending_commands(&lease, &node_id) {
-                    enqueue_polled_commands(&shared, pending.commands);
+                    enqueue_polled_commands(&shared, pending.server_time_unix_ms, pending.commands);
                 }
             }
             continue;
@@ -557,7 +605,7 @@ fn publisher_loop(
             next_poll_at = Instant::now() + poll_interval;
             if let Ok(lease) = lease_res {
                 if let Ok(pending) = client.get_pending_commands(&lease, &node_id) {
-                    enqueue_polled_commands(&shared, pending.commands);
+                    enqueue_polled_commands(&shared, pending.server_time_unix_ms, pending.commands);
                 }
             }
         }
@@ -566,21 +614,32 @@ fn publisher_loop(
 
 fn enqueue_polled_commands(
     shared: &Arc<(Mutex<ConnectorShared>, Condvar)>,
+    server_time_unix_ms: u64,
     commands: Vec<MeshRemoteCommandRecord>,
 ) {
+    const MAX_SEEN_COMMAND_IDS: usize = 256;
     if commands.is_empty() {
         return;
     }
+    let received_instant = Instant::now();
     let mut guard = shared.0.lock().unwrap_or_else(|p| p.into_inner());
-    if guard.seen_command_ids.len() > 256 {
-        guard.seen_command_ids.clear();
-    }
     for cmd in commands {
         if guard.inbound_commands.len() >= MAX_PENDING_COMMANDS_PER_NODE {
             break;
         }
         if guard.seen_command_ids.insert(cmd.command_id.clone()) {
-            guard.inbound_commands.push_back(cmd);
+            guard.seen_command_order.push_back(cmd.command_id.clone());
+            while guard.seen_command_order.len() > MAX_SEEN_COMMAND_IDS {
+                if let Some(evicted) = guard.seen_command_order.pop_front() {
+                    guard.seen_command_ids.remove(&evicted);
+                }
+            }
+            let remaining_ms = cmd.expires_at_unix_ms.saturating_sub(server_time_unix_ms);
+            let deadline = received_instant + Duration::from_millis(remaining_ms);
+            guard.inbound_commands.push_back(InboundRemoteCommand {
+                record: cmd,
+                deadline,
+            });
         }
     }
 }

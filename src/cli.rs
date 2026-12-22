@@ -651,12 +651,25 @@ fn resolve_mesh_cli_viewer_token(
             crate::MeshClientError::CredentialUnavailable("mesh-viewer-credential-required"),
         ));
     };
+    crate::validate_owned_mesh_credential_key(key)
+        .map_err(|code| CliError::Mesh(crate::MeshClientError::CredentialUnavailable(code)))?;
     #[cfg(windows)]
     {
         use crate::MeshTokenSource;
-        crate::WindowsMeshTokenSource
+        let lease = crate::WindowsMeshTokenSource
             .resolve_token(key)
-            .map_err(CliError::Mesh)
+            .map_err(CliError::Mesh)?;
+        let raw = std::str::from_utf8(lease.expose_for_transport()).map_err(|_| {
+            CliError::Mesh(crate::MeshClientError::CredentialUnavailable(
+                "mesh-viewer-token-invalid",
+            ))
+        })?;
+        if !raw.starts_with("rmv_") && !raw.starts_with("rmm_") {
+            return Err(CliError::Onboarding(
+                crate::MeshOnboardingError::WrongTokenScope("expected-viewer-read-token-rmv"),
+            ));
+        }
+        Ok(lease)
     }
     #[cfg(not(windows))]
     {
@@ -686,12 +699,25 @@ fn resolve_mesh_cli_manager_token(
             crate::MeshClientError::CredentialUnavailable("mesh-manager-credential-required"),
         ));
     };
+    crate::validate_owned_mesh_credential_key(key)
+        .map_err(|code| CliError::Mesh(crate::MeshClientError::CredentialUnavailable(code)))?;
     #[cfg(windows)]
     {
         use crate::MeshTokenSource;
-        crate::WindowsMeshTokenSource
+        let lease = crate::WindowsMeshTokenSource
             .resolve_token(key)
-            .map_err(CliError::Mesh)
+            .map_err(CliError::Mesh)?;
+        let raw = std::str::from_utf8(lease.expose_for_transport()).map_err(|_| {
+            CliError::Mesh(crate::MeshClientError::CredentialUnavailable(
+                "mesh-manager-token-invalid",
+            ))
+        })?;
+        if !raw.starts_with("rmm_") {
+            return Err(CliError::Onboarding(
+                crate::MeshOnboardingError::WrongTokenScope("expected-manager-control-token-rmm"),
+            ));
+        }
+        Ok(lease)
     }
     #[cfg(not(windows))]
     {

@@ -25,7 +25,7 @@ Status: **Implemented in `0.4.0-rc.3` (source, unit, and loopback E2E verified)*
      - `request-natural-drain`
    - Forbidden: arbitrary shell execution, credential/PAT transfer, runner registration mutation, or forced worker termination.
    - Every command carries a server-assigned opaque `cmd-*` ID, bounded TTL (`15–3600s`, default `120s`), optional `idempotency_key`, optional `expected_policy_revision`, and bounded per-node queue (`MAX_PENDING_COMMANDS_PER_NODE = 16`).
-   - Hub enforces consent fail-closed (`403 hub-remote-control-not-consented`) if the target node's latest snapshot reports `remote_control_enabled != true`.
+   - Hub enforces consent fail-closed (`403 hub-node-remote-control-not-consented`) if the target node's latest snapshot reports `remote_control_enabled != true`.
    - Agent enforces consent, exact `target_node_id`, bounded 128-entry command deduplication, expiry, `expected_policy_revision`, and local safety precedence independently.
 
 ## HTTP API additions (`schema_version = 1`)
