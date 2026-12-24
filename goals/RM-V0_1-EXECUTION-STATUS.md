@@ -7,7 +7,7 @@ records public repository state only. Do not place private host paths,
 usernames, runner IDs, private workflow IDs, credentials, or private topology
 here.
 
-Last roadmap reset: 2026-12-20 (v0.4-A source accepted at exact `0.4.0-rc.1`; [first-use and managed deployment closeout](RM-V04A-FIRST-USE-AND-DEPLOYMENT-001.md) next; v0.3 activation safely deferred). The historical v0.1 sequence is retired. Use [active delivery plan](RM-V03-V05-DELIVERY-PLAN.md) for new work; this ledger remains the durable privacy-safe status layer.
+Last roadmap reset: 2026-12-24 (`0.5.0-rc.1` accepted on `main` at `0a20cc6d5ce023906b9f59177cdac7803b1822fd`; [v0.6–v1.0 complete delivery plan](RM-V06-V10-DELIVERY-PLAN.md) proposed for Owner audit before `/goal` execution). The historical v0.1 sequence is retired. Use [active v0.6–v1.0 delivery plan](RM-V06-V10-DELIVERY-PLAN.md) for upcoming work; this ledger remains the durable privacy-safe status layer.
 
 ## State vocabulary
 
@@ -55,8 +55,12 @@ Evidence-scope flags are not top-level result dispositions:
 | RM-V04A-MESH-OBSERVATION-001 (`0.4.0-rc.1`) | ACCEPTED | `a3037dc364d44651aebceeb23c3acf13cbc81c30` | #86 (PR CI 50600923831; main CI 50602570061 PASS) | Source-only headless Mesh observation (`crates/protocol`, standalone Linux `hub/`, scoped runner keys, hashed `rmb_`/`rmn_`/`rmv_` auth, non-blocking opt-in Agent connector, read-only Desktop Mesh & CLI, dual Windows Node + Linux Hub `0.4.0-rc.1` packages); CI + synthetic loopback sandbox + independent exact-head review PASS; `V04A_PRODUCTION_MUTATION=false`; real Hub deployment & multi-device enrollment UNPROVEN; P1 pressure/GPU & D1 DEFERRED | Node artifact 17356552497 / Hub artifact 17356386531; first-use & managed deployment closeout |
 | RM-V04A-FIRST-USE-AND-DEPLOYMENT-001 (`0.4.0-rc.2` Phase A source) | ACCEPTED | `01b88a6ba8793c0cc849ddc934aff42beac8b902` | #88 (main CI 50616094312 PASS) | Phase A (`A00`-`A04`) source/CI/sandbox verified: native Windows OS secure onboarding (`CredUIPromptForWindowsCredentialsW` + owned `runnermesh-mesh-*` Generic Credential Store write/delete + CLI no-echo/stdin onboarding + fail-closed cleanup), 30/90/300 & 7d/12000-row retention with offline-node expiration, Hub `SIGTERM` graceful stop + WAL checkpoint + online `backup` + strictly read-only `status`; hosted Node artifact 17362278684 / Hub artifact 17361818473 | v0.4-B remote management (`0.4.0-rc.3`) and authorized live Hub/node rollout |
 | RM-V04B-MESH-REMOTE-MANAGEMENT-001 (`0.4.0-rc.3`) | ACCEPTED | `181becb12878104fc054b0d7f6e091d19204863d` | #89 (PR CI `51154492982`; main CI `51157675863` PASS) | Bounded opt-in Mesh remote management (`rmm_` scope, local consent default `false`, outbound polling & receipts, allowlisted commands, TTL/idempotency/optimistic revision, `HardSafety > Zen > manual` precedence, SQLite `v1 -> v2`, Desktop/CLI controls, independent exact-head review PASS); hosted Node artifact `17589109361` / Hub artifact `17590346143`. Owner-reported managed Linux Hub upgrade (`0.4.0-rc.2 -> 0.4.0-rc.3`), single Windows workstation activation & Hub enrollment, and 6/6 live v0.4-B safety loop PASS; multi-device fleet enrollment remains pending | `0.4.0-rc.4` GA hardening and v0.5 capacity coordination |
-| RM-V04-GA-HARDENING-001 (`0.4.0-rc.4`) | ACCEPTED | `7ec1ef820f2c05fd7e64acc1a6be7b46e2588ed6` | #90 (PR CI `51478923027` PASS; independent exact-head review PASS) | Bounded transient IPC connect retry & 5s CLI timeout, opt-in `--allow-observe-only-external-services` graceful upgrade safe-point (preserving strict default fail-closed invariants), read-only host CPU/memory telemetry (`HostMetricsSampler`), Desktop viewer/manager role badge, and privacy-safe public ledger sync; `SOURCE_PRODUCTION_MUTATION=false` | Post-merge main CI verification & v0.5 capacity coordination |
-| RM-V05-MESH-CAPACITY-ORCHESTRATION-001 (`0.5.0-rc.1` source) | PREPARED | containing protected-main merge | containing implementation PR | [ADR 0009](../docs/adr/0009-v05-dynamic-capacity-coordination.md) + [v0.5 Protocol](../docs/mesh-v0.5.md): opt-in `MeshNodeSupplyProfile`, pure deterministic `hub/src/coordinator.rs` evaluator (freshness/cooldown/hourly-cap/active-worker preservation/priority ranking), SQLite `v2 -> v3` migration, Hub `/api/v1/coordination/{status,policy,evaluate}` API, bounded `CoordinationHint` TTL lease with local `HardSafety > Zen > manual > Auto` precedence, Desktop Mesh coordination panel & CLI, deterministic simulation + loopback E2E, and independent exact-head review; `SOURCE_PRODUCTION_MUTATION=false` | Protected-main CI Gate, exact `main` hosted artifacts, and future multi-device Owner pilot |
+| RM-V04-GA-HARDENING-001 (`0.4.0-rc.4`) | ACCEPTED | `7ec1ef820f2c05fd7e64acc1a6be7b46e2588ed6` | #90 (PR CI `51478923027` PASS; main CI `51481733415` PASS; independent exact-head review PASS) | Bounded transient IPC connect retry & 5s CLI timeout, opt-in `--allow-observe-only-external-services` graceful upgrade safe-point (preserving strict default fail-closed invariants), read-only host CPU/memory telemetry (`HostMetricsSampler`), Desktop viewer/manager role badge, and privacy-safe public ledger sync; exact `main` Node artifact `17726586779` / Hub artifact `17725966055`; `SOURCE_PRODUCTION_MUTATION=false` | Superseded by `0.5.0-rc.1` |
+| RM-V05-MESH-CAPACITY-ORCHESTRATION-001 (`0.5.0-rc.1`) | ACCEPTED | `0a20cc6d5ce023906b9f59177cdac7803b1822fd` | #91 (PR CI `51488842874` PASS; main CI `51491547289` PASS; independent exact-head review PASS on `26db6ecd3b8976d061134895eaa47c1d88c14501`) | [ADR 0009](../docs/adr/0009-v05-dynamic-capacity-coordination.md) + [v0.5 Protocol](../docs/mesh-v0.5.md): opt-in `MeshNodeSupplyProfile`, pure deterministic `hub/src/coordinator.rs` evaluator, SQLite `v2 -> v3` migration, Hub `/api/v1/coordination/{status,policy,evaluate}` API, bounded `CoordinationHint` TTL lease with local precedence (incl. Auto Lite `WithdrawSelector`), Desktop & CLI coordination controls, exact `main` Node artifact `17731260221` / Hub artifact `17730180853`. Owner-reported single-workstation + managed Linux Hub live `0.5.0-rc.1` upgrade & HTTPS readback PASS; multi-device live coordination remains UNPROVEN | [v0.6–v1.0 delivery plan](RM-V06-V10-DELIVERY-PLAN.md) audit & `RM-V06A` kickoff |
+| RM-V06A-LINUX-HEADLESS-NODE-001 (`0.6.0-rc.1`) | TODO | planned | planning PR | [ADR 0010](../docs/adr/0010-linux-headless-node-and-wsl2-architecture.md) + [Goal checklist](RM-V06A-LINUX-HEADLESS-NODE-001.md): Desktop `supply_profile` editor UI + headless Linux Node Agent (`linux-server` Cloud CI + standalone `linux-wsl2`: `rustls`, UDS + `SO_PEERCRED`, protected file vault, `/proc` runner observer, `cgroup v2` + `nice`, cloud co-location guard, Linux x64 Node package) | Owner audit approval of v0.6–v1.0 plan & `/goal` start |
+| RM-V06B-WSL2-BRIDGE-AND-DEEP-PERCEPTION-001 (`0.6.0-rc.2`) | TODO | planned | planning PR | [Goal checklist](RM-V06B-WSL2-BRIDGE-AND-DEEP-PERCEPTION-001.md): Windows ↔ WSL2 offline read-only `host-activity-hint.json` bridge, Hub `parent_node_id` shared-physical-host coordination & Desktop grouping, P1 attribution-aware CPU/memory pressure, read-only GPU observation, optional Linux workstation probes | Accepted `RM-V06A` on `main` |
+| RM-V07-DEMAND-ELASTICITY-AND-OPS-001 (`0.7.0-rc.1`) | TODO | planned | planning PR | [Goal checklist](RM-V07-DEMAND-ELASTICITY-AND-OPS-001.md): bounded demand-aware warm-target elasticity, Quiet Hours schedule weights, authenticated redacted Hub Prometheus `/metrics`, opt-in release-channel update checker & guided upgrade, Linux ARM64 cross-builds | Accepted `RM-V06B` on `main` |
+| RM-V10-GA-READINESS-AND-CONTRACT-FREEZE-001 (`1.0.0-rc.1` → `v1.0.0`) | TODO | planned | planning PR | [Goal checklist](RM-V10-GA-READINESS-AND-CONTRACT-FREEZE-001.md): v1 LTS contract freeze & backward-compatibility test suite, complete bilingual operator guides & `CHANGELOG.md`, reproducible overhead/enforcement benchmarks, end-to-end independent security audit, Owner-gated heterogeneous fleet live acceptance & `v1.0.0` Release | Accepted `RM-V07` on `main` (and Owner Gate for live cutover / Release) |
 | G01-G10 + G06R + G10R | ACCEPTED | historical accepted main | #1-#13 | frozen domain/runtime/product foundation | none |
 | Windows no-tasklist hotfix | ACCEPTED | `b6dfdf92dae4e9ba20a2a4abc4e6ee26a356ab1b` | #18 | native ToolHelp process snapshot; console-flash regression closed | none |
 | Roadmap v2 | SUPERSEDED | `2621548d685fde4a9910b675192de39ee791649f` | #19 | retained historical reset; Roadmap v3 governs remaining execution | Roadmap v3 |
@@ -198,8 +202,8 @@ RC7_LIVE_SCOPE=OWNER_REPORTED_PARTIAL_PASS
 RC7_LIVE_GAMING_READBACK=UNPROVEN
 RC7_LIVE_ACTIVE_DISABLE_RESTORE=UNPROVEN
 GLOBAL_DRAIN_EXIT=NOT_MET_FAIL_CLOSED
-NEXT_TRAIN=RM-V04A-FIRST-USE-AND-DEPLOYMENT-001
-NEXT_SOURCE_GOAL=RM-V04A-FIRST-USE-AND-DEPLOYMENT-001
+NEXT_TRAIN=RM-V06-V10-DELIVERY-PLAN
+NEXT_SOURCE_GOAL=RM-V06A-LINUX-HEADLESS-NODE-001
 V03_TARGET_CANDIDATE=0.3.0-rc.1
 V03_P0_SOURCE_STATE=ACCEPTED_PR84
 V03_MAIN=8548ea262a0f495987928ed24a2b149f20c56057
@@ -224,8 +228,18 @@ V04B_NODE_ARTIFACT=17589109361
 V04B_HUB_ARTIFACT=17590346143
 V04_GA_HARDENING_MAIN=7ec1ef820f2c05fd7e64acc1a6be7b46e2588ed6
 V04_GA_HARDENING_PR=90
+V04_GA_HARDENING_MAIN_CI=PASS_51481733415
+V04_GA_HARDENING_NODE_ARTIFACT=17726586779
+V04_GA_HARDENING_HUB_ARTIFACT=17725966055
 V05_CAPACITY_COORDINATION_TARGET=0.5.0-rc.1
+V05_MAIN=0a20cc6d5ce023906b9f59177cdac7803b1822fd
+V05_PR=91
+V05_MAIN_CI=PASS_51491547289
+V05_NODE_ARTIFACT=17731260221
+V05_HUB_ARTIFACT=17730180853
+V05_SINGLE_HOST_HUB_LIVE_UPGRADE=OWNER_REPORTED_PASS
 V05_LIVE_MULTI_NODE_PILOT=UNPROVEN
+V06_V10_DELIVERY_PLAN=PROPOSED_FOR_OWNER_AUDIT
 HEADSCALE=DEFERRED
 HUB_ARCHITECTURE=HEADLESS_MONOREPO_IMPLEMENTED
 D1_CROSS_CONTROLLER_HANDOFF=DEFERRED
