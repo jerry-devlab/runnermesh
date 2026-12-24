@@ -121,7 +121,7 @@ pub use credential::{
     CredentialProviderAdapter, CredentialStore, CredentialStoreError,
     WINDOWS_CREDENTIAL_MANAGER_PROVIDER,
 };
-#[cfg(any(windows, unix))]
+#[cfg(windows)]
 pub(crate) use github_transport::{
     GithubApiTransport, GithubWireClient, GithubWireError, GithubWireRequest, GithubWireResponse,
     GITHUB_API_HOST, GITHUB_API_USER_AGENT,

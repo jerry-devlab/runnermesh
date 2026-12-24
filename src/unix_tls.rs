@@ -47,6 +47,8 @@ fn shared_tls_client_config() -> Result<Arc<ClientConfig>, &'static str> {
         if added == 0 {
             return Err("unix-tls-no-native-roots");
         }
+        // `ring` is intentionally retained for zero-OpenSSL / zero-cmake Linux x64+ARM64 portability.
+        #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let config = ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
@@ -59,6 +61,7 @@ fn shared_tls_client_config() -> Result<Arc<ClientConfig>, &'static str> {
 }
 
 /// Raw HTTP/1.1 response returned by the Unix `rustls` transport.
+#[derive(Debug)]
 pub struct UnixHttpsResponse {
     pub status: u16,
     pub headers: HashMap<String, String>,
