@@ -192,6 +192,7 @@ fn v04b_outbound_loopback_command_poll_execute_and_receipt_submission() {
         heartbeat_interval_secs: 60,
         allow_insecure_loopback: true,
         remote_control_enabled: true,
+        ..MeshConnectorConfig::default()
     };
     let resp = core
         .handle_command(AgentCommand::SetMeshConfig { config: cfg })

@@ -41,6 +41,15 @@ struct ManagedRunnerEffectiveState {
     ownership_verified: bool,
 }
 
+/// Local monotonic v0.5 coordination lease held by `AgentCore`.
+/// Expires automatically on partition or Hub disconnect without stranding admission.
+#[derive(Clone, Debug)]
+struct LocalCoordinationLease {
+    admit_preferred: bool,
+    expires_at: std::time::Instant,
+    reason_code: ReasonCode,
+}
+
 /// Summary of one multi-runner observe/dispatch cycle used for aggregate snapshot truth.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct MultiRunnerDispatchSummary {
@@ -2221,6 +2230,7 @@ pub struct AgentCore<O, R, S> {
     processed_remote_commands: VecDeque<(String, runnermesh_protocol::CommandReceiptRequest)>,
     last_remote_command_id: Option<String>,
     host_metrics_sampler: crate::HostMetricsSampler,
+    coordination_lease: Option<LocalCoordinationLease>,
 }
 
 impl<O, R, S> AgentCore<O, R, S>
@@ -2316,6 +2326,7 @@ where
             processed_remote_commands: VecDeque::new(),
             last_remote_command_id: None,
             host_metrics_sampler: crate::HostMetricsSampler::new(),
+            coordination_lease: None,
         };
         core.reconfigure_mesh_connector();
         Ok(core)
@@ -2601,6 +2612,65 @@ where
                             runnermesh_protocol::MeshCommandStatus::Failed,
                             "remote-command-config-save-failed",
                         ),
+                    }
+                }
+                runnermesh_protocol::MeshRemoteCommandKind::CoordinationHint {
+                    admit_preferred,
+                    lease_ttl_secs,
+                    reason_code,
+                } => {
+                    if !self.config.mesh.coordination_enabled {
+                        make_receipt(
+                            self,
+                            runnermesh_protocol::MeshCommandStatus::Rejected,
+                            "coordination-disabled-locally",
+                        )
+                    } else if self.observation.hard_safety != HardSafetyState::Clear {
+                        make_receipt(
+                            self,
+                            runnermesh_protocol::MeshCommandStatus::Rejected,
+                            "local-hard-safety-precedence",
+                        )
+                    } else if self.zen_locally_enabled || self.config.zen == ZenOverride::Enabled {
+                        make_receipt(
+                            self,
+                            runnermesh_protocol::MeshCommandStatus::Rejected,
+                            "local-zen-precedence",
+                        )
+                    } else if self.config.user_mode != UserMode::Auto {
+                        make_receipt(
+                            self,
+                            runnermesh_protocol::MeshCommandStatus::Rejected,
+                            "local-manual-mode-precedence",
+                        )
+                    } else {
+                        let parsed_reason = ReasonCode::new(&reason_code)
+                            .unwrap_or_else(|_| static_reason("coordination-hint-applied"));
+                        if admit_preferred {
+                            // Clearing a surplus pause restores pure local Auto sovereignty.
+                            self.coordination_lease = None;
+                        } else {
+                            let ttl = lease_ttl_secs.clamp(
+                                runnermesh_protocol::MIN_COORDINATION_LEASE_TTL_SECS,
+                                runnermesh_protocol::MAX_COORDINATION_LEASE_TTL_SECS,
+                            );
+                            self.coordination_lease = Some(LocalCoordinationLease {
+                                admit_preferred: false,
+                                expires_at: std::time::Instant::now()
+                                    + std::time::Duration::from_secs(ttl),
+                                reason_code: parsed_reason,
+                            });
+                        }
+                        self.policy_revision = self.policy_revision.saturating_add(1);
+                        make_receipt(
+                            self,
+                            runnermesh_protocol::MeshCommandStatus::Applied,
+                            if admit_preferred {
+                                "coordination-admit-resumed"
+                            } else {
+                                "coordination-surplus-paused"
+                            },
+                        )
                     }
                 }
             }
@@ -3434,7 +3504,9 @@ where
         &self,
         observations: &[PerRunnerObservation],
     ) -> MultiRunnerReconcileReport {
-        if self.config.auto_policy.enhanced_enabled {
+        if self.config.auto_policy.enhanced_enabled
+            || self.decision.reason_code.as_str() == "coordination-surplus-paused"
+        {
             return crate::reconcile_multi_runners_with_decision(
                 self.runner_registry.registry(),
                 &self.decision,
@@ -3632,15 +3704,31 @@ where
                 }
             }
         }
+        let active_coordination_lease = self.coordination_lease.as_ref().and_then(|lease| {
+            let now = std::time::Instant::now();
+            if now >= lease.expires_at {
+                None
+            } else {
+                Some(runnermesh_protocol::MeshCoordinationLeaseView {
+                    admit_preferred: lease.admit_preferred,
+                    remaining_secs: lease.expires_at.saturating_duration_since(now).as_secs(),
+                    reason_code: lease.reason_code.as_str().to_owned(),
+                })
+            }
+        });
         let mesh_status = if !self.config.mesh.enabled {
             crate::MeshConnectorStatus {
                 remote_control_enabled: self.config.mesh.remote_control_enabled,
                 last_remote_command_id: self.last_remote_command_id.clone(),
+                coordination_enabled: self.config.mesh.coordination_enabled,
+                active_coordination_lease,
                 ..crate::MeshConnectorStatus::default()
             }
         } else if let Some(ref connector) = self.mesh_connector {
             let mut st = connector.status();
             st.remote_control_enabled = self.config.mesh.remote_control_enabled;
+            st.coordination_enabled = self.config.mesh.coordination_enabled;
+            st.active_coordination_lease = active_coordination_lease;
             if st.last_remote_command_id.is_none() {
                 st.last_remote_command_id = self.last_remote_command_id.clone();
             }
@@ -3658,6 +3746,8 @@ where
                 reason_code: self.mesh_connector_error.clone(),
                 remote_control_enabled: self.config.mesh.remote_control_enabled,
                 last_remote_command_id: self.last_remote_command_id.clone(),
+                coordination_enabled: self.config.mesh.coordination_enabled,
+                active_coordination_lease,
             }
         };
         let mut probes = effective_probes;
@@ -3805,7 +3895,30 @@ where
             now_ms,
             wall_unix_ms,
         );
-        let decision = eval.admission.clone();
+        let mut decision = eval.admission.clone();
+        // v0.5 local coordination lease expiry & strict local sovereignty:
+        // - Expire lease automatically on monotonic clock (partition safety).
+        // - Clear lease if user leaves Auto, enables Zen, hits HardSafety, or opts out.
+        // - ONLY suppress `allow_new_work` from true -> false when lease requests surplus pause;
+        //   NEVER force `allow_new_work = true` against local Auto/HardSafety/Zen protection.
+        if let Some(ref lease) = self.coordination_lease {
+            if now_instant >= lease.expires_at
+                || !self.config.mesh.enabled
+                || !self.config.mesh.remote_control_enabled
+                || !self.config.mesh.coordination_enabled
+                || self.config.user_mode != UserMode::Auto
+                || self.config.zen == ZenOverride::Enabled
+                || self.observation.hard_safety != HardSafetyState::Clear
+                || !decision.allow_new_work
+            {
+                self.coordination_lease = None;
+            } else if !lease.admit_preferred && decision.allow_new_work {
+                decision.allow_new_work = false;
+                decision.drain_requested = true;
+                decision.desired_node_state = crate::NodeState::Drained;
+                decision.reason_code = static_reason("coordination-surplus-paused");
+            }
+        }
         let desired = DesiredAdmissionState::from_decision(&decision);
         self.last_auto_eval = Some(eval);
         self.decision = decision;

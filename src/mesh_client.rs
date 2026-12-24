@@ -336,6 +336,65 @@ impl MeshHttpClient {
             .map_err(|_| MeshClientError::InvalidResponse("hub-invalid-json"))
     }
 
+    /// Reads fleet-wide v0.5 coordination policy, live dry-run evaluation, and recent audit rows.
+    pub fn get_coordination_status(
+        &self,
+        bearer: &CredentialLease,
+        limit: usize,
+    ) -> Result<runnermesh_protocol::CoordinationStatusResponse, MeshClientError> {
+        let bounded = limit.clamp(1, runnermesh_protocol::MAX_COORDINATION_DECISIONS_LIMIT);
+        let path = format!("/api/v1/coordination/status?limit={bounded}");
+        let bytes = self.request("GET", &path, Some(bearer), None)?;
+        serde_json::from_slice(&bytes)
+            .map_err(|_| MeshClientError::InvalidResponse("hub-invalid-json"))
+    }
+
+    /// Updates fleet-wide v0.5 coordination policy (`manager-control` scope ONLY).
+    pub fn update_coordination_policy(
+        &self,
+        manager_bearer: &CredentialLease,
+        policy: &runnermesh_protocol::CoordinationPolicy,
+    ) -> Result<runnermesh_protocol::CoordinationPolicy, MeshClientError> {
+        let req = runnermesh_protocol::UpdateCoordinationPolicyRequest {
+            schema_version: runnermesh_protocol::MESH_PROTOCOL_SCHEMA_VERSION,
+            policy: policy.clone(),
+        };
+        req.validate().map_err(MeshClientError::InvalidConfig)?;
+        let body = serde_json::to_vec(&req)
+            .map_err(|_| MeshClientError::InvalidConfig("hub-encode-err"))?;
+        let bytes = self.request(
+            "PUT",
+            "/api/v1/coordination/policy",
+            Some(manager_bearer),
+            Some(&body),
+        )?;
+        serde_json::from_slice(&bytes)
+            .map_err(|_| MeshClientError::InvalidResponse("hub-invalid-json"))
+    }
+
+    /// Runs a bounded v0.5 coordination evaluation (`dry_run: true` simulates without writes).
+    pub fn evaluate_coordination(
+        &self,
+        manager_bearer: &CredentialLease,
+        dry_run: bool,
+    ) -> Result<runnermesh_protocol::EvaluateCoordinationResponse, MeshClientError> {
+        let req = runnermesh_protocol::EvaluateCoordinationRequest {
+            schema_version: runnermesh_protocol::MESH_PROTOCOL_SCHEMA_VERSION,
+            dry_run,
+        };
+        req.validate().map_err(MeshClientError::InvalidConfig)?;
+        let body = serde_json::to_vec(&req)
+            .map_err(|_| MeshClientError::InvalidConfig("hub-encode-err"))?;
+        let bytes = self.request(
+            "POST",
+            "/api/v1/coordination/evaluate",
+            Some(manager_bearer),
+            Some(&body),
+        )?;
+        serde_json::from_slice(&bytes)
+            .map_err(|_| MeshClientError::InvalidResponse("hub-invalid-json"))
+    }
+
     fn request(
         &self,
         method: &str,

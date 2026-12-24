@@ -9,6 +9,7 @@
 //! - Strictly observation-only in v0.4-A (zero remote mode/command/drain/upgrade endpoints).
 
 pub mod api;
+pub mod coordinator;
 pub mod db;
 
 pub const HUB_VERSION: &str = env!("CARGO_PKG_VERSION");

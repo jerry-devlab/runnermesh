@@ -20,10 +20,11 @@ use std::{
 };
 
 use runnermesh_protocol::{
-    looks_like_secret, validate_display_alias, validate_hub_endpoint_url, validate_node_id,
-    CommandReceiptRequest, MeshNodeSnapshotUpload, MeshRemoteCommandRecord,
-    DEFAULT_HEARTBEAT_INTERVAL_SECS, MAX_HEARTBEAT_INTERVAL_SECS, MAX_PENDING_COMMANDS_PER_NODE,
-    MIN_HEARTBEAT_INTERVAL_SECS,
+    looks_like_secret, validate_capability_tags, validate_display_alias, validate_hub_endpoint_url,
+    validate_node_id, CommandReceiptRequest, MeshCoordinationLeaseView, MeshNodeSnapshotUpload,
+    MeshRemoteCommandRecord, DEFAULT_HEARTBEAT_INTERVAL_SECS, DEFAULT_NODE_PRIORITY_WEIGHT,
+    MAX_HEARTBEAT_INTERVAL_SECS, MAX_NODE_ADMITTED_RUNNERS_BUDGET, MAX_NODE_PRIORITY_WEIGHT,
+    MAX_PENDING_COMMANDS_PER_NODE, MIN_HEARTBEAT_INTERVAL_SECS, MIN_NODE_PRIORITY_WEIGHT,
 };
 use serde::{Deserialize, Serialize};
 
@@ -64,10 +65,33 @@ pub struct MeshConnectorConfig {
     /// Explicit local opt-in consent for authorized v0.4-B remote management commands (ALWAYS defaults to `false`).
     #[serde(default)]
     pub remote_control_enabled: bool,
+    /// Explicit local opt-in to participate in v0.5 Hub dynamic capacity coordination (ALWAYS defaults to `false`).
+    #[serde(default)]
+    pub coordination_enabled: bool,
+    /// Per-node v0.5 contribution cap for concurrently admitted runners (`0..=16`, default `1`).
+    #[serde(default = "default_max_admitted_runners")]
+    pub max_admitted_runners: u8,
+    /// Whether Hub coordination may select this node while running on battery power (default `false`).
+    #[serde(default)]
+    pub battery_contribution_allowed: bool,
+    /// Relative v0.5 selection preference weight (`1..=1000`, default `100`).
+    #[serde(default = "default_priority_weight")]
+    pub priority_weight: u16,
+    /// Bounded user-declared workstation capability tags (lowercase `[a-z0-9][a-z0-9_-]{0,31}`).
+    #[serde(default)]
+    pub capability_tags: Vec<String>,
 }
 
 const fn default_heartbeat_secs() -> u64 {
     DEFAULT_HEARTBEAT_INTERVAL_SECS
+}
+
+const fn default_max_admitted_runners() -> u8 {
+    1
+}
+
+const fn default_priority_weight() -> u16 {
+    DEFAULT_NODE_PRIORITY_WEIGHT
 }
 
 impl Default for MeshConnectorConfig {
@@ -83,6 +107,11 @@ impl Default for MeshConnectorConfig {
             heartbeat_interval_secs: DEFAULT_HEARTBEAT_INTERVAL_SECS,
             allow_insecure_loopback: false,
             remote_control_enabled: false,
+            coordination_enabled: false,
+            max_admitted_runners: 1,
+            battery_contribution_allowed: false,
+            priority_weight: DEFAULT_NODE_PRIORITY_WEIGHT,
+            capability_tags: Vec::new(),
         }
     }
 }
@@ -111,6 +140,13 @@ impl MeshConnectorConfig {
         if let Some(url) = self.hub_url.as_deref() {
             validate_hub_endpoint_url(url, self.allow_insecure_loopback).map_err(static_reason)?;
         }
+        if self.max_admitted_runners > MAX_NODE_ADMITTED_RUNNERS_BUDGET {
+            return Err(static_reason("mesh-supply-budget-invalid"));
+        }
+        if !(MIN_NODE_PRIORITY_WEIGHT..=MAX_NODE_PRIORITY_WEIGHT).contains(&self.priority_weight) {
+            return Err(static_reason("mesh-supply-weight-invalid"));
+        }
+        validate_capability_tags(&self.capability_tags).map_err(static_reason)?;
         if self.enabled {
             if self.hub_url.as_deref().is_none_or(|s| s.trim().is_empty()) {
                 return Err(static_reason("mesh-hub-url-required"));
@@ -178,6 +214,10 @@ pub struct MeshConnectorStatus {
     pub remote_control_enabled: bool,
     #[serde(default)]
     pub last_remote_command_id: Option<String>,
+    #[serde(default)]
+    pub coordination_enabled: bool,
+    #[serde(default)]
+    pub active_coordination_lease: Option<MeshCoordinationLeaseView>,
 }
 
 /// One polled inbound v0.4-B command anchored to a local monotonic deadline derived from
@@ -205,6 +245,12 @@ fn normalized_semantic_snapshot(snapshot: &MeshNodeSnapshotUpload) -> MeshNodeSn
     let mut normalized = snapshot.clone();
     normalized.sequence = 0;
     normalized.observed_at_unix_ms = 0;
+    if let Some(supply) = normalized.supply_profile.as_mut() {
+        if let Some(lease) = supply.active_coordination_lease.as_mut() {
+            // Remaining seconds tick down continuously; keep semantic diff focused on lease presence/polarity.
+            lease.remaining_secs = 0;
+        }
+    }
     normalized
 }
 
@@ -263,6 +309,8 @@ impl BackgroundMeshConnector {
             reason_code: Some(static_reason("mesh-connector-starting")),
             remote_control_enabled: config.remote_control_enabled,
             last_remote_command_id: None,
+            coordination_enabled: config.coordination_enabled,
+            active_coordination_lease: None,
         };
         let shared = Arc::new((
             Mutex::new(ConnectorShared {
@@ -601,7 +649,7 @@ fn publisher_loop(
             }
         }
 
-        if poll_after_publish {
+        if poll_after_publish && !shutdown.load(Ordering::Acquire) {
             next_poll_at = Instant::now() + poll_interval;
             if let Ok(lease) = lease_res {
                 if let Ok(pending) = client.get_pending_commands(&lease, &node_id) {

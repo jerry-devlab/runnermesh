@@ -173,6 +173,7 @@ fn build_snap(
             memory_working_set_mib: Some(96),
             reason_code: None,
         }],
+        supply_profile: None,
     }
 }
 
@@ -629,11 +630,11 @@ fn sqlite_v1_to_v2_migration_preserves_existing_viewer_credentials_and_enables_m
         .unwrap();
     }
 
-    // Open with v2 HubStore -> migrates cleanly in place!
+    // Open with v3 HubStore -> migrates cleanly v1 -> v2 -> v3 in place!
     let store = HubStore::open(&dir, HubPolicyBounds::default()).unwrap();
     let doc = store.doctor().unwrap();
     assert!(doc.ok);
-    assert_eq!(doc.schema_version, 2);
+    assert_eq!(doc.schema_version, 3);
 
     // Existing v1 viewer token STILL authenticates!
     let p = store
@@ -650,6 +651,221 @@ fn sqlite_v1_to_v2_migration_preserves_existing_viewer_credentials_and_enables_m
         .unwrap();
     assert_eq!(mp.token_id, mgr.token_id);
 
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v05_coordination_dry_run_reconcile_and_v2_to_v3_migration() {
+    let dir = temp_dir("v05-coord-e2e");
+    let clock = Arc::new(AtomicU64::new(1_700_000_000_000));
+    let clock_fn = {
+        let c = Arc::clone(&clock);
+        Arc::new(move || c.load(Ordering::Acquire))
+    };
+
+    let store = Arc::new(HubStore::open(&dir, HubPolicyBounds::default()).unwrap());
+    let now = clock.load(Ordering::Acquire);
+    let viewer = store.provision_viewer("v05-viewer", None, now).unwrap();
+    let manager = store.provision_manager("v05-mgr", None, now).unwrap();
+    let b1 = store
+        .provision_node_bootstrap("node-v05-high-0001", Some("high-ac".to_owned()), 600, now)
+        .unwrap();
+    let b2 = store
+        .provision_node_bootstrap("node-v05-low-0002", Some("low-bat".to_owned()), 600, now)
+        .unwrap();
+
+    let app = build_router(HubAppState::with_clock(Arc::clone(&store), clock_fn));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    // Register both nodes and publish fresh opted-in idle snapshots.
+    let reg = |nid: &str, boot: &str| {
+        let req = NodeRegisterRequest {
+            schema_version: MESH_PROTOCOL_SCHEMA_VERSION,
+            node_id: nid.to_owned(),
+            display_alias: Some(nid.to_owned()),
+            agent_version: "0.5.0-rc.1".to_owned(),
+        };
+        let (st, body) = http_call(
+            addr,
+            "POST",
+            "/api/v1/nodes/register",
+            Some(boot),
+            Some(&serde_json::to_string(&req).unwrap()),
+        );
+        assert_eq!(st, 200, "register failed: {body}");
+        serde_json::from_str::<NodeRegisterResponse>(&body).unwrap()
+    };
+    let r1 = reg("node-v05-high-0001", &b1.bootstrap_token);
+    let r2 = reg("node-v05-low-0002", &b2.bootstrap_token);
+
+    let mut s1 = build_snap(
+        "node-v05-high-0001",
+        r1.session_epoch,
+        1,
+        now,
+        true,
+        "scope-a",
+        1,
+    );
+    s1.policy.remote_control_enabled = true;
+    s1.supply_profile = Some(runnermesh_protocol::MeshNodeSupplyProfile {
+        coordination_enabled: true,
+        max_admitted_runners: 1,
+        battery_contribution_allowed: false,
+        priority_weight: 200,
+        capability_tags: vec!["windows".to_owned()],
+        active_coordination_lease: None,
+    });
+    let mut s2 = build_snap(
+        "node-v05-low-0002",
+        r2.session_epoch,
+        1,
+        now,
+        true,
+        "scope-b",
+        2,
+    );
+    s2.policy.remote_control_enabled = true;
+    s2.supply_profile = Some(runnermesh_protocol::MeshNodeSupplyProfile {
+        coordination_enabled: true,
+        max_admitted_runners: 1,
+        battery_contribution_allowed: true,
+        priority_weight: 50,
+        capability_tags: vec!["windows".to_owned()],
+        active_coordination_lease: None,
+    });
+    for (nid, tok, snap) in [
+        ("node-v05-high-0001", &r1.node_token, &s1),
+        ("node-v05-low-0002", &r2.node_token, &s2),
+    ] {
+        let (st, body) = http_call(
+            addr,
+            "POST",
+            &format!("/api/v1/nodes/{nid}/snapshot"),
+            Some(tok),
+            Some(&serde_json::to_string(snap).unwrap()),
+        );
+        assert_eq!(st, 200, "snapshot failed: {body}");
+    }
+
+    // Viewer can read status (policy disabled by default), but CANNOT update policy or evaluate.
+    let (st, body) = http_call(
+        addr,
+        "GET",
+        "/api/v1/coordination/status",
+        Some(&viewer.viewer_token),
+        None,
+    );
+    assert_eq!(st, 200, "{body}");
+    let cs: runnermesh_protocol::CoordinationStatusResponse = serde_json::from_str(&body).unwrap();
+    assert!(!cs.policy.enabled);
+    assert_eq!(cs.evaluation.admitted_idle_runners, 2);
+    assert_eq!(cs.evaluation.warm_gap, -1);
+
+    let put_req = runnermesh_protocol::UpdateCoordinationPolicyRequest {
+        schema_version: MESH_PROTOCOL_SCHEMA_VERSION,
+        policy: runnermesh_protocol::CoordinationPolicy {
+            enabled: true,
+            target_warm_admitted_runners: 1,
+            ..runnermesh_protocol::CoordinationPolicy::default()
+        },
+    };
+    let (st_forbid, _) = http_call(
+        addr,
+        "PUT",
+        "/api/v1/coordination/policy",
+        Some(&viewer.viewer_token),
+        Some(&serde_json::to_string(&put_req).unwrap()),
+    );
+    assert_eq!(st_forbid, 403);
+
+    // Manager dry-run emits zero commands and mutates nothing.
+    let dry_req = runnermesh_protocol::EvaluateCoordinationRequest {
+        schema_version: MESH_PROTOCOL_SCHEMA_VERSION,
+        dry_run: true,
+    };
+    let (st_dry, body_dry) = http_call(
+        addr,
+        "POST",
+        "/api/v1/coordination/evaluate",
+        Some(&manager.manager_token),
+        Some(&serde_json::to_string(&dry_req).unwrap()),
+    );
+    assert_eq!(st_dry, 200, "{body_dry}");
+    let dry_resp: runnermesh_protocol::EvaluateCoordinationResponse =
+        serde_json::from_str(&body_dry).unwrap();
+    assert!(dry_resp.emitted_command_ids.is_empty());
+    assert_eq!(dry_resp.evaluation.planned_actions.len(), 1);
+    assert_eq!(
+        dry_resp.evaluation.planned_actions[0].target_node_id,
+        "node-v05-low-0002"
+    );
+
+    // Enable policy as manager, then run live evaluate -> emits 1 CoordinationHint targeting low-weight node.
+    let (st_put, _) = http_call(
+        addr,
+        "PUT",
+        "/api/v1/coordination/policy",
+        Some(&manager.manager_token),
+        Some(&serde_json::to_string(&put_req).unwrap()),
+    );
+    assert_eq!(st_put, 200);
+
+    let live_req = runnermesh_protocol::EvaluateCoordinationRequest {
+        schema_version: MESH_PROTOCOL_SCHEMA_VERSION,
+        dry_run: false,
+    };
+    let (st_live, body_live) = http_call(
+        addr,
+        "POST",
+        "/api/v1/coordination/evaluate",
+        Some(&manager.manager_token),
+        Some(&serde_json::to_string(&live_req).unwrap()),
+    );
+    assert_eq!(st_live, 200, "{body_live}");
+    let live_resp: runnermesh_protocol::EvaluateCoordinationResponse =
+        serde_json::from_str(&body_live).unwrap();
+    assert_eq!(live_resp.emitted_command_ids.len(), 1);
+
+    // Low-weight node polls pending commands and receives the bounded CoordinationHint.
+    let (st_pend, body_pend) = http_call(
+        addr,
+        "GET",
+        "/api/v1/nodes/node-v05-low-0002/commands/pending",
+        Some(&r2.node_token),
+        None,
+    );
+    assert_eq!(st_pend, 200, "{body_pend}");
+    let pend: runnermesh_protocol::PendingCommandsResponse =
+        serde_json::from_str(&body_pend).unwrap();
+    assert_eq!(pend.commands.len(), 1);
+    assert!(matches!(
+        pend.commands[0].kind,
+        runnermesh_protocol::MeshRemoteCommandKind::CoordinationHint {
+            admit_preferred: false,
+            ..
+        }
+    ));
+
+    // Re-running evaluate immediately respects in-flight / cooldown -> emits 0 duplicate commands!
+    let (st_again, body_again) = http_call(
+        addr,
+        "POST",
+        "/api/v1/coordination/evaluate",
+        Some(&manager.manager_token),
+        Some(&serde_json::to_string(&live_req).unwrap()),
+    );
+    assert_eq!(st_again, 200);
+    let again_resp: runnermesh_protocol::EvaluateCoordinationResponse =
+        serde_json::from_str(&body_again).unwrap();
+    assert!(again_resp.emitted_command_ids.is_empty());
+
+    srv.abort();
     drop(store);
     let _ = std::fs::remove_dir_all(&dir);
 }
