@@ -93,14 +93,17 @@ pub struct HubAppState {
     pub store: Arc<HubStore>,
     pub rate_limiter: RateLimiter,
     pub clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+    pub started_at_unix_ms: u64,
 }
 
 impl HubAppState {
     pub fn new(store: Arc<HubStore>) -> Arc<Self> {
+        let started_at_unix_ms = now_unix_ms();
         Arc::new(Self {
             store,
             rate_limiter: RateLimiter::new(60, 4.0),
             clock: Arc::new(now_unix_ms),
+            started_at_unix_ms,
         })
     }
 
@@ -108,10 +111,12 @@ impl HubAppState {
         store: Arc<HubStore>,
         clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     ) -> Arc<Self> {
+        let started_at_unix_ms = (clock)();
         Arc::new(Self {
             store,
             rate_limiter: RateLimiter::new(120, 20.0),
             clock,
+            started_at_unix_ms,
         })
     }
 }
@@ -187,6 +192,11 @@ pub fn build_router(state: Arc<HubAppState>) -> Router {
             "/api/v1/coordination/evaluate",
             post(post_evaluate_coordination),
         )
+        .route(
+            "/api/v1/coordination/demand-signal",
+            post(post_demand_signal),
+        )
+        .route("/api/v1/metrics", get(get_metrics))
         .layer(DefaultBodyLimit::max(MAX_SNAPSHOT_PAYLOAD_BYTES))
         .with_state(state)
 }
@@ -535,6 +545,109 @@ async fn post_evaluate_coordination(
         .store
         .evaluate_coordination(&principal, req.dry_run, now)?;
     Ok(Json(resp))
+}
+
+/// Accepts a bounded, redacted queue-depth demand hint (`manager-control` scope ONLY).
+async fn post_demand_signal(
+    State(state): State<Arc<HubAppState>>,
+    headers: HeaderMap,
+    Query(raw_q): Query<HashMap<String, String>>,
+    Json(req): Json<runnermesh_protocol::DemandSignalRequest>,
+) -> Result<Json<runnermesh_protocol::DemandSignalResponse>, ApiError> {
+    reject_query_secrets(&raw_q)?;
+    let token = extract_bearer(&headers)?;
+    let now = (state.clock)();
+    let principal = authenticate_with_rate_limit(&state, token, now)?;
+    req.validate().map_err(HubStoreError::BadRequest)?;
+    let resp = state.store.record_demand_signal(&principal, &req, now)?;
+    Ok(Json(resp))
+}
+
+/// Authenticated redacted Prometheus exposition (`viewer-read` or `manager-control` ONLY).
+/// Exports strictly sanitized operational gauges/counters with ZERO hostnames, node IDs,
+/// aliases, paths, repo scopes, tokens, or numeric GitHub runner IDs.
+async fn get_metrics(
+    State(state): State<Arc<HubAppState>>,
+    headers: HeaderMap,
+    Query(raw_q): Query<HashMap<String, String>>,
+) -> Result<Response, ApiError> {
+    reject_query_secrets(&raw_q)?;
+    let token = extract_bearer(&headers)?;
+    let now = (state.clock)();
+    let principal = authenticate_with_rate_limit(&state, token, now)?;
+    let snap = state.store.collect_metrics_snapshot(&principal, now)?;
+    let uptime_seconds = now.saturating_sub(state.started_at_unix_ms) / 1_000;
+
+    let mut out = String::with_capacity(1024);
+    out.push_str("# HELP runnermesh_hub_nodes_total Registered nodes grouped by presence and sanitized environment.\n");
+    out.push_str("# TYPE runnermesh_hub_nodes_total gauge\n");
+    for ((presence, env), count) in &snap.nodes_by_presence_env {
+        out.push_str(&format!(
+            "runnermesh_hub_nodes_total{{presence=\"{presence}\",environment=\"{env}\"}} {count}\n"
+        ));
+    }
+    out.push_str("# HELP runnermesh_hub_runners_total Fresh online runners grouped by sanitized admission state.\n");
+    out.push_str("# TYPE runnermesh_hub_runners_total gauge\n");
+    out.push_str(&format!(
+        "runnermesh_hub_runners_total{{state=\"admitted_idle\"}} {}\n",
+        snap.runners_admitted_idle
+    ));
+    out.push_str(&format!(
+        "runnermesh_hub_runners_total{{state=\"busy\"}} {}\n",
+        snap.runners_busy
+    ));
+    out.push_str(&format!(
+        "runnermesh_hub_runners_total{{state=\"unknown\"}} {}\n",
+        snap.runners_unknown
+    ));
+    out.push_str("# HELP runnermesh_hub_coordination_warm_gap Current deficit (+) or surplus (-) vs effective warm target.\n");
+    out.push_str("# TYPE runnermesh_hub_coordination_warm_gap gauge\n");
+    out.push_str(&format!(
+        "runnermesh_hub_coordination_warm_gap {}\n",
+        snap.coordination_warm_gap
+    ));
+    out.push_str("# HELP runnermesh_hub_coordination_commands_emitted_total Total coordination hints emitted across recorded decisions.\n");
+    out.push_str("# TYPE runnermesh_hub_coordination_commands_emitted_total counter\n");
+    out.push_str(&format!(
+        "runnermesh_hub_coordination_commands_emitted_total {}\n",
+        snap.coordination_commands_emitted_total
+    ));
+    out.push_str("# HELP runnermesh_hub_coordination_rate_limited_total Total coordination evaluations constrained by hourly rate limit.\n");
+    out.push_str("# TYPE runnermesh_hub_coordination_rate_limited_total counter\n");
+    out.push_str(&format!(
+        "runnermesh_hub_coordination_rate_limited_total {}\n",
+        snap.coordination_rate_limited_total
+    ));
+    out.push_str(
+        "# HELP runnermesh_hub_sqlite_schema_version Current SQLite schema migration version.\n",
+    );
+    out.push_str("# TYPE runnermesh_hub_sqlite_schema_version gauge\n");
+    out.push_str(&format!(
+        "runnermesh_hub_sqlite_schema_version {}\n",
+        snap.sqlite_schema_version
+    ));
+    out.push_str(
+        "# HELP runnermesh_hub_db_history_rows Retained snapshot history rows in Hub SQLite.\n",
+    );
+    out.push_str("# TYPE runnermesh_hub_db_history_rows gauge\n");
+    out.push_str(&format!(
+        "runnermesh_hub_db_history_rows {}\n",
+        snap.db_history_rows
+    ));
+    out.push_str("# HELP runnermesh_hub_uptime_seconds Hub server uptime in seconds.\n");
+    out.push_str("# TYPE runnermesh_hub_uptime_seconds counter\n");
+    out.push_str(&format!("runnermesh_hub_uptime_seconds {uptime_seconds}\n"));
+
+    let resp = (
+        StatusCode::OK,
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        out,
+    )
+        .into_response();
+    Ok(resp)
 }
 
 #[cfg(test)]

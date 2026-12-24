@@ -228,6 +228,9 @@ pub struct AutoPolicyConfig {
     /// Opt-in P1 attribution-aware CPU & read-only GPU pressure policy (default disabled).
     #[serde(default)]
     pub pressure_policy: PressurePolicyConfig,
+    /// Optional local quiet-hours / off-peak schedule windows (default empty / disabled).
+    #[serde(default)]
+    pub quiet_hours: Vec<runnermesh_protocol::QuietHoursRule>,
 }
 
 impl Default for AutoPolicyConfig {
@@ -243,6 +246,7 @@ impl Default for AutoPolicyConfig {
             high_performance_maps_to: HighPerformanceTarget::Gaming,
             app_rules: Vec::new(),
             pressure_policy: PressurePolicyConfig::default(),
+            quiet_hours: Vec::new(),
         }
     }
 }
@@ -277,6 +281,8 @@ impl AutoPolicyConfig {
         self.battery_policy.validate()?;
         validate_app_rules(&self.app_rules)?;
         self.pressure_policy.validate()?;
+        runnermesh_protocol::validate_quiet_hours_rules(&self.quiet_hours)
+            .map_err(static_reason)?;
         Ok(())
     }
 }
@@ -303,6 +309,12 @@ pub struct AutoPolicyStatus {
     /// Whether Runner CPU/memory attribution was provably complete on the latest sample.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pressure_attributed: Option<bool>,
+    /// Active local quiet-hours / off-peak schedule rule ID when matched (v0.7 additive).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_quiet_hours_rule_id: Option<String>,
+    /// Active local quiet-hours priority weight multiplier in percent (`10..=300`, v0.7 additive).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quiet_hours_weight_multiplier_percent: Option<u16>,
 }
 
 /// One bounded, redacted policy transition entry (never stores window titles,
@@ -353,6 +365,9 @@ pub struct AutoPolicySimulationInput {
     /// Optional draft `AutoPolicyConfig` to preview before saving; uses persisted config if `None`.
     #[serde(default)]
     pub draft_auto_policy: Option<AutoPolicyConfig>,
+    /// Optional wall-clock Unix timestamp (ms) for previewing `quiet_hours` schedule rules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub simulated_unix_ms: Option<u64>,
 }
 
 /// Pure dry-run preview response returned to Desktop / CLI.
@@ -417,7 +432,10 @@ impl IntelligentAutoEngine {
         let evidence_fresh =
             is_evidence_fresh(evidence, auto_cfg.evidence_stale_after_seconds, now_ms);
 
-        let eval = if !auto_cfg.enhanced_enabled {
+        let quiet_hours_match =
+            runnermesh_protocol::evaluate_quiet_hours(&auto_cfg.quiet_hours, wall_unix_ms);
+
+        let mut eval = if !auto_cfg.enhanced_enabled {
             // Legacy Auto Lite path: 100% preserved backward compatibility.
             self.pending_protect_since_ms = None;
             let admission = decide_admission(user_mode, zen, hard_safety, probes);
@@ -445,6 +463,8 @@ impl IntelligentAutoEngine {
                     non_runner_cpu_percent: evidence.pressure.non_runner_cpu_percent,
                     gpu_utilization_percent: evidence.pressure.gpu_utilization_percent,
                     pressure_attributed: Some(evidence.pressure.attributed),
+                    active_quiet_hours_rule_id: None,
+                    quiet_hours_weight_multiplier_percent: None,
                 },
                 admission,
                 resource_target,
@@ -467,6 +487,28 @@ impl IntelligentAutoEngine {
             enhanced.status.pressure_attributed = Some(evidence.pressure.attributed);
             enhanced
         };
+
+        // v0.7 Quiet Hours / Off-Peak schedule evaluation:
+        // Strictly subordinate to HardSafety > Zen > Manual > Auto; never overrides safety or
+        // bypasses Zen/Manual modes. Only adjusts Idle resource profile conservatively when
+        // `prefer_work_profile` is set in Auto mode, and reports schedule multiplier for Mesh ranking.
+        if let Some(qh) = quiet_hours_match {
+            eval.status.active_quiet_hours_rule_id = Some(qh.rule_id);
+            eval.status.quiet_hours_weight_multiplier_percent = Some(qh.weight_multiplier_percent);
+            if qh.prefer_work_profile
+                && hard_safety == HardSafetyState::Clear
+                && zen == ZenOverride::Disabled
+                && user_mode == UserMode::Auto
+                && eval.admission.allow_new_work
+                && eval.resource_target.profile == ResourcePolicyProfileKey::Idle
+            {
+                eval.resource_target = profile_target(
+                    res_cfg,
+                    ResourcePolicyProfileKey::Work,
+                    "resource-quiet-hours-work-profile",
+                );
+            }
+        }
 
         self.record_transition_if_changed(user_mode, &eval, wall_unix_ms);
         eval
@@ -1333,7 +1375,7 @@ pub fn simulate_auto_policy(
         &probes,
         &evidence,
         now_ms,
-        0,
+        input.simulated_unix_ms.unwrap_or(0),
     );
 
     Ok(AutoPolicySimulationResult {
@@ -1543,6 +1585,8 @@ fn make_eval(
             non_runner_cpu_percent: None,
             gpu_utilization_percent: None,
             pressure_attributed: None,
+            active_quiet_hours_rule_id: None,
+            quiet_hours_weight_multiplier_percent: None,
         },
     }
 }
@@ -2025,6 +2069,7 @@ mod tests {
                 recently_resumed: false,
                 evidence_stale: false,
                 draft_auto_policy: None,
+                simulated_unix_ms: None,
             },
         )
         .unwrap();
@@ -2033,6 +2078,89 @@ mod tests {
         assert_eq!(
             sim.active_resource_profile,
             ResourcePolicyProfileKey::Battery
+        );
+    }
+
+    #[test]
+    fn quiet_hours_conservatively_applies_work_profile_without_overriding_zen_or_hard_safety() {
+        let mut cfg = enhanced_cfg();
+        cfg.quiet_hours.push(runnermesh_protocol::QuietHoursRule {
+            id: "workday-quiet".to_owned(),
+            enabled: true,
+            days_of_week: vec![1, 2, 3, 4, 5],
+            start_hhmm: "09:00".to_owned(),
+            end_hhmm: "18:00".to_owned(),
+            utc: true,
+            local_utc_offset_minutes: 0,
+            weight_multiplier_percent: 40,
+            prefer_work_profile: true,
+        });
+        assert!(cfg.validate().is_ok());
+
+        let res_cfg = ResourcePolicyConfig::default();
+        // Monday 11:00 UTC -> inside workday-quiet.
+        let mon_1100_utc_ms = (4 * 86_400 + 11 * 3_600) * 1_000;
+        let sim_idle = simulate_auto_policy(
+            &cfg,
+            &res_cfg,
+            &AutoPolicySimulationInput {
+                user_mode: UserMode::Auto,
+                zen: ZenOverride::Disabled,
+                hard_safety: HardSafetyState::Clear,
+                idle_seconds: Some(600),
+                foreground_executable: None,
+                running_executables: Vec::new(),
+                steam_app_active: Some(false),
+                power_source: PowerSourceState::Ac,
+                battery_percent: Some(100),
+                session_state: WorkstationSessionState::Unlocked,
+                recently_resumed: false,
+                evidence_stale: false,
+                draft_auto_policy: None,
+                simulated_unix_ms: Some(mon_1100_utc_ms),
+            },
+        )
+        .unwrap();
+        assert!(sim_idle.admission.allow_new_work);
+        assert_eq!(
+            sim_idle.active_resource_profile,
+            ResourcePolicyProfileKey::Work
+        );
+        assert_eq!(
+            sim_idle.status.active_quiet_hours_rule_id.as_deref(),
+            Some("workday-quiet")
+        );
+        assert_eq!(
+            sim_idle.status.quiet_hours_weight_multiplier_percent,
+            Some(40)
+        );
+
+        // Zen override MUST still dominate over quiet hours.
+        let sim_zen = simulate_auto_policy(
+            &cfg,
+            &res_cfg,
+            &AutoPolicySimulationInput {
+                user_mode: UserMode::Auto,
+                zen: ZenOverride::Enabled,
+                hard_safety: HardSafetyState::Clear,
+                idle_seconds: Some(600),
+                foreground_executable: None,
+                running_executables: Vec::new(),
+                steam_app_active: Some(false),
+                power_source: PowerSourceState::Ac,
+                battery_percent: Some(100),
+                session_state: WorkstationSessionState::Unlocked,
+                recently_resumed: false,
+                evidence_stale: false,
+                draft_auto_policy: None,
+                simulated_unix_ms: Some(mon_1100_utc_ms),
+            },
+        )
+        .unwrap();
+        assert!(!sim_zen.admission.allow_new_work);
+        assert_eq!(
+            sim_zen.active_resource_profile,
+            ResourcePolicyProfileKey::Zen
         );
     }
 }

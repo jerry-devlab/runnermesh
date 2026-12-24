@@ -6,6 +6,7 @@ import {
   resolveUiLocale,
   validateAppRule,
   validateAutoPolicy,
+  validateQuietHoursRule,
 } from './autoPolicy'
 import type { AutoPolicyConfig } from './bridge'
 
@@ -116,5 +117,48 @@ assert(explainAutoReason('future-unknown-code', 'en') === 'future-unknown-code',
 
 const sim = defaultSimulationInput()
 assert(sim.user_mode === 'auto' && sim.hard_safety === 'CLEAR' && sim.power_source === 'AC', 'default sim input is sane')
+
+assert(
+  validateQuietHoursRule({
+    id: 'night-boost',
+    enabled: true,
+    days_of_week: [1, 2, 3, 4, 5],
+    start_hhmm: '22:00',
+    end_hhmm: '07:00',
+    utc: true,
+    local_utc_offset_minutes: 0,
+    weight_multiplier_percent: 150,
+    prefer_work_profile: false,
+  }, 'en') === null,
+  'valid overnight quiet hours rule must pass',
+)
+assert(
+  validateQuietHoursRule({
+    id: 'same-time',
+    enabled: true,
+    days_of_week: [],
+    start_hhmm: '09:00',
+    end_hhmm: '09:00',
+    utc: true,
+    local_utc_offset_minutes: 0,
+    weight_multiplier_percent: 50,
+    prefer_work_profile: true,
+  }, 'en') !== null,
+  'identical start/end time must be rejected',
+)
+assert(
+  validateQuietHoursRule({
+    id: 'bad-weight',
+    enabled: true,
+    days_of_week: [],
+    start_hhmm: '09:00',
+    end_hhmm: '18:00',
+    utc: true,
+    local_utc_offset_minutes: 0,
+    weight_multiplier_percent: 500,
+    prefer_work_profile: false,
+  }, 'en') !== null,
+  'weight multiplier > 300% must be rejected',
+)
 
 console.log('autoPolicy helper tests passed')

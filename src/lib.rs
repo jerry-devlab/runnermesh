@@ -66,6 +66,7 @@ mod tray;
 #[cfg(unix)]
 pub mod unix_tls;
 mod update;
+pub mod update_check;
 #[cfg(windows)]
 mod windows_github;
 #[cfg(windows)]
@@ -366,6 +367,12 @@ pub use tray::{
 pub use update::{
     payload_sha256, HealthObservation, ReconcileReceipt, SafePointObservation, UpdateCoordinator,
     UpdateError, UpdateOutcome, UpdatePhase, UpdateReceipt, UpdateRequest, UpdateTransaction,
+};
+pub use update_check::{
+    check_release_channel, check_release_channel_for, compare_semver_versions,
+    evaluate_release_manifest_bytes, is_valid_sha256_hex, ReleaseCatalog, ReleaseCatalogArtifact,
+    UpdateCheckConfig, UpdateCheckResult, UpdateCheckStatus, MAX_UPDATE_MANIFEST_BYTES,
+    RELEASE_CATALOG_SCHEMA_VERSION,
 };
 #[cfg(windows)]
 pub use windows_github::{

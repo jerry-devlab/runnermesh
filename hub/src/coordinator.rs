@@ -13,9 +13,19 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use runnermesh_protocol::{
-    CoordinationActionPlan, CoordinationEvaluationSummary, CoordinationNodeSkip,
-    CoordinationPolicy, MeshHealthState, MeshNodeView, MeshPresenceState, MeshRunnerReachability,
+    evaluate_quiet_hours, CoordinationActionPlan, CoordinationEvaluationSummary,
+    CoordinationNodeSkip, CoordinationPolicy, DemandSignalRecord, MeshHealthState, MeshNodeView,
+    MeshPresenceState, MeshRunnerReachability, MAX_DEMAND_QUEUED_JOBS, MAX_NODE_PRIORITY_WEIGHT,
+    MIN_NODE_PRIORITY_WEIGHT,
 };
+
+/// Pure demand-elasticity inputs loaded by the Hub store from SQLite.
+#[derive(Clone, Debug, Default)]
+pub struct DemandElasticityInput {
+    pub active_signals: Vec<DemandSignalRecord>,
+    pub previous_effective_target: Option<u32>,
+    pub last_target_change_unix_ms: Option<u64>,
+}
 
 #[derive(Clone, Debug)]
 struct CandidateNode {
@@ -64,8 +74,8 @@ fn is_parent_host_idle(parent: &MeshNodeView) -> bool {
     !on_low_battery && snap.policy.allow_new_work
 }
 
-/// Evaluates current fleet supply against `policy` and produces bounded, deterministic
-/// `CoordinationActionPlan` hints without mutating any state.
+/// Evaluates current fleet supply against `policy` (without external demand signals) and produces
+/// bounded, deterministic `CoordinationActionPlan` hints without mutating any state.
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_fleet_coordination(
     now_unix_ms: u64,
@@ -77,6 +87,33 @@ pub fn evaluate_fleet_coordination(
     in_flight_coord_hints: &BTreeMap<String, bool>,
     commands_emitted_last_hour: u32,
 ) -> CoordinationEvaluationSummary {
+    evaluate_fleet_coordination_with_demand(
+        now_unix_ms,
+        policy,
+        dry_run,
+        nodes,
+        last_coord_command_ms_by_node,
+        in_flight_coord_nodes,
+        in_flight_coord_hints,
+        commands_emitted_last_hour,
+        &DemandElasticityInput::default(),
+    )
+}
+
+/// Evaluates current fleet supply against `policy` and bounded `DemandElasticityInput`, producing
+/// deterministic `CoordinationActionPlan` hints without mutating any state.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_fleet_coordination_with_demand(
+    now_unix_ms: u64,
+    policy: &CoordinationPolicy,
+    dry_run: bool,
+    nodes: &[MeshNodeView],
+    last_coord_command_ms_by_node: &BTreeMap<String, u64>,
+    in_flight_coord_nodes: &BTreeSet<String>,
+    in_flight_coord_hints: &BTreeMap<String, bool>,
+    commands_emitted_last_hour: u32,
+    demand: &DemandElasticityInput,
+) -> CoordinationEvaluationSummary {
     let mut skipped_nodes = Vec::new();
     let mut candidates = Vec::new();
     let mut total_admitted_idle: usize = 0;
@@ -86,6 +123,64 @@ pub fn evaluate_fleet_coordination(
     let mut admitted_idle_physical_hosts: BTreeSet<String> = BTreeSet::new();
     let nodes_by_id: BTreeMap<&str, &MeshNodeView> =
         nodes.iter().map(|n| (n.node_id.as_str(), n)).collect();
+    let active_quiet_hours = evaluate_quiet_hours(&policy.quiet_hours, now_unix_ms);
+
+    let mut active_demand_signals = 0usize;
+    let mut effective_queued_jobs = 0u32;
+    for sig in &demand.active_signals {
+        if sig.expires_at_unix_ms <= now_unix_ms {
+            continue;
+        }
+        let signal_matches_policy = policy.required_capability_tags.is_empty()
+            || sig.capability_tags.is_empty()
+            || policy
+                .required_capability_tags
+                .iter()
+                .all(|req| sig.capability_tags.iter().any(|t| t == req));
+        if signal_matches_policy {
+            active_demand_signals += 1;
+            effective_queued_jobs = effective_queued_jobs
+                .saturating_add(sig.queued_jobs)
+                .min(MAX_DEMAND_QUEUED_JOBS);
+        }
+    }
+
+    let effective_target_warm = if !policy.demand_elasticity_enabled {
+        policy.target_warm_admitted_runners
+    } else {
+        let min_w = policy.min_warm_admitted_runners;
+        let max_w = policy.max_warm_admitted_runners.max(min_w);
+        let raw_desired = min_w
+            .saturating_add(effective_queued_jobs)
+            .clamp(min_w, max_w);
+        let prev = demand
+            .previous_effective_target
+            .unwrap_or(min_w)
+            .clamp(min_w, max_w);
+        if raw_desired > prev {
+            let up_ms = policy.demand_scale_up_cooldown_secs.saturating_mul(1_000);
+            if demand
+                .last_target_change_unix_ms
+                .is_some_and(|ts| now_unix_ms.saturating_sub(ts) < up_ms)
+            {
+                prev
+            } else {
+                raw_desired
+            }
+        } else if raw_desired < prev {
+            let down_ms = policy.demand_scale_down_cooldown_secs.saturating_mul(1_000);
+            if demand
+                .last_target_change_unix_ms
+                .is_some_and(|ts| now_unix_ms.saturating_sub(ts) < down_ms)
+            {
+                prev
+            } else {
+                raw_desired
+            }
+        } else {
+            raw_desired
+        }
+    };
 
     for node in nodes {
         if node.revoked {
@@ -323,11 +418,25 @@ pub fn evaluate_fleet_coordination(
             .map(|p| 100u8.saturating_sub(p))
             .unwrap_or(50);
 
+        let is_dedicated_linux_server = snap.host.environment.as_deref() == Some("linux-server");
+        let effective_priority_weight = match (&active_quiet_hours, is_dedicated_linux_server) {
+            (Some(qh), false) if qh.weight_multiplier_percent != 100 => {
+                let scaled = (u32::from(supply.priority_weight)
+                    * u32::from(qh.weight_multiplier_percent))
+                    / 100;
+                scaled.clamp(
+                    u32::from(MIN_NODE_PRIORITY_WEIGHT),
+                    u32::from(MAX_NODE_PRIORITY_WEIGHT),
+                ) as u16
+            }
+            _ => supply.priority_weight,
+        };
+
         candidates.push(CandidateNode {
             node_id: node.node_id.clone(),
             physical_host_key,
             parent_host_not_idle,
-            priority_weight: supply.priority_weight,
+            priority_weight: effective_priority_weight,
             on_ac_power,
             cpu_headroom,
             policy_revision: snap.policy.policy_revision,
@@ -346,8 +455,7 @@ pub fn evaluate_fleet_coordination(
     let effective_admitted_idle = total_admitted_idle
         .saturating_add(in_flight_fills)
         .saturating_sub(in_flight_trims);
-    let warm_gap =
-        i64::from(policy.target_warm_admitted_runners) - (effective_admitted_idle as i64);
+    let warm_gap = i64::from(effective_target_warm) - (effective_admitted_idle as i64);
     let remaining_budget = policy
         .max_commands_per_hour
         .saturating_sub(commands_emitted_last_hour);
@@ -359,7 +467,7 @@ pub fn evaluate_fleet_coordination(
             evaluated_at_unix_ms: now_unix_ms,
             policy_enabled: policy.enabled,
             dry_run,
-            target_warm_admitted_runners: policy.target_warm_admitted_runners,
+            target_warm_admitted_runners: effective_target_warm,
             eligible_nodes,
             admitted_idle_runners: total_admitted_idle,
             busy_runners: total_busy,
@@ -369,6 +477,9 @@ pub fn evaluate_fleet_coordination(
             summary_reason: "coordination-policy-disabled".to_owned(),
             planned_actions,
             skipped_nodes,
+            effective_queued_jobs,
+            active_demand_signals,
+            active_quiet_hours_rule_id: active_quiet_hours.map(|q| q.rule_id),
         };
     }
 
@@ -539,7 +650,7 @@ pub fn evaluate_fleet_coordination(
         evaluated_at_unix_ms: now_unix_ms,
         policy_enabled: policy.enabled,
         dry_run,
-        target_warm_admitted_runners: policy.target_warm_admitted_runners,
+        target_warm_admitted_runners: effective_target_warm,
         eligible_nodes,
         admitted_idle_runners: total_admitted_idle,
         busy_runners: total_busy,
@@ -549,6 +660,9 @@ pub fn evaluate_fleet_coordination(
         summary_reason,
         planned_actions,
         skipped_nodes,
+        effective_queued_jobs,
+        active_demand_signals,
+        active_quiet_hours_rule_id: active_quiet_hours.map(|q| q.rule_id),
     }
 }
 
@@ -1174,5 +1288,220 @@ mod tests {
                 && !a.admit_preferred
                 && a.reason_code == "parent-host-not-idle"
         }));
+    }
+
+    #[test]
+    fn demand_elasticity_surge_cooldown_and_expiry_preserve_busy_workers() {
+        let policy = CoordinationPolicy {
+            enabled: true,
+            demand_elasticity_enabled: true,
+            min_warm_admitted_runners: 1,
+            max_warm_admitted_runners: 3,
+            demand_scale_up_cooldown_secs: 30,
+            demand_scale_down_cooldown_secs: 180,
+            ..CoordinationPolicy::default()
+        };
+        let nodes = vec![
+            build_node(NodeFixture {
+                id: "node-server-0001",
+                weight: 200,
+                admitted_idle: true,
+                paused_by_coord: false,
+                ..Default::default()
+            }),
+            build_node(NodeFixture {
+                id: "node-standby-0002",
+                weight: 150,
+                admitted_idle: false,
+                paused_by_coord: true,
+                ..Default::default()
+            }),
+            build_node(NodeFixture {
+                id: "node-standby-0003",
+                weight: 120,
+                admitted_idle: false,
+                paused_by_coord: true,
+                ..Default::default()
+            }),
+            build_node(NodeFixture {
+                id: "node-busy-0004",
+                weight: 50,
+                admitted_idle: false,
+                busy: true,
+                ..Default::default()
+            }),
+        ];
+
+        let t0: u64 = 1_780_000_000_000;
+        let surge_input = DemandElasticityInput {
+            active_signals: vec![DemandSignalRecord {
+                source_id: "webhook-ci-01".to_owned(),
+                queued_jobs: 5,
+                capability_tags: Vec::new(),
+                received_at_unix_ms: t0,
+                expires_at_unix_ms: t0 + 60_000,
+                submitted_by_token_id: "tok-mgr".to_owned(),
+            }],
+            previous_effective_target: Some(1),
+            last_target_change_unix_ms: Some(t0 - 60_000),
+        };
+        let surge = evaluate_fleet_coordination_with_demand(
+            t0,
+            &policy,
+            false,
+            &nodes,
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            0,
+            &surge_input,
+        );
+        assert_eq!(surge.target_warm_admitted_runners, 3);
+        assert_eq!(surge.effective_queued_jobs, 5);
+        assert_eq!(surge.active_demand_signals, 1);
+        assert_eq!(surge.planned_actions.len(), 2);
+        assert!(surge.planned_actions.iter().all(|a| a.admit_preferred));
+
+        let during_cooldown = DemandElasticityInput {
+            active_signals: vec![DemandSignalRecord {
+                source_id: "webhook-ci-01".to_owned(),
+                queued_jobs: 5,
+                capability_tags: Vec::new(),
+                received_at_unix_ms: t0,
+                expires_at_unix_ms: t0 + 5_000,
+                submitted_by_token_id: "tok-mgr".to_owned(),
+            }],
+            previous_effective_target: Some(3),
+            last_target_change_unix_ms: Some(t0),
+        };
+        let damped = evaluate_fleet_coordination_with_demand(
+            t0 + 10_000,
+            &policy,
+            false,
+            &nodes,
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            0,
+            &during_cooldown,
+        );
+        assert_eq!(damped.active_demand_signals, 0);
+        assert_eq!(damped.effective_queued_jobs, 0);
+        assert_eq!(
+            damped.target_warm_admitted_runners, 3,
+            "scale-down cooldown must damp premature flapping"
+        );
+
+        let active_nodes = vec![
+            build_node(NodeFixture {
+                id: "node-server-0001",
+                weight: 200,
+                admitted_idle: true,
+                ..Default::default()
+            }),
+            build_node(NodeFixture {
+                id: "node-standby-0002",
+                weight: 150,
+                admitted_idle: true,
+                ..Default::default()
+            }),
+            build_node(NodeFixture {
+                id: "node-busy-0004",
+                weight: 50,
+                admitted_idle: false,
+                busy: true,
+                ..Default::default()
+            }),
+        ];
+        let cooled = evaluate_fleet_coordination_with_demand(
+            t0 + 200_000,
+            &policy,
+            false,
+            &active_nodes,
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            0,
+            &during_cooldown,
+        );
+        assert_eq!(cooled.target_warm_admitted_runners, 1);
+        assert_eq!(cooled.planned_actions.len(), 1);
+        assert_eq!(
+            cooled.planned_actions[0].target_node_id,
+            "node-standby-0002"
+        );
+        assert!(!cooled.planned_actions[0].admit_preferred);
+        assert!(
+            !cooled
+                .planned_actions
+                .iter()
+                .any(|a| a.target_node_id == "node-busy-0004"),
+            "busy workers must never be trimmed"
+        );
+    }
+
+    #[test]
+    fn hub_quiet_hours_reweights_workstations_without_penalizing_linux_servers() {
+        let mon_1000_utc_ms = (4 * 86_400 + 10 * 3_600) * 1_000;
+        let policy = CoordinationPolicy {
+            enabled: true,
+            target_warm_admitted_runners: 1,
+            quiet_hours: vec![runnermesh_protocol::QuietHoursRule {
+                id: "daytime-workstations-quiet".to_owned(),
+                enabled: true,
+                days_of_week: vec![1, 2, 3, 4, 5],
+                start_hhmm: "09:00".to_owned(),
+                end_hhmm: "18:00".to_owned(),
+                utc: true,
+                local_utc_offset_minutes: 0,
+                weight_multiplier_percent: 30,
+                prefer_work_profile: false,
+            }],
+            ..CoordinationPolicy::default()
+        };
+
+        let mut server = build_node(NodeFixture {
+            id: "node-linux-srv-0001",
+            weight: 100,
+            admitted_idle: false,
+            paused_by_coord: true,
+            ..Default::default()
+        });
+        server.latest_snapshot.as_mut().unwrap().host.environment = Some("linux-server".to_owned());
+
+        let mut workstation = build_node(NodeFixture {
+            id: "node-workstation-0002",
+            weight: 200,
+            admitted_idle: false,
+            paused_by_coord: true,
+            ..Default::default()
+        });
+        workstation
+            .latest_snapshot
+            .as_mut()
+            .unwrap()
+            .host
+            .environment = Some("windows-workstation".to_owned());
+
+        let summary = evaluate_fleet_coordination_with_demand(
+            mon_1000_utc_ms,
+            &policy,
+            false,
+            &[server, workstation],
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            0,
+            &DemandElasticityInput::default(),
+        );
+        assert_eq!(
+            summary.active_quiet_hours_rule_id.as_deref(),
+            Some("daytime-workstations-quiet")
+        );
+        assert_eq!(summary.planned_actions.len(), 1);
+        assert_eq!(
+            summary.planned_actions[0].target_node_id,
+            "node-linux-srv-0001"
+        );
     }
 }

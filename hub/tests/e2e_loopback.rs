@@ -635,7 +635,7 @@ fn sqlite_v1_to_v2_migration_preserves_existing_viewer_credentials_and_enables_m
     let store = HubStore::open(&dir, HubPolicyBounds::default()).unwrap();
     let doc = store.doctor().unwrap();
     assert!(doc.ok);
-    assert_eq!(doc.schema_version, 3);
+    assert_eq!(doc.schema_version, 4);
 
     // Existing v1 viewer token STILL authenticates!
     let p = store
@@ -865,6 +865,263 @@ async fn v05_coordination_dry_run_reconcile_and_v2_to_v3_migration() {
     let again_resp: runnermesh_protocol::EvaluateCoordinationResponse =
         serde_json::from_str(&body_again).unwrap();
     assert!(again_resp.emitted_command_ids.is_empty());
+
+    srv.abort();
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v07_demand_signal_elasticity_and_authenticated_redacted_metrics() {
+    let dir = temp_dir("v07-demand-metrics");
+    let store = Arc::new(HubStore::open(&dir, HubPolicyBounds::default()).unwrap());
+    let t0: u64 = 1_785_000_000_000;
+    let clock = Arc::new(AtomicU64::new(t0));
+    let clock_fn = {
+        let c = Arc::clone(&clock);
+        Arc::new(move || c.load(Ordering::SeqCst))
+    };
+
+    let viewer = store
+        .provision_viewer("v07-metrics-viewer", Some(3600), t0)
+        .unwrap();
+    let manager = store
+        .provision_manager("v07-demand-mgr", Some(3600), t0)
+        .unwrap();
+
+    // Register 2 nodes: 1 admitted linux-server, 1 standby paused workstation.
+    let b1 = store
+        .provision_node_bootstrap(
+            "node-v07-srv-0001",
+            Some("private-alias-never-in-metrics".to_owned()),
+            600,
+            t0,
+        )
+        .unwrap();
+    let r1 = store
+        .register_node(
+            &b1.bootstrap_token,
+            &NodeRegisterRequest {
+                schema_version: MESH_PROTOCOL_SCHEMA_VERSION,
+                node_id: "node-v07-srv-0001".to_owned(),
+                display_alias: Some("private-alias-never-in-metrics".to_owned()),
+                agent_version: "0.7.0-rc.1".to_owned(),
+            },
+            t0,
+        )
+        .unwrap();
+    let b2 = store
+        .provision_node_bootstrap("node-v07-ws-0002", Some("ws-standby".to_owned()), 600, t0)
+        .unwrap();
+    let r2 = store
+        .register_node(
+            &b2.bootstrap_token,
+            &NodeRegisterRequest {
+                schema_version: MESH_PROTOCOL_SCHEMA_VERSION,
+                node_id: "node-v07-ws-0002".to_owned(),
+                display_alias: Some("ws-standby".to_owned()),
+                agent_version: "0.7.0-rc.1".to_owned(),
+            },
+            t0,
+        )
+        .unwrap();
+
+    let state = HubAppState::with_clock(Arc::clone(&store), clock_fn);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, build_router(state)).await;
+    });
+
+    // Publish snapshots: srv admitted idle, ws paused by coordination.
+    let mut s1 = build_snap("node-v07-srv-0001", 1, 1, t0, true, "scope-v07", 101);
+    s1.host.environment = Some("linux-server".to_owned());
+    s1.policy.remote_control_enabled = true;
+    s1.supply_profile = Some(runnermesh_protocol::MeshNodeSupplyProfile {
+        coordination_enabled: true,
+        max_admitted_runners: 1,
+        battery_contribution_allowed: false,
+        priority_weight: 200,
+        capability_tags: vec!["linux-x64".to_owned()],
+        active_coordination_lease: None,
+    });
+    let (st, _) = http_call(
+        addr,
+        "POST",
+        "/api/v1/nodes/node-v07-srv-0001/snapshot",
+        Some(&r1.node_token),
+        Some(&serde_json::to_string(&s1).unwrap()),
+    );
+    assert_eq!(st, 200);
+
+    let mut s2 = build_snap("node-v07-ws-0002", 1, 1, t0, false, "scope-v07", 102);
+    s2.host.environment = Some("windows-workstation".to_owned());
+    s2.activity.effective_activity = "IDLE".to_owned();
+    s2.policy.remote_control_enabled = true;
+    s2.policy.allow_new_work = false;
+    s2.policy.reason_code = "coordination-surplus-paused".to_owned();
+    s2.supply_profile = Some(runnermesh_protocol::MeshNodeSupplyProfile {
+        coordination_enabled: true,
+        max_admitted_runners: 1,
+        battery_contribution_allowed: false,
+        priority_weight: 100,
+        capability_tags: vec!["linux-x64".to_owned()],
+        active_coordination_lease: Some(runnermesh_protocol::MeshCoordinationLeaseView {
+            admit_preferred: false,
+            remaining_secs: 180,
+            reason_code: "coord-trim-surplus-warm".to_owned(),
+        }),
+    });
+    let (st, _) = http_call(
+        addr,
+        "POST",
+        "/api/v1/nodes/node-v07-ws-0002/snapshot",
+        Some(&r2.node_token),
+        Some(&serde_json::to_string(&s2).unwrap()),
+    );
+    assert_eq!(st, 200);
+
+    // 1. /api/v1/metrics MUST reject unauthenticated (401) and node-write (403).
+    let (st_noauth, _) = http_call(addr, "GET", "/api/v1/metrics", None, None);
+    assert_eq!(st_noauth, 401);
+    let (st_node, _) = http_call(addr, "GET", "/api/v1/metrics", Some(&r1.node_token), None);
+    assert_eq!(st_node, 403);
+
+    // 2. Enable demand elasticity (min=1, max=2, scale_down=60s).
+    let put_req = runnermesh_protocol::UpdateCoordinationPolicyRequest {
+        schema_version: MESH_PROTOCOL_SCHEMA_VERSION,
+        policy: runnermesh_protocol::CoordinationPolicy {
+            enabled: true,
+            target_warm_admitted_runners: 1,
+            demand_elasticity_enabled: true,
+            min_warm_admitted_runners: 1,
+            max_warm_admitted_runners: 2,
+            demand_scale_up_cooldown_secs: 0,
+            demand_scale_down_cooldown_secs: 60,
+            ..runnermesh_protocol::CoordinationPolicy::default()
+        },
+    };
+    let (st_put, _) = http_call(
+        addr,
+        "PUT",
+        "/api/v1/coordination/policy",
+        Some(&manager.manager_token),
+        Some(&serde_json::to_string(&put_req).unwrap()),
+    );
+    assert_eq!(st_put, 200);
+
+    // Viewer CANNOT submit demand signals (403); manager CAN (200).
+    let sig_req = runnermesh_protocol::DemandSignalRequest {
+        schema_version: MESH_PROTOCOL_SCHEMA_VERSION,
+        queued_jobs: 2,
+        capability_tags: vec!["linux-x64".to_owned()],
+        ttl_secs: 30,
+        source_id: "queue-probe-01".to_owned(),
+    };
+    let (st_v_sig, _) = http_call(
+        addr,
+        "POST",
+        "/api/v1/coordination/demand-signal",
+        Some(&viewer.viewer_token),
+        Some(&serde_json::to_string(&sig_req).unwrap()),
+    );
+    assert_eq!(st_v_sig, 403);
+
+    let (st_m_sig, body_sig) = http_call(
+        addr,
+        "POST",
+        "/api/v1/coordination/demand-signal",
+        Some(&manager.manager_token),
+        Some(&serde_json::to_string(&sig_req).unwrap()),
+    );
+    assert_eq!(st_m_sig, 200, "{body_sig}");
+    let sig_resp: runnermesh_protocol::DemandSignalResponse =
+        serde_json::from_str(&body_sig).unwrap();
+    assert_eq!(sig_resp.active_signals, 1);
+    assert_eq!(sig_resp.effective_queued_jobs, 2);
+
+    // Evaluate live -> target clamps to 2 and emits wake-up hint for standby node-v07-ws-0002.
+    let eval_req = runnermesh_protocol::EvaluateCoordinationRequest {
+        schema_version: MESH_PROTOCOL_SCHEMA_VERSION,
+        dry_run: false,
+    };
+    let (st_ev, body_ev) = http_call(
+        addr,
+        "POST",
+        "/api/v1/coordination/evaluate",
+        Some(&manager.manager_token),
+        Some(&serde_json::to_string(&eval_req).unwrap()),
+    );
+    assert_eq!(st_ev, 200, "{body_ev}");
+    let ev_resp: runnermesh_protocol::EvaluateCoordinationResponse =
+        serde_json::from_str(&body_ev).unwrap();
+    assert_eq!(ev_resp.evaluation.target_warm_admitted_runners, 2);
+    assert_eq!(ev_resp.emitted_command_ids.len(), 1);
+    assert_eq!(
+        ev_resp.evaluation.planned_actions[0].target_node_id,
+        "node-v07-ws-0002"
+    );
+    assert!(ev_resp.evaluation.planned_actions[0].admit_preferred);
+
+    // Advance clock 10s (uptime=10s) and scrape /api/v1/metrics with viewer token.
+    clock.store(t0 + 10_000, Ordering::SeqCst);
+    let (st_m, body_m) = http_call(
+        addr,
+        "GET",
+        "/api/v1/metrics",
+        Some(&viewer.viewer_token),
+        None,
+    );
+    assert_eq!(st_m, 200, "{body_m}");
+    assert!(body_m.contains(
+        "runnermesh_hub_nodes_total{presence=\"online\",environment=\"linux-server\"} 1"
+    ));
+    assert!(body_m.contains(
+        "runnermesh_hub_nodes_total{presence=\"online\",environment=\"windows-workstation\"} 1"
+    ));
+    assert!(body_m.contains("runnermesh_hub_runners_total{state=\"admitted_idle\"} 1"));
+    assert!(body_m.contains("runnermesh_hub_coordination_warm_gap "));
+    assert!(body_m.contains("runnermesh_hub_coordination_commands_emitted_total 1"));
+    assert!(body_m.contains("runnermesh_hub_coordination_rate_limited_total 0"));
+    assert!(body_m.contains("runnermesh_hub_sqlite_schema_version 4"));
+    assert!(body_m.contains("runnermesh_hub_db_history_rows 2"));
+    assert!(body_m.contains("runnermesh_hub_uptime_seconds 10"));
+
+    // Strict zero-PII & zero-secret assertion on /api/v1/metrics output.
+    for forbidden in [
+        "node-v07-srv-0001",
+        "node-v07-ws-0002",
+        "private-alias-never-in-metrics",
+        "ws-standby",
+        "rmv_",
+        "rmm_",
+        "rmn_",
+        "rmb_",
+        "scope-v07",
+        "101",
+        "102",
+    ] {
+        assert!(
+            !body_m.contains(forbidden),
+            "redacted /api/v1/metrics must NEVER contain `{forbidden}`: {body_m}"
+        );
+    }
+
+    // Advance clock 95s (> 30s signal TTL and > 60s scale-down cooldown): target drops back to 1.
+    clock.store(t0 + 95_000, Ordering::SeqCst);
+    let (st_st, body_st) = http_call(
+        addr,
+        "GET",
+        "/api/v1/coordination/status",
+        Some(&viewer.viewer_token),
+        None,
+    );
+    assert_eq!(st_st, 200, "{body_st}");
+    let status_resp: runnermesh_protocol::CoordinationStatusResponse =
+        serde_json::from_str(&body_st).unwrap();
+    assert_eq!(status_resp.evaluation.active_demand_signals, 0);
+    assert_eq!(status_resp.evaluation.effective_queued_jobs, 0);
+    assert_eq!(status_resp.evaluation.target_warm_admitted_runners, 1);
 
     srv.abort();
     drop(store);

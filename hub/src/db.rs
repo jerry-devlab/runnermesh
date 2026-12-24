@@ -12,14 +12,15 @@ use std::{
 use runnermesh_protocol::{
     compute_presence, history_point_from_snapshot, summarize_fleet, validate_command_id,
     validate_display_alias, validate_node_id, CommandReceiptRequest, CoordinationDecisionRecord,
-    CoordinationPolicy, CoordinationStatusResponse, CreateRemoteCommandRequest,
-    EvaluateCoordinationResponse, MeshCommandStatus, MeshHistoryPoint, MeshNodeHistoryResponse,
-    MeshNodeSnapshotUpload, MeshNodeView, MeshNodesListResponse, MeshRemoteCommandKind,
-    MeshRemoteCommandRecord, NodeCommandsListResponse, NodeRegisterRequest, NodeRegisterResponse,
-    PendingCommandsResponse, SnapshotAcceptedResponse, DEFAULT_HEARTBEAT_INTERVAL_SECS,
-    DEFAULT_HISTORY_RETENTION_HOURS, DEFAULT_HISTORY_SAMPLE_INTERVAL_SECS,
-    DEFAULT_MAX_HISTORY_PER_NODE, DEFAULT_OFFLINE_AFTER_SECS, DEFAULT_STALE_AFTER_SECS,
-    MAX_COMMANDS_HISTORY_LIMIT, MAX_COORDINATION_DECISIONS_LIMIT, MAX_HISTORY_LIMIT,
+    CoordinationPolicy, CoordinationStatusResponse, CreateRemoteCommandRequest, DemandSignalRecord,
+    DemandSignalRequest, DemandSignalResponse, EvaluateCoordinationResponse, MeshCommandStatus,
+    MeshHistoryPoint, MeshNodeHistoryResponse, MeshNodeSnapshotUpload, MeshNodeView,
+    MeshNodesListResponse, MeshRemoteCommandKind, MeshRemoteCommandRecord,
+    NodeCommandsListResponse, NodeRegisterRequest, NodeRegisterResponse, PendingCommandsResponse,
+    SnapshotAcceptedResponse, DEFAULT_HEARTBEAT_INTERVAL_SECS, DEFAULT_HISTORY_RETENTION_HOURS,
+    DEFAULT_HISTORY_SAMPLE_INTERVAL_SECS, DEFAULT_MAX_HISTORY_PER_NODE, DEFAULT_OFFLINE_AFTER_SECS,
+    DEFAULT_STALE_AFTER_SECS, MAX_ACTIVE_DEMAND_SIGNALS, MAX_COMMANDS_HISTORY_LIMIT,
+    MAX_COORDINATION_DECISIONS_LIMIT, MAX_DEMAND_QUEUED_JOBS, MAX_HISTORY_LIMIT,
     MAX_NODES_PAGE_LIMIT, MAX_PENDING_COMMANDS_PER_NODE, MESH_PROTOCOL_SCHEMA_VERSION,
 };
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
@@ -27,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
-pub const HUB_DB_SCHEMA_VERSION: u32 = 3;
+pub const HUB_DB_SCHEMA_VERSION: u32 = 4;
 pub const DEFAULT_MAX_NODES: usize = 128;
 pub const MAX_COMMANDS_RETAINED_PER_NODE: usize = 500;
 pub const MAX_COORDINATION_DECISIONS_RETAINED: usize = 500;
@@ -261,6 +262,40 @@ pub struct HubBackupReceipt {
     pub registered_nodes: usize,
     pub active_credentials: usize,
     pub history_rows: usize,
+}
+
+/// Strictly sanitized operational counters/gauges for authenticated `GET /api/v1/metrics`.
+/// Contains ZERO hostnames, node IDs, aliases, paths, repo scopes, tokens, or runner IDs.
+#[derive(Clone, Debug, Default)]
+pub struct HubMetricsSnapshot {
+    pub nodes_by_presence_env: BTreeMap<(&'static str, &'static str), usize>,
+    pub runners_admitted_idle: usize,
+    pub runners_busy: usize,
+    pub runners_unknown: usize,
+    pub coordination_warm_gap: i64,
+    pub coordination_commands_emitted_total: u64,
+    pub coordination_rate_limited_total: u64,
+    pub sqlite_schema_version: u32,
+    pub db_history_rows: u64,
+}
+
+fn sanitize_environment_label(raw: Option<&str>) -> &'static str {
+    match raw {
+        Some("windows-workstation") => "windows-workstation",
+        Some("linux-server") => "linux-server",
+        Some("linux-wsl2") => "linux-wsl2",
+        Some("linux-workstation") => "linux-workstation",
+        _ => "unknown",
+    }
+}
+
+fn presence_label(p: runnermesh_protocol::MeshPresenceState) -> &'static str {
+    match p {
+        runnermesh_protocol::MeshPresenceState::Online => "online",
+        runnermesh_protocol::MeshPresenceState::Stale => "stale",
+        runnermesh_protocol::MeshPresenceState::Offline => "offline",
+        runnermesh_protocol::MeshPresenceState::Unknown => "unknown",
+    }
 }
 
 /// Typed storage/authorization errors mapped cleanly to HTTP status codes.
@@ -1896,9 +1931,9 @@ impl HubStore {
         let bounded = limit.clamp(1, MAX_COORDINATION_DECISIONS_LIMIT);
         let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
         let policy = load_coordination_policy(&conn)?;
-        let (nodes, last_switch, inflight, inflight_hints, hourly_count) =
+        let (nodes, last_switch, inflight, inflight_hints, hourly_count, demand_input) =
             load_coordination_inputs(&conn, &self.bounds, now_ms)?;
-        let evaluation = crate::coordinator::evaluate_fleet_coordination(
+        let evaluation = crate::coordinator::evaluate_fleet_coordination_with_demand(
             now_ms,
             &policy,
             true,
@@ -1907,6 +1942,7 @@ impl HubStore {
             &inflight,
             &inflight_hints,
             hourly_count,
+            &demand_input,
         );
         let recent_decisions = query_recent_coordination_decisions(&conn, bounded)?;
         Ok(CoordinationStatusResponse {
@@ -1915,6 +1951,182 @@ impl HubStore {
             policy,
             evaluation,
             recent_decisions,
+        })
+    }
+
+    /// Records or refreshes a bounded, redacted queue-depth hint (`manager-control` scope ONLY).
+    pub fn record_demand_signal(
+        &self,
+        principal: &AuthenticatedPrincipal,
+        req: &DemandSignalRequest,
+        now_ms: u64,
+    ) -> Result<DemandSignalResponse, HubStoreError> {
+        if principal.scope != CredentialScope::ManagerControl {
+            return Err(HubStoreError::Forbidden(
+                "hub-manager-control-scope-required",
+            ));
+        }
+        req.validate().map_err(HubStoreError::BadRequest)?;
+        let tags_json = serde_json::to_string(&req.capability_tags)
+            .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+        let expires_at_ms = now_ms.saturating_add(req.ttl_secs.saturating_mul(1_000));
+
+        let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+        tx.execute(
+            "DELETE FROM demand_signals WHERE expires_at_ms <= ?1",
+            params![now_ms as i64],
+        )
+        .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT source_id FROM demand_signals WHERE source_id = ?1",
+                params![req.source_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+        if existing.is_none() {
+            let active_count: i64 = tx
+                .query_row("SELECT COUNT(*) FROM demand_signals", [], |r| r.get(0))
+                .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+            if active_count as usize >= MAX_ACTIVE_DEMAND_SIGNALS {
+                return Err(HubStoreError::Conflict(
+                    "coord-demand-signals-capacity-reached",
+                ));
+            }
+        }
+
+        tx.execute(
+            "INSERT INTO demand_signals (
+                 source_id, queued_jobs, capability_tags_json, submitted_by_token_id,
+                 received_at_ms, expires_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(source_id) DO UPDATE SET
+                 queued_jobs = excluded.queued_jobs,
+                 capability_tags_json = excluded.capability_tags_json,
+                 submitted_by_token_id = excluded.submitted_by_token_id,
+                 received_at_ms = excluded.received_at_ms,
+                 expires_at_ms = excluded.expires_at_ms",
+            params![
+                req.source_id,
+                i64::from(req.queued_jobs),
+                tags_json,
+                principal.token_id,
+                now_ms as i64,
+                expires_at_ms as i64,
+            ],
+        )
+        .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+
+        let policy = load_coordination_policy(&tx)?;
+        let active_signals_vec = load_active_demand_signals(&tx, now_ms)?;
+        let mut active_signals = 0usize;
+        let mut effective_queued_jobs = 0u32;
+        for sig in &active_signals_vec {
+            let matches_policy = policy.required_capability_tags.is_empty()
+                || sig.capability_tags.is_empty()
+                || policy
+                    .required_capability_tags
+                    .iter()
+                    .all(|req_tag| sig.capability_tags.iter().any(|t| t == req_tag));
+            if matches_policy {
+                active_signals += 1;
+                effective_queued_jobs = effective_queued_jobs
+                    .saturating_add(sig.queued_jobs)
+                    .min(MAX_DEMAND_QUEUED_JOBS);
+            }
+        }
+        tx.commit()
+            .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+
+        Ok(DemandSignalResponse {
+            schema_version: MESH_PROTOCOL_SCHEMA_VERSION,
+            server_time_unix_ms: now_ms,
+            signal: DemandSignalRecord {
+                source_id: req.source_id.clone(),
+                queued_jobs: req.queued_jobs,
+                capability_tags: req.capability_tags.clone(),
+                received_at_unix_ms: now_ms,
+                expires_at_unix_ms: expires_at_ms,
+                submitted_by_token_id: principal.token_id.clone(),
+            },
+            active_signals,
+            effective_queued_jobs,
+        })
+    }
+
+    /// Collects strictly redacted operational gauges/counters for authenticated `GET /api/v1/metrics`.
+    pub fn collect_metrics_snapshot(
+        &self,
+        principal: &AuthenticatedPrincipal,
+        now_ms: u64,
+    ) -> Result<HubMetricsSnapshot, HubStoreError> {
+        if !principal.scope.can_read_fleet() {
+            return Err(HubStoreError::Forbidden("hub-viewer-read-scope-required"));
+        }
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let policy = load_coordination_policy(&conn)?;
+        let (nodes, last_switch, inflight, inflight_hints, hourly_count, demand_input) =
+            load_coordination_inputs(&conn, &self.bounds, now_ms)?;
+        let eval = crate::coordinator::evaluate_fleet_coordination_with_demand(
+            now_ms,
+            &policy,
+            true,
+            &nodes,
+            &last_switch,
+            &inflight,
+            &inflight_hints,
+            hourly_count,
+            &demand_input,
+        );
+        let fleet = summarize_fleet(&nodes);
+        let mut nodes_by_presence_env: BTreeMap<(&'static str, &'static str), usize> =
+            BTreeMap::new();
+        for node in &nodes {
+            let p_label = presence_label(node.presence);
+            let env_label = sanitize_environment_label(
+                node.latest_snapshot
+                    .as_ref()
+                    .and_then(|s| s.host.environment.as_deref()),
+            );
+            *nodes_by_presence_env
+                .entry((p_label, env_label))
+                .or_insert(0) += 1;
+        }
+        let (commands_emitted_total, rate_limited_total): (i64, i64) = conn
+            .query_row(
+                "SELECT COALESCE(SUM(emitted_count), 0),
+                        COALESCE(SUM(CASE WHEN rate_limited != 0 THEN 1 ELSE 0 END), 0)
+                 FROM coordination_decisions",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+        let schema_version: u32 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(HUB_DB_SCHEMA_VERSION);
+        let db_history_rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM snapshot_history", [], |r| r.get(0))
+            .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+
+        Ok(HubMetricsSnapshot {
+            nodes_by_presence_env,
+            runners_admitted_idle: fleet.fresh_admitted_idle_runners,
+            runners_busy: fleet.fresh_busy_runners,
+            runners_unknown: fleet.fresh_unknown_runners,
+            coordination_warm_gap: eval.warm_gap,
+            coordination_commands_emitted_total: commands_emitted_total.max(0) as u64,
+            coordination_rate_limited_total: rate_limited_total.max(0) as u64,
+            sqlite_schema_version: schema_version,
+            db_history_rows: db_history_rows.max(0) as u64,
         })
     }
 
@@ -1944,6 +2156,10 @@ impl HubStore {
             params![policy_json, now_ms as i64],
         )
         .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+        if !policy.demand_elasticity_enabled {
+            tx.execute("DELETE FROM demand_elasticity_state WHERE id = 1", [])
+                .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+        }
         tx.commit()
             .map_err(|e| HubStoreError::Internal(e.to_string()))?;
         Ok(policy.clone())
@@ -1982,9 +2198,9 @@ impl HubStore {
         let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
         if dry_run {
             let policy = load_coordination_policy(&conn)?;
-            let (nodes, last_switch, inflight, inflight_hints, hourly_count) =
+            let (nodes, last_switch, inflight, inflight_hints, hourly_count, demand_input) =
                 load_coordination_inputs(&conn, &self.bounds, now_ms)?;
-            let evaluation = crate::coordinator::evaluate_fleet_coordination(
+            let evaluation = crate::coordinator::evaluate_fleet_coordination_with_demand(
                 now_ms,
                 &policy,
                 true,
@@ -1993,6 +2209,7 @@ impl HubStore {
                 &inflight,
                 &inflight_hints,
                 hourly_count,
+                &demand_input,
             );
             return Ok(EvaluateCoordinationResponse {
                 schema_version: MESH_PROTOCOL_SCHEMA_VERSION,
@@ -2006,7 +2223,7 @@ impl HubStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| HubStoreError::Internal(e.to_string()))?;
 
-        // Expire overdue pending commands across all nodes before evaluating in-flight status.
+        // Expire overdue pending commands and expired demand signals before evaluating.
         tx.execute(
             "UPDATE remote_commands
              SET status = 'EXPIRED',
@@ -2016,11 +2233,16 @@ impl HubStore {
             params![now_ms as i64],
         )
         .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+        tx.execute(
+            "DELETE FROM demand_signals WHERE expires_at_ms <= ?1",
+            params![now_ms as i64],
+        )
+        .map_err(|e| HubStoreError::Internal(e.to_string()))?;
 
         let policy = load_coordination_policy(&tx)?;
-        let (nodes, last_switch, inflight, inflight_hints, hourly_count) =
+        let (nodes, last_switch, inflight, inflight_hints, hourly_count, demand_input) =
             load_coordination_inputs(&tx, &self.bounds, now_ms)?;
-        let evaluation = crate::coordinator::evaluate_fleet_coordination(
+        let evaluation = crate::coordinator::evaluate_fleet_coordination_with_demand(
             now_ms,
             &policy,
             false,
@@ -2029,7 +2251,23 @@ impl HubStore {
             &inflight,
             &inflight_hints,
             hourly_count,
+            &demand_input,
         );
+        if policy.enabled
+            && policy.demand_elasticity_enabled
+            && demand_input.previous_effective_target
+                != Some(evaluation.target_warm_admitted_runners)
+        {
+            tx.execute(
+                "INSERT INTO demand_elasticity_state (id, effective_target_warm, last_changed_at_ms)
+                 VALUES (1, ?1, ?2)
+                 ON CONFLICT(id) DO UPDATE SET
+                     effective_target_warm = excluded.effective_target_warm,
+                     last_changed_at_ms = excluded.last_changed_at_ms",
+                params![i64::from(evaluation.target_warm_admitted_runners), now_ms as i64],
+            )
+            .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+        }
 
         let mut emitted_command_ids = Vec::new();
         if policy.enabled && !evaluation.planned_actions.is_empty() {
@@ -2153,6 +2391,48 @@ fn load_coordination_policy(conn: &Connection) -> Result<CoordinationPolicy, Hub
     }
 }
 
+fn load_active_demand_signals(
+    conn: &Connection,
+    now_ms: u64,
+) -> Result<Vec<DemandSignalRecord>, HubStoreError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT source_id, queued_jobs, capability_tags_json, submitted_by_token_id,
+                    received_at_ms, expires_at_ms
+             FROM demand_signals
+             WHERE expires_at_ms > ?1
+             ORDER BY source_id ASC",
+        )
+        .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+    let rows = stmt
+        .query_map(params![now_ms as i64], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, i64>(5)?,
+            ))
+        })
+        .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (source_id, jobs, tags_json, token_id, recv_ms, exp_ms) =
+            row.map_err(|e| HubStoreError::Internal(e.to_string()))?;
+        let capability_tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
+        out.push(DemandSignalRecord {
+            source_id,
+            queued_jobs: jobs.max(0) as u32,
+            capability_tags,
+            received_at_unix_ms: recv_ms.max(0) as u64,
+            expires_at_unix_ms: exp_ms.max(0) as u64,
+            submitted_by_token_id: token_id,
+        });
+    }
+    Ok(out)
+}
+
 #[allow(clippy::type_complexity)]
 fn load_coordination_inputs(
     conn: &Connection,
@@ -2165,6 +2445,7 @@ fn load_coordination_inputs(
         BTreeSet<String>,
         BTreeMap<String, bool>,
         u32,
+        crate::coordinator::DemandElasticityInput,
     ),
     HubStoreError,
 > {
@@ -2273,12 +2554,28 @@ fn load_coordination_inputs(
         }
     }
 
+    let active_signals = load_active_demand_signals(conn, now_ms)?;
+    let elasticity_row: Option<(i64, i64)> = conn
+        .query_row(
+            "SELECT effective_target_warm, last_changed_at_ms FROM demand_elasticity_state WHERE id = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+    let demand_input = crate::coordinator::DemandElasticityInput {
+        active_signals,
+        previous_effective_target: elasticity_row.map(|(t, _)| t.max(0) as u32),
+        last_target_change_unix_ms: elasticity_row.map(|(_, ts)| ts.max(0) as u64),
+    };
+
     Ok((
         nodes,
         last_switch,
         inflight,
         inflight_hints,
         hourly_count.max(0) as u32,
+        demand_input,
     ))
 }
 
@@ -2631,11 +2928,45 @@ fn migrate(conn: &mut Connection) -> Result<(), HubStoreError> {
         .map_err(|e| HubStoreError::Internal(format!("seed coordination_policy failed: {e}")))?;
         tx.execute(
             "INSERT OR IGNORE INTO schema_migrations (version, applied_at_ms) VALUES (?1, ?2)",
-            params![HUB_DB_SCHEMA_VERSION as i64, now_unix_ms() as i64],
+            params![3_i64, now_unix_ms() as i64],
         )
         .map_err(|e| HubStoreError::Internal(format!("record migration v3 failed: {e}")))?;
         tx.commit().map_err(|e| {
             HubStoreError::Internal(format!("sqlite migration v3 commit failed: {e}"))
+        })?;
+    }
+
+    if current_ver < 4 {
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| {
+                HubStoreError::Internal(format!("sqlite migration v4 begin failed: {e}"))
+            })?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS demand_signals (
+                 source_id TEXT PRIMARY KEY,
+                 queued_jobs INTEGER NOT NULL,
+                 capability_tags_json TEXT NOT NULL,
+                 submitted_by_token_id TEXT NOT NULL,
+                 received_at_ms INTEGER NOT NULL,
+                 expires_at_ms INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_demand_signals_expires
+                 ON demand_signals (expires_at_ms);
+             CREATE TABLE IF NOT EXISTS demand_elasticity_state (
+                 id INTEGER PRIMARY KEY CHECK (id = 1),
+                 effective_target_warm INTEGER NOT NULL,
+                 last_changed_at_ms INTEGER NOT NULL
+             );",
+        )
+        .map_err(|e| HubStoreError::Internal(format!("sqlite migration v4 failed: {e}")))?;
+        tx.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at_ms) VALUES (?1, ?2)",
+            params![HUB_DB_SCHEMA_VERSION as i64, now_unix_ms() as i64],
+        )
+        .map_err(|e| HubStoreError::Internal(format!("record migration v4 failed: {e}")))?;
+        tx.commit().map_err(|e| {
+            HubStoreError::Internal(format!("sqlite migration v4 commit failed: {e}"))
         })?;
     } else {
         conn.execute(

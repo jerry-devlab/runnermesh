@@ -2,7 +2,7 @@
 
 > **Planning roadmap, not a claim that future features are implemented.** The active [v0.6–v1.0 delivery plan](../goals/RM-V06-V10-DELIVERY-PLAN.md) and [ADR 0010 (Linux Headless Node & WSL2)](adr/0010-linux-headless-node-and-wsl2-architecture.md) govern the remaining development sequence through `v1.0.0`. The [execution ledger](../goals/RM-V0_1-EXECUTION-STATUS.md) preserves accepted evidence; the [v0.3–v0.5 delivery plan](../goals/RM-V03-V05-DELIVERY-PLAN.md) and [historical portfolio plan](../goals/RM-END-TO-END-DELIVERY-PLAN.md) remain historical references.
 
-Planning update: **2026-12-25 (`0.6.0-rc.2` Windows ↔ WSL2 Host Bridge, Hub Shared-Host Coordination & P1 Attributed Pressure/GPU Perception source candidate under the accepted `v0.6–v1.0` delivery plan)**. Historical dual-track development has ended: `main` is the single product track. Standalone `v0.1.0` release publication is retired while preserving all v0.1 safety contracts (`runnermesh-admit`, two-phase withdrawal, non-destructive Worker handling, immutable versioned installs) and historical H1 qualification evidence. The detailed multi-runner design is [ADR 0005](adr/0005-local-multi-runner-lifecycle.md).
+Planning update: **2026-12-25 (`0.7.0-rc.1` Demand Elasticity, Quiet Hours, Hub `/metrics`, Guided Updates & Linux ARM64 source candidate under the accepted `v0.6–v1.0` delivery plan)**. Historical dual-track development has ended: `main` is the single product track. Standalone `v0.1.0` release publication is retired while preserving all v0.1 safety contracts (`runnermesh-admit`, two-phase withdrawal, non-destructive Worker handling, immutable versioned installs) and historical H1 qualification evidence. The detailed multi-runner design is [ADR 0005](adr/0005-local-multi-runner-lifecycle.md).
 
 ## Why these stages
 
@@ -131,15 +131,15 @@ Executable Goal: [RM-V06B-WSL2-BRIDGE-AND-DEEP-PERCEPTION-001](../goals/RM-V06B-
 - [x] P1 attribution-aware CPU/memory pressure (subtracting Runner Worker load on Windows & Linux to prevent self-CI oscillation) and read-only GPU utilization observation (strictly zero GPU hard caps).
 - [x] Optional Linux workstation desktop probes (sysfs battery + session lock/idle where available, cleanly `Unavailable` on headless servers).
 
-## v0.7 — Demand Elasticity, Quiet Hours, Hub `/metrics`, Guided Updates & ARM64 (`0.7.0-rc.1` planned)
+## v0.7 — Demand Elasticity, Quiet Hours, Hub `/metrics`, Guided Updates & ARM64 (`0.7.0-rc.1` source candidate)
 
-Executable Goal: [RM-V07-DEMAND-ELASTICITY-AND-OPS-001](../goals/RM-V07-DEMAND-ELASTICITY-AND-OPS-001.md).
+Executable Goal: [RM-V07-DEMAND-ELASTICITY-AND-OPS-001](../goals/RM-V07-DEMAND-ELASTICITY-AND-OPS-001.md). **Status: Implemented & CI/isolated-tested (`SOURCE_CI_PASS`); real ARM64 deployment, live Prometheus scrape, and multi-device demand elasticity remain `LIVE_UNPROVEN` pending separate Owner admission.**
 
-- [ ] Opt-in bounded demand-aware warm-target elasticity (`min_warm`..`max_warm`, redacted `POST /api/v1/coordination/demand-signal`, cooldown & TTL expiry; GitHub remains sole scheduler).
-- [ ] Quiet Hours / Off-Peak schedule weights (local & Mesh supply).
-- [ ] Authenticated, strictly redacted Hub Prometheus `/metrics` endpoint (zero paths/hostnames/secrets).
-- [ ] Opt-in release-channel update checker & guided transactional upgrade entry in Desktop/CLI (never silent auto-update).
-- [ ] Linux `aarch64` (ARM64) cross-built Hub and Linux Node artifacts.
+- [x] Opt-in bounded demand-aware warm-target elasticity (`min_warm`..`max_warm`, scale-up/scale-down cooldown hysteresis, redacted `POST /api/v1/coordination/demand-signal`, SQLite `v3 -> v4` migration & TTL expiry; GitHub remains sole scheduler).
+- [x] Quiet Hours / Off-Peak schedule weights (`QuietHoursRule` overnight-wrap & UTC/offset evaluator for local Auto Policy & Hub coordination, Desktop editor + dry-run preview preserving `HardSafety > Zen > Manual > Auto`).
+- [x] Authenticated, strictly redacted Hub Prometheus `GET /api/v1/metrics` endpoint (`viewer-read`/`manager-control` Bearer auth required; zero paths/hostnames/aliases/secrets/runner IDs).
+- [x] Opt-in read-only release-channel update checker (`src/update_check.rs`, `runnermesh update check`, Desktop Settings card) verifying SHA-256 & provenance and guiding official transactional upgrades (never silent auto-update).
+- [x] Linux `aarch64` (ARM64) cross-built Hub (`runnermesh-hub-0.7.0-rc.1-linux-arm64.tar.gz`) and Linux Node (`runnermesh-node-0.7.0-rc.1-linux-arm64.tar.gz`) artifacts with ELF architecture & zero-OpenSSL verification in CI.
 
 ## v1.0 — Workstation + Cloud CI Mesh GA (`1.0.0-rc.1` → Owner-gated `v1.0.0`)
 

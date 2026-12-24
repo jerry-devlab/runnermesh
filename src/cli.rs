@@ -42,6 +42,11 @@ pub enum CliCommand {
         allow_insecure_loopback: bool,
         json: bool,
     },
+    UpdateCheck {
+        channel_url: Option<String>,
+        allow_insecure_loopback: bool,
+        json: bool,
+    },
 }
 
 /// Explicit Mesh Hub observation & first-use onboarding subcommands (v0.4-A).
@@ -102,6 +107,13 @@ pub enum MeshCliSubcommand {
         node_id: String,
         limit: usize,
     },
+    DemandSignal {
+        queued_jobs: u32,
+        source_id: String,
+        ttl_secs: u64,
+        capability_tags: Vec<String>,
+    },
+    Metrics,
     DeleteCredential,
 }
 
@@ -184,8 +196,47 @@ pub fn parse_cli(arguments: &[String]) -> Result<CliCommand, CliError> {
         [command] if command == "version" || command == "--version" => Ok(CliCommand::Version),
         args if args.first().map(String::as_str) == Some("runners") => parse_runners_cli(args),
         args if args.first().map(String::as_str) == Some("mesh") => parse_mesh_cli(args),
+        args if args.first().map(String::as_str) == Some("update") => parse_update_cli(args),
         _ => Err(CliError::Usage),
     }
+}
+
+fn parse_update_cli(arguments: &[String]) -> Result<CliCommand, CliError> {
+    if arguments.get(1).map(String::as_str) != Some("check") {
+        return Err(CliError::Usage);
+    }
+    let mut channel_url: Option<String> = None;
+    let mut allow_insecure_loopback = false;
+    let mut json = false;
+    let mut i = 2;
+    while i < arguments.len() {
+        match arguments[i].as_str() {
+            "--json" => {
+                json = true;
+                i += 1;
+            }
+            "--allow-insecure-loopback" => {
+                allow_insecure_loopback = true;
+                i += 1;
+            }
+            "--channel-url" => {
+                let url = arguments.get(i + 1).ok_or(CliError::Usage)?.clone();
+                if crate::looks_like_secret_token(&url)
+                    || runnermesh_protocol::looks_like_secret(&url)
+                {
+                    return Err(CliError::Usage);
+                }
+                channel_url = Some(url);
+                i += 2;
+            }
+            _ => return Err(CliError::Usage),
+        }
+    }
+    Ok(CliCommand::UpdateCheck {
+        channel_url,
+        allow_insecure_loopback,
+        json,
+    })
 }
 
 fn parse_mesh_cli(arguments: &[String]) -> Result<CliCommand, CliError> {
@@ -208,6 +259,9 @@ fn parse_mesh_cli(arguments: &[String]) -> Result<CliCommand, CliError> {
     let mut coord_lease_ttl: Option<u64> = None;
     let mut coord_max_per_hour: Option<u32> = None;
     let mut coord_max_cpu: Option<u8> = None;
+    let mut demand_queued_jobs: Option<u32> = None;
+    let mut demand_source_id: Option<String> = None;
+    let mut demand_tags: Vec<String> = Vec::new();
     let mut positional: Vec<&str> = Vec::new();
 
     let mut i = 1;
@@ -316,6 +370,36 @@ fn parse_mesh_cli(arguments: &[String]) -> Result<CliCommand, CliError> {
                         .parse::<u64>()
                         .map_err(|_| CliError::Usage)?,
                 );
+                i += 2;
+            }
+            "--queued-jobs" => {
+                demand_queued_jobs = Some(
+                    arguments
+                        .get(i + 1)
+                        .ok_or(CliError::Usage)?
+                        .parse::<u32>()
+                        .map_err(|_| CliError::Usage)?,
+                );
+                i += 2;
+            }
+            "--source-id" => {
+                let sid = arguments.get(i + 1).ok_or(CliError::Usage)?.clone();
+                if crate::looks_like_secret_token(&sid)
+                    || runnermesh_protocol::looks_like_secret(&sid)
+                {
+                    return Err(CliError::Usage);
+                }
+                demand_source_id = Some(sid);
+                i += 2;
+            }
+            "--tag" => {
+                let tag = arguments.get(i + 1).ok_or(CliError::Usage)?.clone();
+                if crate::looks_like_secret_token(&tag)
+                    || runnermesh_protocol::looks_like_secret(&tag)
+                {
+                    return Err(CliError::Usage);
+                }
+                demand_tags.push(tag);
                 i += 2;
             }
             "--lease-ttl" => {
@@ -479,6 +563,17 @@ fn parse_mesh_cli(arguments: &[String]) -> Result<CliCommand, CliError> {
             expected_policy_revision,
             idempotency_key,
         },
+        ["demand-signal"] => {
+            let queued_jobs = demand_queued_jobs.ok_or(CliError::Usage)?;
+            let source_id = demand_source_id.ok_or(CliError::Usage)?;
+            MeshCliSubcommand::DemandSignal {
+                queued_jobs,
+                source_id,
+                ttl_secs,
+                capability_tags: demand_tags,
+            }
+        }
+        ["metrics"] => MeshCliSubcommand::Metrics,
         ["delete-credential"] => {
             if credential_key.is_none() {
                 return Err(CliError::Usage);
@@ -739,6 +834,32 @@ pub fn execute_cli(
             transport,
             version,
         ),
+        CliCommand::UpdateCheck {
+            channel_url,
+            allow_insecure_loopback,
+            json,
+        } => {
+            let res = crate::check_release_channel(channel_url.as_deref(), allow_insecure_loopback);
+            if json {
+                render_json(&res)
+            } else {
+                let mut lines = vec![
+                    format!("status={:?}", res.status),
+                    format!("current={} ({})", res.current_version, res.current_target),
+                    format!("reason={}", res.reason_code),
+                ];
+                if let Some(latest) = &res.latest_version {
+                    lines.push(format!("latest={latest}"));
+                }
+                if let Some(sha) = &res.artifact_sha256 {
+                    lines.push(format!("sha256={sha}"));
+                }
+                if let Some(cmd) = &res.guided_upgrade_command {
+                    lines.push(format!("guided_upgrade={cmd}"));
+                }
+                Ok(lines.join("\n"))
+            }
+        }
     }
 }
 
@@ -1416,6 +1537,40 @@ fn execute_mesh_cli(
                 }
                 Ok(lines.join("\n"))
             }
+        }
+        MeshCliSubcommand::DemandSignal {
+            queued_jobs,
+            source_id,
+            ttl_secs,
+            capability_tags,
+        } => {
+            let lease = resolve_mesh_cli_manager_token(credential_key)?;
+            let req = runnermesh_protocol::DemandSignalRequest {
+                schema_version: runnermesh_protocol::MESH_PROTOCOL_SCHEMA_VERSION,
+                queued_jobs,
+                capability_tags,
+                ttl_secs,
+                source_id,
+            };
+            let resp = client
+                .submit_demand_signal(&lease, &req)
+                .map_err(CliError::Mesh)?;
+            if json {
+                render_json(&resp)
+            } else {
+                Ok(format!(
+                    "demand_signal_recorded source_id={} queued_jobs={} active_signals={} effective_queued_jobs={}",
+                    resp.signal.source_id,
+                    resp.signal.queued_jobs,
+                    resp.active_signals,
+                    resp.effective_queued_jobs
+                ))
+            }
+        }
+        MeshCliSubcommand::Metrics => {
+            let lease = resolve_mesh_cli_viewer_token(credential_key)
+                .or_else(|_| resolve_mesh_cli_manager_token(credential_key))?;
+            client.fetch_metrics(&lease).map_err(CliError::Mesh)
         }
         MeshCliSubcommand::InitIdentity { .. }
         | MeshCliSubcommand::Register { .. }

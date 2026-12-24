@@ -63,6 +63,25 @@ pub const MAX_COORDINATION_MAX_HOST_CPU_PERCENT: u8 = 95;
 pub const DEFAULT_COORDINATION_MAX_HOST_CPU_PERCENT: u8 = 80;
 pub const MAX_COORDINATION_DECISIONS_LIMIT: usize = 100;
 
+/// Bounded v0.7 demand-aware elasticity & quiet-hours schedule constants.
+pub const DEFAULT_MIN_WARM_RUNNERS: u32 = 0;
+pub const DEFAULT_MAX_WARM_RUNNERS: u32 = 4;
+pub const DEFAULT_DEMAND_SCALE_UP_COOLDOWN_SECS: u64 = 30;
+pub const DEFAULT_DEMAND_SCALE_DOWN_COOLDOWN_SECS: u64 = 180;
+pub const MAX_DEMAND_COOLDOWN_SECS: u64 = 3_600;
+pub const MIN_DEMAND_SIGNAL_TTL_SECS: u64 = 10;
+pub const MAX_DEMAND_SIGNAL_TTL_SECS: u64 = 1_800;
+pub const MAX_DEMAND_QUEUED_JOBS: u32 = 1_024;
+pub const MAX_DEMAND_SOURCE_ID_LEN: usize = 64;
+pub const MAX_ACTIVE_DEMAND_SIGNALS: usize = 64;
+pub const MIN_QUIET_HOURS_WEIGHT_MULTIPLIER: u16 = 10;
+pub const MAX_QUIET_HOURS_WEIGHT_MULTIPLIER: u16 = 300;
+pub const DEFAULT_QUIET_HOURS_WEIGHT_MULTIPLIER: u16 = 100;
+pub const MAX_QUIET_HOURS_RULES: usize = 16;
+pub const MAX_QUIET_HOURS_RULE_ID_LEN: usize = 48;
+pub const MIN_LOCAL_UTC_OFFSET_MINUTES: i16 = -720;
+pub const MAX_LOCAL_UTC_OFFSET_MINUTES: i16 = 840;
+
 /// Default timing & retention policy constants (seconds / hours).
 pub const DEFAULT_HEARTBEAT_INTERVAL_SECS: u64 = 30;
 pub const MIN_HEARTBEAT_INTERVAL_SECS: u64 = 5;
@@ -379,7 +398,172 @@ pub fn validate_capability_tags(tags: &[String]) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Fleet-wide v0.5 dynamic capacity coordination policy persisted on the Hub (default disabled).
+/// Optional schedule window controlling conservative quiet-hours behavior or off-peak
+/// priority boost (shared across local `AutoPolicyConfig` and Hub `CoordinationPolicy`).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuietHoursRule {
+    pub id: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Days of week (`0 = Sunday ..= 6 = Saturday`; empty means every day).
+    #[serde(default)]
+    pub days_of_week: Vec<u8>,
+    /// Inclusive window start (`"HH:MM"`, 24-hour clock `00:00..=23:59`).
+    pub start_hhmm: String,
+    /// Exclusive window end (`"HH:MM"`, 24-hour clock `00:00..=23:59`; `end < start` wraps overnight).
+    pub end_hhmm: String,
+    /// Interpret schedule in UTC (`true`, default) or fixed offset (`local_utc_offset_minutes`).
+    #[serde(default = "default_true")]
+    pub utc: bool,
+    /// Fixed offset in minutes from UTC (`-720..=840`) used only when `utc == false`.
+    #[serde(default)]
+    pub local_utc_offset_minutes: i16,
+    /// Relative priority multiplier in percent (`10..=300`; `<100` = quiet/deprioritized, `>100` = off-peak boost).
+    #[serde(default = "default_quiet_hours_weight_multiplier")]
+    pub weight_multiplier_percent: u16,
+    /// Optional conservative local profile hint during this window (caps Idle work to Work profile;
+    /// NEVER overrides HardSafety, Zen, or Manual modes).
+    #[serde(default)]
+    pub prefer_work_profile: bool,
+}
+
+const fn default_quiet_hours_weight_multiplier() -> u16 {
+    DEFAULT_QUIET_HOURS_WEIGHT_MULTIPLIER
+}
+
+/// Pure deterministic result of evaluating `QuietHoursRule`s at a given Unix timestamp.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct QuietHoursMatch {
+    pub rule_id: String,
+    pub weight_multiplier_percent: u16,
+    pub prefer_work_profile: bool,
+}
+
+fn parse_hhmm_minutes(raw: &str) -> Result<u16, &'static str> {
+    let bytes = raw.as_bytes();
+    if bytes.len() != 5 || bytes[2] != b':' {
+        return Err("quiet-hours-time-invalid");
+    }
+    if !bytes[0].is_ascii_digit()
+        || !bytes[1].is_ascii_digit()
+        || !bytes[3].is_ascii_digit()
+        || !bytes[4].is_ascii_digit()
+    {
+        return Err("quiet-hours-time-invalid");
+    }
+    let hh = u16::from((bytes[0] - b'0') * 10 + (bytes[1] - b'0'));
+    let mm = u16::from((bytes[3] - b'0') * 10 + (bytes[4] - b'0'));
+    if hh > 23 || mm > 59 {
+        return Err("quiet-hours-time-invalid");
+    }
+    Ok(hh * 60 + mm)
+}
+
+impl QuietHoursRule {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        validate_short_token(
+            &self.id,
+            MAX_QUIET_HOURS_RULE_ID_LEN,
+            "quiet-hours-rule-id-invalid",
+        )?;
+        let mut seen_days = BTreeSet::new();
+        for &day in &self.days_of_week {
+            if day > 6 {
+                return Err("quiet-hours-day-invalid");
+            }
+            if !seen_days.insert(day) {
+                return Err("quiet-hours-day-duplicate");
+            }
+        }
+        let start = parse_hhmm_minutes(&self.start_hhmm)?;
+        let end = parse_hhmm_minutes(&self.end_hhmm)?;
+        if start == end {
+            return Err("quiet-hours-window-empty");
+        }
+        if !(MIN_LOCAL_UTC_OFFSET_MINUTES..=MAX_LOCAL_UTC_OFFSET_MINUTES)
+            .contains(&self.local_utc_offset_minutes)
+        {
+            return Err("quiet-hours-offset-invalid");
+        }
+        if !(MIN_QUIET_HOURS_WEIGHT_MULTIPLIER..=MAX_QUIET_HOURS_WEIGHT_MULTIPLIER)
+            .contains(&self.weight_multiplier_percent)
+        {
+            return Err("quiet-hours-weight-out-of-range");
+        }
+        Ok(())
+    }
+}
+
+/// Validates a list of `QuietHoursRule` entries (count, uniqueness, syntax, bounds).
+pub fn validate_quiet_hours_rules(rules: &[QuietHoursRule]) -> Result<(), &'static str> {
+    if rules.len() > MAX_QUIET_HOURS_RULES {
+        return Err("quiet-hours-too-many-rules");
+    }
+    let mut seen_ids = BTreeSet::new();
+    for rule in rules {
+        rule.validate()?;
+        if !seen_ids.insert(rule.id.as_str()) {
+            return Err("quiet-hours-rule-id-duplicate");
+        }
+    }
+    Ok(())
+}
+
+/// Evaluates `rules` deterministically at `now_unix_ms` (Unix epoch milliseconds).
+/// Returns the first enabled rule matching `(weekday, minute_of_day)`, properly handling
+/// overnight wrap-around windows (e.g., `22:00` -> `07:00`).
+pub fn evaluate_quiet_hours(rules: &[QuietHoursRule], now_unix_ms: u64) -> Option<QuietHoursMatch> {
+    if rules.is_empty() || now_unix_ms == 0 {
+        return None;
+    }
+    let base_unix_secs = (now_unix_ms / 1_000) as i64;
+    for rule in rules {
+        if !rule.enabled {
+            continue;
+        }
+        let Ok(start_min) = parse_hhmm_minutes(&rule.start_hhmm) else {
+            continue;
+        };
+        let Ok(end_min) = parse_hhmm_minutes(&rule.end_hhmm) else {
+            continue;
+        };
+        if start_min == end_min {
+            continue;
+        }
+        let offset_secs = if rule.utc {
+            0_i64
+        } else {
+            i64::from(rule.local_utc_offset_minutes) * 60
+        };
+        let adjusted_secs = base_unix_secs.saturating_add(offset_secs);
+        let days_since_epoch = adjusted_secs.div_euclid(86_400);
+        let secs_in_day = adjusted_secs.rem_euclid(86_400);
+        let minute_of_day = (secs_in_day / 60) as u16;
+        // 1970-01-01 was Thursday (weekday 4 where 0 = Sunday ..= 6 = Saturday).
+        let weekday = (days_since_epoch + 4).rem_euclid(7) as u8;
+        let prev_weekday = (weekday + 6) % 7;
+
+        let day_matches = |d: u8| rule.days_of_week.is_empty() || rule.days_of_week.contains(&d);
+        let active = if start_min < end_min {
+            day_matches(weekday) && minute_of_day >= start_min && minute_of_day < end_min
+        } else {
+            // Overnight window: [start_min..24:00) on scheduled day OR [00:00..end_min) on next day.
+            (day_matches(weekday) && minute_of_day >= start_min)
+                || (day_matches(prev_weekday) && minute_of_day < end_min)
+        };
+        if active {
+            return Some(QuietHoursMatch {
+                rule_id: rule.id.clone(),
+                weight_multiplier_percent: rule.weight_multiplier_percent,
+                prefer_work_profile: rule.prefer_work_profile,
+            });
+        }
+    }
+    None
+}
+
+/// Fleet-wide v0.5+ dynamic capacity coordination policy persisted on the Hub (default disabled).
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct CoordinationPolicy {
@@ -399,10 +583,40 @@ pub struct CoordinationPolicy {
     pub max_host_cpu_percent: u8,
     #[serde(default)]
     pub required_capability_tags: Vec<String>,
+    /// Opt-in v0.7 bounded demand-aware warm-target elasticity (default `false`).
+    #[serde(default)]
+    pub demand_elasticity_enabled: bool,
+    /// Floor warm-admitted target when demand elasticity is enabled (`0..=64`).
+    #[serde(default = "default_min_warm_runners")]
+    pub min_warm_admitted_runners: u32,
+    /// Ceiling warm-admitted target when demand elasticity is enabled (`0..=64`).
+    #[serde(default = "default_max_warm_runners")]
+    pub max_warm_admitted_runners: u32,
+    /// Anti-flapping cooldown in seconds before raising the elastic warm target (`0..=3600`).
+    #[serde(default = "default_demand_scale_up_cooldown_secs")]
+    pub demand_scale_up_cooldown_secs: u64,
+    /// Anti-flapping cooldown in seconds before lowering the elastic warm target (`0..=3600`).
+    #[serde(default = "default_demand_scale_down_cooldown_secs")]
+    pub demand_scale_down_cooldown_secs: u64,
+    /// Optional Hub-side quiet-hours / off-peak schedule rules adjusting workstation ranking weights.
+    #[serde(default)]
+    pub quiet_hours: Vec<QuietHoursRule>,
 }
 
 const fn default_target_warm_runners() -> u32 {
     1
+}
+const fn default_min_warm_runners() -> u32 {
+    DEFAULT_MIN_WARM_RUNNERS
+}
+const fn default_max_warm_runners() -> u32 {
+    DEFAULT_MAX_WARM_RUNNERS
+}
+const fn default_demand_scale_up_cooldown_secs() -> u64 {
+    DEFAULT_DEMAND_SCALE_UP_COOLDOWN_SECS
+}
+const fn default_demand_scale_down_cooldown_secs() -> u64 {
+    DEFAULT_DEMAND_SCALE_DOWN_COOLDOWN_SECS
 }
 const fn default_coord_cooldown_secs() -> u64 {
     DEFAULT_COORDINATION_COOLDOWN_SECS
@@ -431,6 +645,12 @@ impl Default for CoordinationPolicy {
             prefer_ac_power: true,
             max_host_cpu_percent: DEFAULT_COORDINATION_MAX_HOST_CPU_PERCENT,
             required_capability_tags: Vec::new(),
+            demand_elasticity_enabled: false,
+            min_warm_admitted_runners: DEFAULT_MIN_WARM_RUNNERS,
+            max_warm_admitted_runners: DEFAULT_MAX_WARM_RUNNERS,
+            demand_scale_up_cooldown_secs: DEFAULT_DEMAND_SCALE_UP_COOLDOWN_SECS,
+            demand_scale_down_cooldown_secs: DEFAULT_DEMAND_SCALE_DOWN_COOLDOWN_SECS,
+            quiet_hours: Vec::new(),
         }
     }
 }
@@ -460,9 +680,95 @@ impl CoordinationPolicy {
         {
             return Err("coord-max-cpu-out-of-range");
         }
+        if self.min_warm_admitted_runners > MAX_TARGET_WARM_RUNNERS
+            || self.max_warm_admitted_runners > MAX_TARGET_WARM_RUNNERS
+            || self.min_warm_admitted_runners > self.max_warm_admitted_runners
+        {
+            return Err("coord-demand-bounds-invalid");
+        }
+        if self.demand_scale_up_cooldown_secs > MAX_DEMAND_COOLDOWN_SECS
+            || self.demand_scale_down_cooldown_secs > MAX_DEMAND_COOLDOWN_SECS
+        {
+            return Err("coord-demand-cooldown-out-of-range");
+        }
         validate_capability_tags(&self.required_capability_tags)?;
+        validate_quiet_hours_rules(&self.quiet_hours)?;
         Ok(())
     }
+}
+
+/// Validates a bounded, opaque demand signal `source_id` (`^[a-z0-9][a-z0-9._-]{0,63}$`).
+/// Rejects URLs, paths, whitespace, and secret-shaped tokens.
+pub fn validate_demand_source_id(source_id: &str) -> Result<(), &'static str> {
+    if source_id.is_empty()
+        || source_id.len() > MAX_DEMAND_SOURCE_ID_LEN
+        || looks_like_secret(source_id)
+    {
+        return Err("coord-demand-source-id-invalid");
+    }
+    let bytes = source_id.as_bytes();
+    if !bytes[0].is_ascii_lowercase() && !bytes[0].is_ascii_digit() {
+        return Err("coord-demand-source-id-invalid");
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err("coord-demand-source-id-invalid");
+    }
+    Ok(())
+}
+
+/// Bounded, redacted external queue-depth hint (`POST /api/v1/coordination/demand-signal`,
+/// `manager-control` scope ONLY). Zero workflow payloads, repo names, or GitHub PATs.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DemandSignalRequest {
+    pub schema_version: u32,
+    pub queued_jobs: u32,
+    #[serde(default)]
+    pub capability_tags: Vec<String>,
+    pub ttl_secs: u64,
+    pub source_id: String,
+}
+
+impl DemandSignalRequest {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.schema_version != MESH_PROTOCOL_SCHEMA_VERSION {
+            return Err("mesh-schema-version-unsupported");
+        }
+        if self.queued_jobs > MAX_DEMAND_QUEUED_JOBS {
+            return Err("coord-demand-queued-jobs-out-of-range");
+        }
+        if !(MIN_DEMAND_SIGNAL_TTL_SECS..=MAX_DEMAND_SIGNAL_TTL_SECS).contains(&self.ttl_secs) {
+            return Err("coord-demand-ttl-out-of-range");
+        }
+        validate_demand_source_id(&self.source_id)?;
+        validate_capability_tags(&self.capability_tags)?;
+        Ok(())
+    }
+}
+
+/// Persisted redacted demand signal entry on the Hub (expires automatically on Hub clock).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct DemandSignalRecord {
+    pub source_id: String,
+    pub queued_jobs: u32,
+    #[serde(default)]
+    pub capability_tags: Vec<String>,
+    pub received_at_unix_ms: u64,
+    pub expires_at_unix_ms: u64,
+    pub submitted_by_token_id: String,
+}
+
+/// Response body for `POST /api/v1/coordination/demand-signal`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct DemandSignalResponse {
+    pub schema_version: u32,
+    pub server_time_unix_ms: u64,
+    pub signal: DemandSignalRecord,
+    pub active_signals: usize,
+    pub effective_queued_jobs: u32,
 }
 
 /// Request body for `PUT /api/v1/coordination/policy` (`manager-control` scope ONLY).
@@ -534,6 +840,15 @@ pub struct CoordinationEvaluationSummary {
     pub summary_reason: String,
     pub planned_actions: Vec<CoordinationActionPlan>,
     pub skipped_nodes: Vec<CoordinationNodeSkip>,
+    /// Fresh non-expired queued-job demand sum observed on the Hub clock (v0.7 additive).
+    #[serde(default)]
+    pub effective_queued_jobs: u32,
+    /// Number of active non-expired demand signal sources (v0.7 additive).
+    #[serde(default)]
+    pub active_demand_signals: usize,
+    /// Active Hub quiet-hours schedule rule ID when matched (v0.7 additive).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_quiet_hours_rule_id: Option<String>,
 }
 
 /// Persisted redacted audit row for one coordination evaluation/reconciliation tick.
@@ -1816,5 +2131,99 @@ mod tests {
         let mut bad_non_runner = v06b;
         bad_non_runner.host.non_runner_cpu_percent = Some(105);
         assert_eq!(bad_non_runner.validate(), Err("mesh-host-field-invalid"));
+    }
+
+    #[test]
+    fn v07_demand_elasticity_and_quiet_hours_contracts_validate_and_decode_legacy() {
+        // Legacy v0.5/v0.6 CoordinationPolicy JSON without v0.7 fields decodes cleanly.
+        let legacy_policy_json = r#"{
+            "enabled": true,
+            "target_warm_admitted_runners": 2,
+            "min_switch_cooldown_secs": 120,
+            "lease_ttl_secs": 180,
+            "max_commands_per_hour": 24,
+            "prefer_ac_power": true,
+            "max_host_cpu_percent": 80,
+            "required_capability_tags": ["linux-x64"]
+        }"#;
+        let policy: CoordinationPolicy = serde_json::from_str(legacy_policy_json).unwrap();
+        assert!(policy.validate().is_ok());
+        assert!(!policy.demand_elasticity_enabled);
+        assert_eq!(policy.min_warm_admitted_runners, DEFAULT_MIN_WARM_RUNNERS);
+        assert_eq!(policy.max_warm_admitted_runners, DEFAULT_MAX_WARM_RUNNERS);
+        assert!(policy.quiet_hours.is_empty());
+
+        // DemandSignalRequest rejects secret-like source IDs, excessive queued_jobs, and bad TTLs.
+        let good_signal = DemandSignalRequest {
+            schema_version: MESH_PROTOCOL_SCHEMA_VERSION,
+            queued_jobs: 3,
+            capability_tags: vec!["linux-x64".to_owned()],
+            ttl_secs: 60,
+            source_id: "webhook-bridge-01".to_owned(),
+        };
+        assert!(good_signal.validate().is_ok());
+
+        let mut bad_source = good_signal.clone();
+        bad_source.source_id = "ghp_secretvalue".to_owned();
+        assert_eq!(bad_source.validate(), Err("coord-demand-source-id-invalid"));
+
+        let mut bad_ttl = good_signal.clone();
+        bad_ttl.ttl_secs = 5;
+        assert_eq!(bad_ttl.validate(), Err("coord-demand-ttl-out-of-range"));
+
+        let mut bad_jobs = good_signal;
+        bad_jobs.queued_jobs = MAX_DEMAND_QUEUED_JOBS + 1;
+        assert_eq!(
+            bad_jobs.validate(),
+            Err("coord-demand-queued-jobs-out-of-range")
+        );
+
+        // QuietHoursRule overnight wrap-around & UTC offset evaluation.
+        // 1970-01-05 is Monday (day 1): 4 days * 86400s = 345_600s.
+        let mon_2300_utc_ms = (4 * 86_400 + 23 * 3_600) * 1_000;
+        let tue_0300_utc_ms = (5 * 86_400 + 3 * 3_600) * 1_000;
+        let tue_0800_utc_ms = (5 * 86_400 + 8 * 3_600) * 1_000;
+        let overnight = QuietHoursRule {
+            id: "overnight-boost".to_owned(),
+            enabled: true,
+            days_of_week: vec![1], // Monday night -> Tuesday morning
+            start_hhmm: "22:00".to_owned(),
+            end_hhmm: "07:00".to_owned(),
+            utc: true,
+            local_utc_offset_minutes: 0,
+            weight_multiplier_percent: 150,
+            prefer_work_profile: false,
+        };
+        assert!(overnight.validate().is_ok());
+        assert_eq!(
+            evaluate_quiet_hours(std::slice::from_ref(&overnight), mon_2300_utc_ms)
+                .map(|m| (m.rule_id, m.weight_multiplier_percent)),
+            Some(("overnight-boost".to_owned(), 150))
+        );
+        assert_eq!(
+            evaluate_quiet_hours(std::slice::from_ref(&overnight), tue_0300_utc_ms)
+                .map(|m| m.rule_id),
+            Some("overnight-boost".to_owned())
+        );
+        assert!(evaluate_quiet_hours(&[overnight], tue_0800_utc_ms).is_none());
+
+        // Daytime quiet hours with UTC+8 offset: 01:30 UTC == 09:30 UTC+8.
+        let mon_0130_utc_ms = (4 * 86_400 + 3_600 + 1_800) * 1_000;
+        let daytime = QuietHoursRule {
+            id: "workday-quiet".to_owned(),
+            enabled: true,
+            days_of_week: vec![1, 2, 3, 4, 5],
+            start_hhmm: "09:00".to_owned(),
+            end_hhmm: "18:00".to_owned(),
+            utc: false,
+            local_utc_offset_minutes: 480,
+            weight_multiplier_percent: 50,
+            prefer_work_profile: true,
+        };
+        assert!(daytime.validate().is_ok());
+        let matched = evaluate_quiet_hours(&[daytime], mon_0130_utc_ms).unwrap();
+        assert_eq!(matched.rule_id, "workday-quiet");
+        assert_eq!(matched.weight_multiplier_percent, 50);
+        assert!(matched.prefer_work_profile);
     }
 }

@@ -407,6 +407,31 @@ impl MeshHttpClient {
             .map_err(|_| MeshClientError::InvalidResponse("hub-invalid-json"))
     }
 
+    /// Submits a bounded, redacted v0.7 queue-depth demand hint (`manager-control` scope ONLY).
+    pub fn submit_demand_signal(
+        &self,
+        manager_bearer: &CredentialLease,
+        req: &runnermesh_protocol::DemandSignalRequest,
+    ) -> Result<runnermesh_protocol::DemandSignalResponse, MeshClientError> {
+        req.validate().map_err(MeshClientError::InvalidConfig)?;
+        let body = serde_json::to_vec(req)
+            .map_err(|_| MeshClientError::InvalidConfig("hub-encode-err"))?;
+        let bytes = self.request(
+            "POST",
+            "/api/v1/coordination/demand-signal",
+            Some(manager_bearer),
+            Some(&body),
+        )?;
+        serde_json::from_slice(&bytes)
+            .map_err(|_| MeshClientError::InvalidResponse("hub-invalid-json"))
+    }
+
+    /// Fetches authenticated redacted Prometheus metrics text (`viewer-read` or `manager-control`).
+    pub fn fetch_metrics(&self, bearer: &CredentialLease) -> Result<String, MeshClientError> {
+        let bytes = self.request("GET", "/api/v1/metrics", Some(bearer), None)?;
+        String::from_utf8(bytes).map_err(|_| MeshClientError::InvalidResponse("hub-invalid-utf8"))
+    }
+
     fn request(
         &self,
         method: &str,
@@ -475,6 +500,62 @@ impl MeshHttpClient {
             .unwrap_or_else(|| format!("http-{status}"));
         Err(MeshClientError::HttpStatus { status, code })
     }
+}
+
+/// Executes a strictly unauthenticated, redirect-free, size-bounded GET request to an explicit
+/// HTTPS (or explicitly opted-in loopback HTTP) release-channel JSON metadata URL.
+pub(crate) fn fetch_unauthenticated_json_url(
+    raw_url: &str,
+    allow_insecure_loopback: bool,
+    timeout: Duration,
+    max_bytes: usize,
+) -> Result<Vec<u8>, MeshClientError> {
+    let parsed = parse_validated_endpoint(raw_url, allow_insecure_loopback)?;
+    let path = if parsed.base_path.is_empty() {
+        "/".to_owned()
+    } else {
+        parsed.base_path
+    };
+    let (status, bytes) = if !parsed.is_https {
+        execute_loopback_http(&parsed.host, parsed.port, "GET", &path, None, None, timeout)?
+    } else {
+        #[cfg(windows)]
+        {
+            execute_windows_https(&parsed.host, parsed.port, "GET", &path, None, None, timeout)?
+        }
+        #[cfg(unix)]
+        {
+            crate::unix_tls::execute_mesh_unix_https(
+                &parsed.host,
+                parsed.port,
+                "GET",
+                &path,
+                None,
+                None,
+                timeout,
+                max_bytes,
+            )?
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            let _ = (path, timeout, max_bytes);
+            return Err(MeshClientError::TransportUnavailable(
+                "update-https-client-unsupported-platform",
+            ));
+        }
+    };
+    if bytes.len() > max_bytes {
+        return Err(MeshClientError::InvalidResponse(
+            "update-manifest-too-large",
+        ));
+    }
+    if !(200..300).contains(&status) {
+        return Err(MeshClientError::HttpStatus {
+            status,
+            code: format!("http-{status}"),
+        });
+    }
+    Ok(bytes)
 }
 
 fn execute_loopback_http(
