@@ -304,6 +304,7 @@ fn decode_unix_chunked(
 }
 
 /// Outbound Hub HTTPS/1.1 adapter for `MeshHttpClient` on Unix targets.
+#[allow(clippy::too_many_arguments)]
 pub fn execute_mesh_unix_https(
     host: &str,
     port: u16,

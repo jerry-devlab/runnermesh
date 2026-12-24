@@ -138,7 +138,9 @@ impl StateDirFlockGuard {
             .read(true)
             .write(true)
             .create(true)
+            .truncate(false)
             .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(&lock_path)
             .map_err(|e| format!("open state lock failed: {e}"))?;
         use std::os::unix::io::AsRawFd;
