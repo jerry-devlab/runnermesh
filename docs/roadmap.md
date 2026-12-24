@@ -1,8 +1,8 @@
 # RunnerMesh product roadmap — v0.1 through v1.0
 
-> **Planning roadmap, not a claim that future features are implemented.** The Owner-approved [v0.3–v0.5 delivery plan](../goals/RM-V03-V05-DELIVERY-PLAN.md) and [next first-use and managed deployment closeout](../goals/RM-V04A-FIRST-USE-AND-DEPLOYMENT-001.md) govern the next development sequence. The [execution ledger](../goals/RM-V0_1-EXECUTION-STATUS.md) preserves accepted evidence; the [historical portfolio plan](../goals/RM-END-TO-END-DELIVERY-PLAN.md) remains a reference for later versions and historical work.
+> **Planning roadmap, not a claim that future features are implemented.** The active [v0.6–v1.0 delivery plan](../goals/RM-V06-V10-DELIVERY-PLAN.md) and [ADR 0010 (Linux Headless Node & WSL2)](adr/0010-linux-headless-node-and-wsl2-architecture.md) govern the remaining development sequence through `v1.0.0`. The [execution ledger](../goals/RM-V0_1-EXECUTION-STATUS.md) preserves accepted evidence; the [v0.3–v0.5 delivery plan](../goals/RM-V03-V05-DELIVERY-PLAN.md) and [historical portfolio plan](../goals/RM-END-TO-END-DELIVERY-PLAN.md) remain historical references.
 
-Planning update: **2026-12-20 (v0.4-A source accepted; first-use and managed deployment closeout next)**. Historical dual-track development has ended: `feat/lrm-productization` (`0.2.0-rc.5` baseline) has been consolidated onto `main` as the single product track. Standalone `v0.1.0` release publication is retired while preserving all v0.1 safety contracts (`runnermesh-admit`, two-phase withdrawal, non-destructive Worker handling, immutable versioned installs) and historical H1 qualification evidence. The detailed multi-runner design is [ADR 0005](adr/0005-local-multi-runner-lifecycle.md).
+Planning update: **2026-12-24 (`0.5.0-rc.1` accepted on `main`; `v0.6–v1.0` Linux Headless Node, WSL2 bridge, demand elasticity & GA delivery plan added for Owner audit)**. Historical dual-track development has ended: `main` is the single product track. Standalone `v0.1.0` release publication is retired while preserving all v0.1 safety contracts (`runnermesh-admit`, two-phase withdrawal, non-destructive Worker handling, immutable versioned installs) and historical H1 qualification evidence. The detailed multi-runner design is [ADR 0005](adr/0005-local-multi-runner-lifecycle.md).
 
 ## Why these stages
 
@@ -10,8 +10,8 @@ RunnerMesh contributes workstation capacity to GitHub Actions while giving prior
 
 1. **Correct local control:** first one existing official Runner (v0.1), then independently enabled/stopped N local Runner instances (v0.2-A).
 2. **Safe local resource coexistence:** Windows enforcement (v0.2-B), richer activity policy (v0.3).
-3. **Distributed opted-in supply:** first Mesh (v0.4), dynamic capacity (v0.5), capability qualification (v0.6).
-4. **Extended trust/platform/integration:** isolated execution (v0.7), Linux (v0.8), outbound broker/scale sets (v0.9), sustained v1.0 GA qualification.
+3. **Distributed opted-in supply:** first Mesh (v0.4), dynamic capacity coordination (v0.5).
+4. **Heterogeneous cloud/WSL2 supply & v1.0 GA:** headless Linux Cloud Server & WSL2 Node (v0.6-A), Windows ↔ WSL2 bridge & P1 attribution/GPU perception (v0.6-B), demand-aware elasticity / quiet hours / `/metrics` / ARM64 / guided updates (v0.7), contract freeze & sustained v1.0 GA qualification (v1.0).
 
 Never use the word `FULL`, `DRAINED`, `THROTTLED`, or `Stopped` as a substitute for the exact achieved evidence specified by the active version. Managed admission requires a qualified exact GitHub selector; generic-label jobs are outside the v0.1 label-withdrawal guarantee.
 
@@ -98,57 +98,63 @@ See [v0.4-B Protocol & Safety Contract](mesh-v0.4b.md). **Status: Implemented, C
 - [x] `0.4.0-rc.4` GA hardening: bounded transient IPC connect retry & 5s CLI timeout, opt-in `--allow-observe-only-external-services` graceful upgrade exit (preserving strict default fail-closed semantics), read-only Win32/Linux host CPU/memory telemetry in `NodeSnapshot`/`MeshHostSummary`, and Desktop viewer/manager role badge.
 - [ ] Multi-device fleet enrollment and formal `v0.4.0` public Release (pending Owner authorization).
 
-## v0.5 — Dynamic capacity coordination (`0.5.0-rc.1` source candidate on `main`)
+## v0.5 — Dynamic capacity coordination (`0.5.0-rc.1` accepted on `main`)
 
-See [ADR 0009](adr/0009-v05-dynamic-capacity-coordination.md) and [v0.5 Coordination Protocol](mesh-v0.5.md). **Status: Implemented & CI/simulation/loopback-verified (`0.5.0-rc.1`); live multi-node coordination pilot remains UNPROVEN pending multi-device enrollment and separate Owner authorization.**
+See [ADR 0009](adr/0009-v05-dynamic-capacity-coordination.md) and [v0.5 Coordination Protocol](mesh-v0.5.md). **Status: Implemented, CI/simulation/loopback-verified, and single-workstation + managed Hub live-upgraded (`0.5.0-rc.1`, PR #91, `main` `0a20cc6d5ce023906b9f59177cdac7803b1822fd`); live multi-node coordination pilot remains UNPROVEN pending multi-device enrollment and separate Owner authorization.**
 
 - [x] Versioned `MeshNodeSupplyProfile` declarations (opt-in `coordination_enabled = false` default, per-node runner budget, battery contribution opt-in, priority weight, bounded capability tags, and local monotonic lease readback) backwards-compatible with v0.4 nodes.
-- [x] Pure deterministic `hub/src/coordinator.rs` evaluator with strict Hub-clock freshness exclusion (`STALE`/`OFFLINE`/`UNKNOWN`/revoked/Zen/manual/CPU-cap/battery/tags), active-worker preservation, per-node switch cooldown, global hourly command cap, and deterministic priority ranking.
-- [x] Transactional SQLite `v2 -> v3` migration (`coordination_policy` + bounded `coordination_decisions` audit log), Hub REST API (`GET /status`, `PUT /policy`, `POST /evaluate` dry-run/live), bounded background reconciliation tick (no-op when disabled), `CoordinationHint` TTL lease with strict local `HardSafety > Zen > manual > Auto` precedence, plus Desktop Mesh coordination controls & `runnermesh mesh coordination` CLI.
-- [ ] Live multi-node coordination pilot across multiple real workstations (requires separate Owner authorization).
+- [x] Pure deterministic `hub/src/coordinator.rs` evaluator with strict Hub-clock freshness exclusion (`STALE`/`OFFLINE`/`UNKNOWN`/revoked/Zen/manual/CPU-cap/low-battery/battery/tags), active-worker preservation, weighted in-flight overshoot prevention, per-node switch cooldown, global hourly command cap, and deterministic priority ranking.
+- [x] Transactional SQLite `v2 -> v3` migration (`coordination_policy` + bounded `coordination_decisions` audit log), Hub REST API (`GET /status`, `PUT /policy`, `POST /evaluate` dry-run/live), bounded background reconciliation tick (no-op when disabled), `CoordinationHint` TTL lease with strict local `HardSafety > Zen > manual > Auto` precedence (including Auto Lite `WithdrawSelector`), plus Desktop Mesh coordination controls & `runnermesh mesh coordination` CLI.
+- [x] Owner-reported live managed Linux Hub upgrade (`0.4.0-rc.3 -> 0.5.0-rc.1`, lossless `v2 -> v3` migration) and single Windows workstation live upgrade (`0.5.0-rc.1`) confirming real host CPU/memory telemetry, `supply_profile`, and HTTPS `/api/v1/coordination/status` readback.
+- [ ] Live multi-node coordination pilot across multiple real hosts (deferred until Owner schedules multi-device enrollment).
 
-## v0.6 — Machine qualification
+## v0.6 — Linux Headless Node (Cloud Server + WSL2) & Deep Perception
 
-- [ ] Repeatable host/platform/toolchain capability evidence with provenance and freshness.
-- [ ] Declared workflow requirements mapped to supported Runner/node capabilities.
-- [ ] Eligibility checks, invalidate-on-drift semantics and fail-closed unknown results.
-- [ ] Synthetic multi-node matrix and scoped real host checks.
+Accepted architecture proposal: [ADR 0010](adr/0010-linux-headless-node-and-wsl2-architecture.md) and [v0.6–v1.0 Delivery Plan](../goals/RM-V06-V10-DELIVERY-PLAN.md).
 
-## v0.7 — Isolated or disposable execution
+### v0.6-A — Linux Headless Node Agent & Desktop Supply Profile UI (`0.6.0-rc.1` planned)
 
-- [ ] Explicit trust model for untrusted workloads and a qualified supported isolation backend.
-- [ ] Ephemeral identities/storage/network, reproducible cleanup and interruption recovery.
-- [ ] Credential and host-escape threat review; independent focused security acceptance.
-- [ ] Authorized isolated pilot; personal persistent hosts never automatically accept untrusted public-fork code.
+Executable Goal: [RM-V06A-LINUX-HEADLESS-NODE-001](../goals/RM-V06A-LINUX-HEADLESS-NODE-001.md).
 
-## v0.8 — Linux backend
+- [ ] Pure-Rust `rustls` HTTPS transport on Unix powering both Hub API and GitHub REST `runnermesh-admit` admission (zero OpenSSL ABI drift).
+- [ ] Protected `0700`/`0600` file credential store (+ systemd `LoadCredential`) and Unix Domain Socket IPC with `SO_PEERCRED` same-UID verification.
+- [ ] Headless Linux `runnermesh-agent` runtime (`SIGINT`/`SIGTERM`, `flock`, `/proc/stat` + `/proc/loadavg` metrics), `/proc` + `.runner` Runner observer, and delegated `cgroup v2` (`cpu.max`, `memory.current`, optional `memory.high` soft pressure, `nice`; strictly NO `memory.max` OOM hard-kill).
+- [ ] Cloud server (`linux-server`) co-location pressure guard protecting co-hosted services + standalone `linux-wsl2` auto-detection + Desktop Mesh `supply_profile` editor UI.
+- [ ] Independent `runnermesh-node-<ver>-linux-x64.tar.gz` package with systemd/JIT-compatible templates, SHA-256 provenance, and Ubuntu CI smoke verification.
 
-- [ ] systemd-based local lifecycle and work-root ownership appropriate to the execution identity.
-- [ ] cgroup v2 and other supported native resource-policy capabilities; truthful platform differences.
-- [ ] Shared typed policy/Agent interfaces, portable configuration/CLI and packaging/rollback.
-- [ ] Linux trusted dogfood and Windows regression gates.
+### v0.6-B — Windows ↔ WSL2 Host Bridge & P1 Attribution/GPU Perception (`0.6.0-rc.2` planned)
 
-## v0.9 — Outbound broker and scale-set integration
+Executable Goal: [RM-V06B-WSL2-BRIDGE-AND-DEEP-PERCEPTION-001](../goals/RM-V06B-WSL2-BRIDGE-AND-DEEP-PERCEPTION-001.md).
 
-- [ ] Authenticated outbound-only capacity/policy/capability/lifecycle control plane with scoped privileges.
-- [ ] Node/session leases, reconnect/partition/replay handling, recovery and cost/capacity caps.
-- [ ] Opt-in GitHub-native JIT/ephemeral registration and supported scale-set/ARC integration.
-- [ ] Distinct separation of persistent personal-workstation vs ephemeral execution trust.
-- [ ] Independent authorization/security review and bounded multi-node acceptance.
+- [ ] Offline read-only Windows ↔ WSL2 `host-activity-hint.json` TTL bridge (zero secrets, zero open ports, fail-closed on staleness) so WSL2 pauses & throttles within `< 2s` when Windows enters Work/Gaming/Zen/Battery.
+- [ ] Hub `parent_node_id` + `environment` shared-physical-host coordination awareness and Desktop parent-child WSL2 grouping.
+- [ ] P1 attribution-aware CPU/memory pressure (subtracting Runner Worker load on Windows & Linux to prevent self-CI oscillation) and read-only GPU utilization observation (strictly zero GPU hard caps).
+- [ ] Optional Linux workstation desktop probes (UPower/sysfs battery + session idle where available).
 
-## v1.0 — Workstation-aware CI Mesh GA
+## v0.7 — Demand Elasticity, Quiet Hours, Hub `/metrics`, Guided Updates & ARM64 (`0.7.0-rc.1` planned)
 
-- [ ] Versioned stable public CLI/config/IPC and migration/rollback contracts.
-- [ ] Complete first-run/operator docs, actionable Doctor, i18n and accessible daily controls.
-- [ ] Measured idle overhead, resource enforcement and foreground responsiveness with reproducible methodology.
-- [ ] Representative Windows + Linux, multi-node + broker failover, real trusted workflow qualification.
-- [ ] Independent trust/privacy/security review and release/provenance verification.
-- [ ] Sustained fleet dogfood, no known release-blocking P0/P1 defects, Owner-approved `v1.0.0` publication.
+Executable Goal: [RM-V07-DEMAND-ELASTICITY-AND-OPS-001](../goals/RM-V07-DEMAND-ELASTICITY-AND-OPS-001.md).
 
-**Definition of complete:** v1.0 meets the explicitly supported platform/feature matrix and the evidence above; it is not a claim of general-purpose scheduling, universal Windows/Linux feature parity, or arbitrary untrusted-workload safety.
+- [ ] Opt-in bounded demand-aware warm-target elasticity (`min_warm`..`max_warm`, redacted `POST /api/v1/coordination/demand-signal`, cooldown & TTL expiry; GitHub remains sole scheduler).
+- [ ] Quiet Hours / Off-Peak schedule weights (local & Mesh supply).
+- [ ] Authenticated, strictly redacted Hub Prometheus `/metrics` endpoint (zero paths/hostnames/secrets).
+- [ ] Opt-in release-channel update checker & guided transactional upgrade entry in Desktop/CLI (never silent auto-update).
+- [ ] Linux `aarch64` (ARM64) cross-built Hub and Linux Node artifacts.
+
+## v1.0 — Workstation + Cloud CI Mesh GA (`1.0.0-rc.1` → Owner-gated `v1.0.0`)
+
+Executable Goal: [RM-V10-GA-READINESS-AND-CONTRACT-FREEZE-001](../goals/RM-V10-GA-READINESS-AND-CONTRACT-FREEZE-001.md).
+
+- [ ] Versioned stable public CLI/config/IPC/Mesh/SQLite v1 LTS contracts with golden backward-compatibility & migration test suites.
+- [ ] Complete bilingual operator/first-run/troubleshooting guides, actionable `doctor`, and `CHANGELOG.md`.
+- [ ] Reproducible idle overhead, IPC latency, and Windows Job / Linux cgroup v2 enforcement benchmark suite.
+- [ ] Independent end-to-end trust/privacy/security audit with zero release-blocking P0/P1 defects.
+- [ ] Owner-gated heterogeneous multi-node live qualification (Cloud Linux Server + Windows + WSL2 + multi-workstation) and formal `v1.0.0` Tag/Release publication.
+
+**Definition of complete:** v1.0 meets the explicitly supported platform/feature matrix (Windows x64 Workstation + Linux x64/ARM64 Cloud Server & WSL2 + Linux Headless Hub for GitHub Actions) and the evidence above. Explicitly deferred beyond `v1.0`: D1 cross-controller handoff, Headscale/Tailscale overlay automation, untrusted public-fork ephemeral VM/container execution, macOS Node, MSIX/code-signing, Web Console, and non-GitHub CI backends.
 
 ## Engineering governance and estimates
 
-Use [AGENTS.md](../AGENTS.md), [QUALITY_GATES](../dev_governance_files/QUALITY_GATES.md), and the [active delivery plan](../goals/RM-V03-V05-DELIVERY-PLAN.md). One active Implementer (including AGY when explicitly assigned) owns each branch; independent reviewers are read-only; no simultaneous two-writer edits. Real service, runner registration, label/secret, production install/autostart, and release actions require explicit prepared Owner gates. Risk-selected tests and one settled candidate hosted CI replace routine repeated full-suite audits.
+Use [AGENTS.md](../AGENTS.md), [QUALITY_GATES](../dev_governance_files/QUALITY_GATES.md), and the [active v0.6–v1.0 delivery plan](../goals/RM-V06-V10-DELIVERY-PLAN.md). One active Implementer owns each branch; independent reviewers are read-only; no simultaneous two-writer edits. Real service, runner registration, label/secret, production install/autostart, cloud server provisioning, and public release actions require explicit prepared Owner gates. Risk-selected tests and one settled candidate hosted CI replace routine repeated full-suite audits.
 
-Current indicative active estimates: v0.3 6–10 h (12 h cap), v0.4-A 6–10 h, v0.4-B 4–8 h; v0.5 re-estimated after daily use. The earlier portfolio estimates are historical, not an active budget. Estimates exclude elapsed dogfood and Owner waits and are not acceptance evidence.
+Current indicative active source-engineering estimates: v0.6-A 10–14 h (18 h cap), v0.6-B 8–10 h (14 h cap), v0.7 8–12 h (16 h cap), v1.0 freeze & readiness 6–10 h (14 h cap). Estimates exclude CI wall-clock wait, multi-device dogfooding, and Owner authorization gates.
