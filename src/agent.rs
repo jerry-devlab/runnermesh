@@ -51,6 +51,50 @@ pub struct MultiRunnerDispatchSummary {
 /// The currently supported persisted Agent configuration schema.
 pub const CONFIG_SCHEMA_VERSION: u32 = 1;
 
+/// Positive, fail-closed proof that a runner record represents a disabled external
+/// `windows-service` whose local process observation affirmatively confirms zero active Workers.
+///
+/// Rejects `observation == None`, `Refused`/`Busy`/`Draining`, missing or `Unknown`/`Busy`
+/// `listener_state`, and incomplete/unavailable observation reason codes so `Unknown`/`Unavailable`
+/// never masquerades as `Idle`.
+pub fn is_verified_idle_disabled_external_service(record: &crate::RunnerRecordView) -> bool {
+    if record.backend_kind != "windows-service"
+        || record.desired_enabled
+        || matches!(
+            record.presentation_status,
+            RunnerPresentationStatus::Busy
+                | RunnerPresentationStatus::Draining
+                | RunnerPresentationStatus::Refused
+        )
+    {
+        return false;
+    }
+    let Some(obs) = record.observation.as_ref() else {
+        return false;
+    };
+    if obs.worker_present {
+        return false;
+    }
+    if !matches!(
+        obs.listener_state,
+        Some(DiscoveredLifecycle::Listening | DiscoveredLifecycle::Stopped)
+    ) {
+        return false;
+    }
+    if let Some(code) = obs.reason_code.as_ref().map(|r| r.as_str()) {
+        if matches!(
+            code,
+            "runners-process-evidence-incomplete"
+                | "runners-scm-query-unavailable"
+                | "runners-scm-state-unknown"
+                | "runners-service-binding-drift"
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Persistent user intent. Runtime process, link, probe, host, and derived
 /// admission observations deliberately do not appear here.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -3034,9 +3078,12 @@ where
 
     /// Defense-in-depth server-side check for `ExitForUpgrade { allow_observe_only_external_services: true }`.
     ///
-    /// Fails closed unless the Agent is healthy, zero active bound Workers exist, every enabled
-    /// runner is verified idle/drained, and any remaining `Unknown` record is strictly a disabled
-    /// external `windows-service` with verified `worker_present == false`.
+    /// Fails closed unless the Agent is healthy, zero active bound Workers exist, admission
+    /// lifecycle is not busy/draining/refused/withdrawal-blocked, and EVERY active enrolled
+    /// runner is strictly a disabled external `windows-service` with positive process-backed
+    /// idle observation (`worker_present == false`, `listener_state` `Listening|Stopped`, no
+    /// incomplete/unavailable observation reason code). Any enabled or user-session runner
+    /// falls through to standard `ExitAfterDrain` (`SetMode(Work)` + verified withdrawal).
     pub fn can_exit_with_observe_only_external_services(
         &mut self,
         snapshot: &AgentSnapshot,
@@ -3051,6 +3098,8 @@ where
                 | AdmissionLifecycleState::DrainPending
                 | AdmissionLifecycleState::WithdrawRequested
                 | AdmissionLifecycleState::Withdrawing
+                | AdmissionLifecycleState::Refused
+                | AdmissionLifecycleState::WithdrawalBlocked
         ) {
             return false;
         }
@@ -3076,36 +3125,9 @@ where
         if active_records.is_empty() {
             return false;
         }
-        for record in active_records {
-            if matches!(
-                record.presentation_status,
-                RunnerPresentationStatus::Busy | RunnerPresentationStatus::Draining
-            ) || record
-                .observation
-                .as_ref()
-                .is_some_and(|obs| obs.worker_present)
-            {
-                return false;
-            }
-            let obs_unknown = record.presentation_status == RunnerPresentationStatus::Unknown
-                || record.observation.as_ref().is_some_and(|obs| {
-                    matches!(obs.listener_state, Some(DiscoveredLifecycle::Unknown))
-                        || matches!(obs.scm_state, Some(DiscoveredLifecycle::Unknown))
-                });
-            if obs_unknown {
-                let is_verified_idle_disabled_external_service = record.backend_kind
-                    == "windows-service"
-                    && !record.desired_enabled
-                    && record
-                        .observation
-                        .as_ref()
-                        .is_some_and(|obs| !obs.worker_present);
-                if !is_verified_idle_disabled_external_service {
-                    return false;
-                }
-            }
-        }
-        true
+        active_records
+            .into_iter()
+            .all(is_verified_idle_disabled_external_service)
     }
 
     fn derive_multi_runner_admission_control(

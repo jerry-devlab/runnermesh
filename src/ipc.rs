@@ -501,7 +501,9 @@ fn connect_and_identify_peer(
                     std::thread::sleep(remaining.min(Duration::from_millis(20)));
                     continue;
                 }
-            } else if started.elapsed() < initial_not_found_grace {
+            } else if started.elapsed() < initial_not_found_grace
+                && remaining > Duration::from_millis(15)
+            {
                 // Initial probe may land in the sub-10ms gap between one-shot
                 // CreateNamedPipeW instances while Desktop/CLI polls are active.
                 std::thread::sleep(remaining.min(Duration::from_millis(15)));

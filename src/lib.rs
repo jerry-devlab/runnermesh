@@ -77,8 +77,9 @@ pub use admission::{
     RESERVED_ADMISSION_LABEL,
 };
 pub use agent::{
-    AdmissionBackendFactory, AdmissionCoordinatorFactory, AdmissionSelectorObservation,
-    AgentConfig, AgentCore, AgentCoreError, AgentObservation, AgentObserver, AgentReconciler,
+    is_verified_idle_disabled_external_service, AdmissionBackendFactory,
+    AdmissionCoordinatorFactory, AdmissionSelectorObservation, AgentConfig, AgentCore,
+    AgentCoreError, AgentObservation, AgentObserver, AgentReconciler,
     AuthoritativeMultiRunnerLifecycleBackend, BoundRunnerAdmissionCoordinator, ConfigStore,
     ConfigStoreError, FileConfigStore, GatedUserSessionProcessTransport,
     InProcessAdmissionCoordinator, InertUserSessionProcessTransport, LiveSessionExecutionGate,
