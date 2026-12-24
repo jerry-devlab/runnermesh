@@ -146,6 +146,8 @@ fn is_valid_commit_sha(raw: &str) -> bool {
 fn is_safe_archive_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 128
+        && name.as_bytes()[0].is_ascii_alphanumeric()
+        && (name.ends_with(".zip") || name.ends_with(".tar.gz"))
         && !name.contains("..")
         && !name.contains('/')
         && !name.contains('\\')
@@ -255,9 +257,11 @@ pub fn compare_semver_versions(a: &str, b: &str) -> Option<Ordering> {
     })
 }
 
-fn guided_command_for_target(target: &str, archive: &str, sha256: &str) -> String {
+fn guided_command_for_target(target: &str, version: &str, archive: &str, sha256: &str) -> String {
     if target.contains("windows") {
-        format!("runnermesh-package.exe update --package \"{archive}\" --expected-sha256 {sha256}")
+        format!(
+            "runnermesh-package.exe verify \"{archive}\" && runnermesh-package.exe install \"{archive}\" {sha256} \"%TEMP%\\runnermesh-stage\" \"%LOCALAPPDATA%\\RunnerMesh\" && runnermesh-package.exe activate \"%LOCALAPPDATA%\\RunnerMesh\" {version}"
+        )
     } else {
         format!(
             "sha256sum -c <<< \"{sha256}  {archive}\" && tar -xzf \"{archive}\" && sudo systemctl restart runnermesh-node"
@@ -396,6 +400,7 @@ pub fn evaluate_release_manifest_bytes(
                 "update-available-verified",
                 Some(guided_command_for_target(
                     current_target,
+                    &catalog.version,
                     &artifact.archive,
                     &artifact.sha256,
                 )),
@@ -486,7 +491,12 @@ pub fn evaluate_release_manifest_bytes(
             (
                 UpdateCheckStatus::UpdateAvailable,
                 "update-available-verified",
-                Some(guided_command_for_target(current_target, &asset.name, sha)),
+                Some(guided_command_for_target(
+                    current_target,
+                    &latest_ver,
+                    &asset.name,
+                    sha,
+                )),
             )
         } else {
             (UpdateCheckStatus::UpToDate, "update-already-current", None)

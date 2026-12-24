@@ -450,6 +450,7 @@ impl MeshHttpClient {
                 bearer,
                 body,
                 self.timeout,
+                MAX_HUB_RESPONSE_BYTES,
             )?
         } else {
             #[cfg(windows)]
@@ -462,6 +463,7 @@ impl MeshHttpClient {
                     bearer,
                     body,
                     self.timeout,
+                    MAX_HUB_RESPONSE_BYTES,
                 )?
             }
             #[cfg(unix)]
@@ -517,11 +519,29 @@ pub(crate) fn fetch_unauthenticated_json_url(
         parsed.base_path
     };
     let (status, bytes) = if !parsed.is_https {
-        execute_loopback_http(&parsed.host, parsed.port, "GET", &path, None, None, timeout)?
+        execute_loopback_http(
+            &parsed.host,
+            parsed.port,
+            "GET",
+            &path,
+            None,
+            None,
+            timeout,
+            max_bytes,
+        )?
     } else {
         #[cfg(windows)]
         {
-            execute_windows_https(&parsed.host, parsed.port, "GET", &path, None, None, timeout)?
+            execute_windows_https(
+                &parsed.host,
+                parsed.port,
+                "GET",
+                &path,
+                None,
+                None,
+                timeout,
+                max_bytes,
+            )?
         }
         #[cfg(unix)]
         {
@@ -558,6 +578,7 @@ pub(crate) fn fetch_unauthenticated_json_url(
     Ok(bytes)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_loopback_http(
     host: &str,
     port: u16,
@@ -566,6 +587,7 @@ fn execute_loopback_http(
     bearer: Option<&CredentialLease>,
     body: Option<&[u8]>,
     timeout: Duration,
+    max_response_bytes: usize,
 ) -> Result<(u16, Vec<u8>), MeshClientError> {
     let host_for_addr = if host.contains(':') {
         format!("[{host}]:{port}")
@@ -620,7 +642,7 @@ fn execute_loopback_http(
         match stream.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
-                if raw.len().saturating_add(n) > MAX_HUB_RESPONSE_BYTES + 16_384 {
+                if raw.len().saturating_add(n) > max_response_bytes + 16_384 {
                     return Err(MeshClientError::InvalidResponse("hub-response-too-large"));
                 }
                 raw.extend_from_slice(&chunk[..n]);
@@ -729,6 +751,7 @@ fn decode_chunked(mut data: &[u8]) -> Result<Vec<u8>, MeshClientError> {
 }
 
 #[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
 fn execute_windows_https(
     host: &str,
     port: u16,
@@ -737,6 +760,7 @@ fn execute_windows_https(
     bearer: Option<&CredentialLease>,
     body: Option<&[u8]>,
     timeout: Duration,
+    max_response_bytes: usize,
 ) -> Result<(u16, Vec<u8>), MeshClientError> {
     use std::ffi::c_void;
     use windows_sys::Win32::Networking::WinHttp::{
@@ -945,7 +969,7 @@ fn execute_windows_https(
             break;
         }
         let to_read = (avail as usize).min(16_384);
-        if out.len().saturating_add(to_read) > MAX_HUB_RESPONSE_BYTES {
+        if out.len().saturating_add(to_read) > max_response_bytes {
             return Err(MeshClientError::InvalidResponse("hub-response-too-large"));
         }
         let start = out.len();

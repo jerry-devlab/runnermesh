@@ -473,6 +473,7 @@
     coordNotice = ''
     coordBusy = true
     try {
+      const clampedMin = Math.max(0, Math.min(64, coordMinWarm))
       const saved = await meshUpdateCoordinationPolicy(
         viewerCfg.hub_url.trim(),
         mgrKey,
@@ -482,8 +483,8 @@
           enabled,
           target_warm_admitted_runners: Math.max(0, Math.min(64, coordTargetWarm)),
           demand_elasticity_enabled: coordDemandEnabled,
-          min_warm_admitted_runners: Math.max(0, Math.min(64, coordMinWarm)),
-          max_warm_admitted_runners: Math.max(Math.max(0, coordMinWarm), Math.min(64, coordMaxWarm)),
+          min_warm_admitted_runners: clampedMin,
+          max_warm_admitted_runners: Math.max(clampedMin, Math.min(64, coordMaxWarm)),
           demand_scale_up_cooldown_secs: Math.max(0, Math.min(3600, coordScaleUpCooldown)),
           demand_scale_down_cooldown_secs: Math.max(0, Math.min(3600, coordScaleDownCooldown)),
         },

@@ -2253,20 +2253,23 @@ impl HubStore {
             hourly_count,
             &demand_input,
         );
-        if policy.enabled
-            && policy.demand_elasticity_enabled
-            && demand_input.previous_effective_target
-                != Some(evaluation.target_warm_admitted_runners)
-        {
-            tx.execute(
-                "INSERT INTO demand_elasticity_state (id, effective_target_warm, last_changed_at_ms)
-                 VALUES (1, ?1, ?2)
-                 ON CONFLICT(id) DO UPDATE SET
-                     effective_target_warm = excluded.effective_target_warm,
-                     last_changed_at_ms = excluded.last_changed_at_ms",
-                params![i64::from(evaluation.target_warm_admitted_runners), now_ms as i64],
-            )
-            .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+        if policy.enabled && policy.demand_elasticity_enabled {
+            let baseline_unchanged = demand_input.previous_effective_target.is_none()
+                && evaluation.target_warm_admitted_runners == policy.min_warm_admitted_runners;
+            if !baseline_unchanged
+                && demand_input.previous_effective_target
+                    != Some(evaluation.target_warm_admitted_runners)
+            {
+                tx.execute(
+                    "INSERT INTO demand_elasticity_state (id, effective_target_warm, last_changed_at_ms)
+                     VALUES (1, ?1, ?2)
+                     ON CONFLICT(id) DO UPDATE SET
+                         effective_target_warm = excluded.effective_target_warm,
+                         last_changed_at_ms = excluded.last_changed_at_ms",
+                    params![i64::from(evaluation.target_warm_admitted_runners), now_ms as i64],
+                )
+                .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+            }
         }
 
         let mut emitted_command_ids = Vec::new();

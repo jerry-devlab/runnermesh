@@ -5334,6 +5334,11 @@ fn validate_schema(config: &AgentConfig) -> Result<(), ConfigStoreError> {
         .wsl_host_bridge
         .validate()
         .map_err(ConfigStoreError::InvalidConfig)?;
+    config.update_channel.validate().map_err(|code| {
+        ConfigStoreError::InvalidConfig(
+            ReasonCode::new(code).expect("static update channel reason code"),
+        )
+    })?;
     Ok(())
 }
 

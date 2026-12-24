@@ -99,8 +99,36 @@ fn update_checker_loopback_matrix_verifies_sha256_and_fails_closed() {
         .guided_upgrade_command
         .as_deref()
         .expect("guided upgrade command");
-    assert!(cmd.contains("runnermesh-package.exe update"));
+    assert!(cmd.contains("runnermesh-package.exe verify"));
+    assert!(cmd.contains("runnermesh-package.exe install"));
+    assert!(cmd.contains("runnermesh-package.exe activate"));
+    assert!(cmd.contains("0.7.0-rc.2"));
     assert!(cmd.contains(&valid_sha));
+
+    // Leading-dash archive name must be rejected fail-closed.
+    let catalog_dash_archive = serde_json::json!({
+        "schema_version": 1,
+        "channel": "rc",
+        "version": "0.8.0",
+        "commit": newer_commit,
+        "artifacts": [
+            {
+                "target": "x86_64-pc-windows-msvc",
+                "kind": "windows-desktop",
+                "archive": "-malicious.zip",
+                "sha256": valid_sha
+            }
+        ]
+    })
+    .to_string();
+    let res_dash = runnermesh::evaluate_release_manifest_bytes(
+        catalog_dash_archive.as_bytes(),
+        "0.7.0-rc.1",
+        &current_commit,
+        "x86_64-pc-windows-msvc",
+    );
+    assert_eq!(res_dash.status, UpdateCheckStatus::MalformedManifest);
+    assert_eq!(res_dash.reason_code, "update-manifest-archive-name-invalid");
 
     // 2. Up-to-date when version & commit match.
     let catalog_same = serde_json::json!({
