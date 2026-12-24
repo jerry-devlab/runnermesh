@@ -268,12 +268,14 @@ fn unix_uds_ipc_roundtrip_enforces_same_uid_permissions_and_single_instance_lock
     ));
 
     let store = MemoryConfigStore::new(AgentConfig::default());
-    let mut core = AgentCore::new(store, test_build());
-    let mut observer = StaticObserver(AgentObservation::unobserved());
-    let mut reconciler = NoopReconciler;
-    let snap = core
-        .observe_decide_reconcile(&mut observer, &mut reconciler, 1_000)
-        .expect("initial snapshot");
+    let mut core = AgentCore::new(
+        StaticObserver(AgentObservation::unobserved()),
+        NoopReconciler,
+        store,
+        test_build(),
+    )
+    .expect("construct AgentCore");
+    let snap = core.observe_decide_reconcile().expect("initial snapshot");
 
     let handle = std::thread::spawn(move || {
         server
