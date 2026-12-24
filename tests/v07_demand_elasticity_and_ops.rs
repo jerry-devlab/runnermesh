@@ -130,6 +130,37 @@ fn update_checker_loopback_matrix_verifies_sha256_and_fails_closed() {
     assert_eq!(res_dash.status, UpdateCheckStatus::MalformedManifest);
     assert_eq!(res_dash.reason_code, "update-manifest-archive-name-invalid");
 
+    // Malicious SemVer +build metadata or untrimmed/v-prefixed catalog versions MUST fail closed.
+    for bad_ver in ["0.8.0+build&calc.exe", "0.8.0+$(id)", " 0.8.0 ", "v0.8.0"] {
+        let catalog_bad_ver = serde_json::json!({
+            "schema_version": 1,
+            "channel": "rc",
+            "version": bad_ver,
+            "commit": newer_commit,
+            "artifacts": [
+                {
+                    "target": "x86_64-pc-windows-msvc",
+                    "kind": "windows-desktop",
+                    "archive": "runnermesh-desktop-0.8.0-windows-x64.zip",
+                    "sha256": valid_sha
+                }
+            ]
+        })
+        .to_string();
+        let res_bad_ver = runnermesh::evaluate_release_manifest_bytes(
+            catalog_bad_ver.as_bytes(),
+            "0.7.0-rc.1",
+            &current_commit,
+            "x86_64-pc-windows-msvc",
+        );
+        assert_eq!(
+            res_bad_ver.status,
+            UpdateCheckStatus::MalformedManifest,
+            "bad version `{bad_ver}` must be rejected"
+        );
+        assert!(res_bad_ver.guided_upgrade_command.is_none());
+    }
+
     // 2. Up-to-date when version & commit match.
     let catalog_same = serde_json::json!({
         "schema_version": 1,

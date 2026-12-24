@@ -202,8 +202,27 @@ impl PartialOrd for PrereleasePart {
 }
 
 fn parse_semver(raw: &str) -> Option<ParsedSemver> {
-    let trimmed = raw.trim().strip_prefix('v').unwrap_or(raw.trim());
-    let without_build = trimmed.split('+').next()?;
+    if raw.is_empty() || raw.len() > 64 || raw != raw.trim() {
+        return None;
+    }
+    let trimmed = raw.strip_prefix('v').unwrap_or(raw);
+    if trimmed.is_empty() || !trimmed.as_bytes()[0].is_ascii_digit() {
+        return None;
+    }
+    let without_build = match trimmed.split_once('+') {
+        Some((before, build)) => {
+            if build.is_empty() {
+                return None;
+            }
+            for seg in build.split('.') {
+                if seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+                    return None;
+                }
+            }
+            before
+        }
+        None => trimmed,
+    };
     let (core, pre_opt) = match without_build.split_once('-') {
         Some((c, p)) if !p.is_empty() => (c, Some(p)),
         Some(_) => return None,
@@ -260,7 +279,7 @@ pub fn compare_semver_versions(a: &str, b: &str) -> Option<Ordering> {
 fn guided_command_for_target(target: &str, version: &str, archive: &str, sha256: &str) -> String {
     if target.contains("windows") {
         format!(
-            "runnermesh-package.exe verify \"{archive}\" && runnermesh-package.exe install \"{archive}\" {sha256} \"%TEMP%\\runnermesh-stage\" \"%LOCALAPPDATA%\\RunnerMesh\" && runnermesh-package.exe activate \"%LOCALAPPDATA%\\RunnerMesh\" {version}"
+            "runnermesh-package.exe verify \"{archive}\" && runnermesh-package.exe install \"{archive}\" {sha256} \"%TEMP%\\runnermesh-stage\" \"%LOCALAPPDATA%\\RunnerMesh\" && runnermesh-package.exe activate \"%LOCALAPPDATA%\\RunnerMesh\" \"{version}\""
         )
     } else {
         format!(
@@ -319,6 +338,15 @@ pub fn evaluate_release_manifest_bytes(
                 current_commit,
                 current_target,
                 "update-manifest-schema-unsupported",
+            );
+        }
+        if catalog.version.starts_with('v') {
+            return base_result(
+                UpdateCheckStatus::MalformedManifest,
+                current_version,
+                current_commit,
+                current_target,
+                "update-manifest-version-invalid",
             );
         }
         let Some(ver_ord) = compare_semver_versions(current_version, &catalog.version) else {
@@ -428,12 +456,29 @@ pub fn evaluate_release_manifest_bytes(
 
     // 2. Fallback: GitHub Releases API JSON (`tag_name`, `assets[].digest = "sha256:..."`).
     if let Ok(gh) = serde_json::from_slice::<GithubReleasePayload>(raw_bytes) {
+        if gh.tag_name != gh.tag_name.trim() {
+            return base_result(
+                UpdateCheckStatus::MalformedManifest,
+                current_version,
+                current_commit,
+                current_target,
+                "update-manifest-version-invalid",
+            );
+        }
         let latest_ver = gh
             .tag_name
-            .trim()
             .strip_prefix('v')
-            .unwrap_or(gh.tag_name.trim())
+            .unwrap_or(&gh.tag_name)
             .to_owned();
+        if latest_ver.starts_with('v') {
+            return base_result(
+                UpdateCheckStatus::MalformedManifest,
+                current_version,
+                current_commit,
+                current_target,
+                "update-manifest-version-invalid",
+            );
+        }
         let Some(ver_ord) = compare_semver_versions(current_version, &latest_ver) else {
             return base_result(
                 UpdateCheckStatus::MalformedManifest,
