@@ -173,6 +173,28 @@ const grouped = groupMeshNodesByParent([nodes[1], wslChildNode, nodes[0]])
 assert(grouped.length === 3, 'all 3 nodes preserved after grouping')
 assert(grouped[1].node.node_id === 'node-alpha-0001' && !grouped[1].isChild, 'parent workstation appears as root')
 assert(grouped[2].node.node_id === 'node-wsl-child-0003' && grouped[2].isChild && grouped[2].parentAlias === 'Studio-A', 'WSL2 child grouped directly beneath parent')
+
+// Mutual parent cycle MUST NEVER drop nodes from the fleet list.
+const cycleA: MeshNodeView = {
+  ...wslChildNode,
+  node_id: 'node-cycle-a',
+  latest_snapshot: {
+    ...wslChildNode.latest_snapshot!,
+    node_id: 'node-cycle-a',
+    host: { ...wslChildNode.latest_snapshot!.host, parent_node_id: 'node-cycle-b' },
+  },
+}
+const cycleB: MeshNodeView = {
+  ...wslChildNode,
+  node_id: 'node-cycle-b',
+  latest_snapshot: {
+    ...wslChildNode.latest_snapshot!,
+    node_id: 'node-cycle-b',
+    host: { ...wslChildNode.latest_snapshot!.host, parent_node_id: 'node-cycle-a' },
+  },
+}
+const cycleGrouped = groupMeshNodesByParent([cycleA, cycleB])
+assert(cycleGrouped.length === 2, 'mutual parent cycle preserves all nodes')
 assert(
   validateSupplyProfile({ ...disabledPublish, priority_weight: 0 }, 'en') !== null,
   'priority weight 0 rejected',

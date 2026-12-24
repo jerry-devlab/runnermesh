@@ -21,6 +21,7 @@ use runnermesh_protocol::{
 struct CandidateNode {
     node_id: String,
     physical_host_key: String,
+    parent_host_not_idle: bool,
     priority_weight: u16,
     on_ac_power: bool,
     cpu_headroom: u8,
@@ -144,12 +145,20 @@ pub fn evaluate_fleet_coordination(
             .parent_node_id
             .clone()
             .unwrap_or_else(|| node.node_id.clone());
+        let parent_host_not_idle = snap
+            .host
+            .parent_node_id
+            .as_deref()
+            .and_then(|pid| nodes_by_id.get(pid))
+            .is_some_and(|parent_node| !is_parent_host_idle(parent_node));
         if matches_required_tags {
-            total_admitted_idle += node_admitted_idle;
-            total_busy += node_busy;
-            if node_admitted_idle > 0 {
-                admitted_idle_physical_hosts.insert(physical_host_key.clone());
+            if !parent_host_not_idle {
+                total_admitted_idle += node_admitted_idle;
+                if node_admitted_idle > 0 {
+                    admitted_idle_physical_hosts.insert(physical_host_key.clone());
+                }
             }
+            total_busy += node_busy;
         }
 
         // Eligibility gates (strict triple opt-in + local sovereignty + freshness/health/budget).
@@ -234,16 +243,17 @@ pub fn evaluate_fleet_coordination(
             continue;
         }
         // v0.6-B shared-physical-host guard: when a WSL2 child declares `parent_node_id`
-        // present in the Hub fleet, exclude it when the parent workstation is non-idle/offline/Zen.
-        if let Some(parent_id) = snap.host.parent_node_id.as_deref() {
-            if let Some(parent_node) = nodes_by_id.get(parent_id) {
-                if !is_parent_host_idle(parent_node) {
-                    skipped_nodes.push(CoordinationNodeSkip {
-                        node_id: node.node_id.clone(),
-                        reason_code: "parent-host-not-idle".to_owned(),
-                    });
-                    continue;
-                }
+        // present in the Hub fleet and its parent workstation is non-idle/offline/Zen:
+        // - Always exclude from deficit fill (`parent-host-not-idle`).
+        // - If the child is currently admitted idle with 0 busy workers (bridge off/lagging),
+        //   keep it eligible for safe parent-busy pause instead of masking capacity!
+        if parent_host_not_idle {
+            skipped_nodes.push(CoordinationNodeSkip {
+                node_id: node.node_id.clone(),
+                reason_code: "parent-host-not-idle".to_owned(),
+            });
+            if node_admitted_idle == 0 || node_busy > 0 {
+                continue;
             }
         }
         let effective_cpu_pct = snap
@@ -317,6 +327,7 @@ pub fn evaluate_fleet_coordination(
         candidates.push(CandidateNode {
             node_id: node.node_id.clone(),
             physical_host_key,
+            parent_host_not_idle,
             priority_weight: supply.priority_weight,
             on_ac_power,
             cpu_headroom,
@@ -329,7 +340,10 @@ pub fn evaluate_fleet_coordination(
         });
     }
 
-    let eligible_nodes = candidates.len();
+    let eligible_nodes = candidates
+        .iter()
+        .filter(|c| !c.parent_host_not_idle)
+        .count();
     let effective_admitted_idle = total_admitted_idle
         .saturating_add(in_flight_fills)
         .saturating_sub(in_flight_trims);
@@ -359,13 +373,44 @@ pub fn evaluate_fleet_coordination(
         };
     }
 
+    // Proactively pause any admitted-idle WSL2 child whose parent host is busy/offline
+    // (never touching nodes with busy Workers).
+    let mut busy_parent_admitted: Vec<CandidateNode> = candidates
+        .iter()
+        .filter(|c| {
+            c.parent_host_not_idle
+                && c.currently_admitted_idle > 0
+                && c.currently_busy == 0
+                && !c.currently_paused_by_coord
+        })
+        .cloned()
+        .collect();
+    busy_parent_admitted.sort_by(|a, b| a.node_id.cmp(&b.node_id));
+    for cand in busy_parent_admitted {
+        if (planned_actions.len() as u32) >= remaining_budget {
+            rate_limited = true;
+            break;
+        }
+        planned_actions.push(CoordinationActionPlan {
+            target_node_id: cand.node_id,
+            admit_preferred: false,
+            lease_ttl_secs: policy.lease_ttl_secs,
+            expected_policy_revision: Some(cand.policy_revision),
+            reason_code: "parent-host-not-idle".to_owned(),
+        });
+    }
+
     if warm_gap > 0 {
         // Deficit: release coordination pause on highest-priority locally-idle paused candidates,
-        // preferring distinct physical hosts first so sibling WSL2/parent nodes sharing one physical
-        // workstation are not double-counted as independent warm redundancy when another host exists.
+        // strictly excluding `parent_host_not_idle` children and preferring distinct physical hosts first.
         let mut paused: Vec<CandidateNode> = candidates
             .into_iter()
-            .filter(|c| c.currently_paused_by_coord && c.currently_busy == 0 && c.locally_idle)
+            .filter(|c| {
+                !c.parent_host_not_idle
+                    && c.currently_paused_by_coord
+                    && c.currently_busy == 0
+                    && c.locally_idle
+            })
             .collect();
         paused.sort_by(|a, b| {
             let a_already_active = admitted_idle_physical_hosts.contains(&a.physical_host_key);
@@ -432,7 +477,8 @@ pub fn evaluate_fleet_coordination(
         let mut surplus: Vec<CandidateNode> = candidates
             .into_iter()
             .filter(|c| {
-                c.currently_admitted_idle > 0
+                !c.parent_host_not_idle
+                    && c.currently_admitted_idle > 0
                     && c.currently_busy == 0
                     && !c.currently_paused_by_coord
             })
@@ -1075,5 +1121,59 @@ mod tests {
             eval.planned_actions[0].target_node_id, "node-linux-host-0005",
             "distinct physical host must be preferred over sibling on already-active physical host"
         );
+
+        // 3. Admitted-idle WSL2 child on a busy parent MUST NOT mask a deficit and MUST be paused.
+        let mut wsl_admitted_on_busy = build_node(NodeFixture {
+            id: "node-wsl-leak-0006",
+            weight: 900,
+            admitted_idle: true,
+            paused_by_coord: false,
+            ..Default::default()
+        });
+        wsl_admitted_on_busy
+            .latest_snapshot
+            .as_mut()
+            .unwrap()
+            .host
+            .parent_node_id = Some("node-parent-00000001".to_owned());
+        let mut parent_busy_2 = build_node(NodeFixture {
+            id: "node-parent-00000001",
+            weight: 100,
+            admitted_idle: false,
+            ..Default::default()
+        });
+        parent_busy_2
+            .latest_snapshot
+            .as_mut()
+            .unwrap()
+            .activity
+            .effective_activity = "GAMING".to_owned();
+        parent_busy_2
+            .latest_snapshot
+            .as_mut()
+            .unwrap()
+            .policy
+            .allow_new_work = false;
+        let eval2 = evaluate_fleet_coordination(
+            610_000,
+            &CoordinationPolicy {
+                enabled: true,
+                target_warm_admitted_runners: 1,
+                ..CoordinationPolicy::default()
+            },
+            false,
+            &[parent_busy_2, wsl_admitted_on_busy],
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            0,
+        );
+        assert_eq!(eval2.admitted_idle_runners, 0);
+        assert_eq!(eval2.warm_gap, 1);
+        assert!(eval2.planned_actions.iter().any(|a| {
+            a.target_node_id == "node-wsl-leak-0006"
+                && !a.admit_preferred
+                && a.reason_code == "parent-host-not-idle"
+        }));
     }
 }

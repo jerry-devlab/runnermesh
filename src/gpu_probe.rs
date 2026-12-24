@@ -299,13 +299,19 @@ mod windows_pdh {
                 return GpuSample::unavailable("gpu-counters-unavailable");
             }
 
-            let mut raw = vec![0u8; buf_size as usize];
-            let items_ptr = raw.as_mut_ptr() as *mut PdhFmtCounterValueItemW;
+            let alloc_words = (buf_size as usize).div_ceil(std::mem::size_of::<u64>());
+            let alloc_bytes = alloc_words.saturating_mul(std::mem::size_of::<u64>());
+            debug_assert!(
+                std::mem::align_of::<PdhFmtCounterValueItemW>() <= std::mem::align_of::<u64>()
+            );
+            let mut raw = vec![0u64; alloc_words];
+            let items_ptr = raw.as_mut_ptr().cast::<PdhFmtCounterValueItemW>();
+            let mut out_buf_size = alloc_bytes as u32;
             let status2 = unsafe {
                 (self.get_array)(
                     self.counter,
                     PDH_FMT_DOUBLE,
-                    &mut buf_size,
+                    &mut out_buf_size,
                     &mut item_count,
                     items_ptr,
                 )
@@ -314,8 +320,9 @@ mod windows_pdh {
                 return GpuSample::unavailable("gpu-counters-unavailable");
             }
 
+            let usable_bytes = alloc_bytes.min(out_buf_size as usize);
             let count = (item_count as usize)
-                .min((buf_size as usize) / std::mem::size_of::<PdhFmtCounterValueItemW>());
+                .min(usable_bytes / std::mem::size_of::<PdhFmtCounterValueItemW>());
             let mut vals = Vec::with_capacity(count);
             for i in 0..count {
                 let item = unsafe { ptr::read_unaligned(items_ptr.add(i)) };

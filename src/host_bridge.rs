@@ -137,7 +137,7 @@ pub fn write_host_activity_hint_atomic(path: &Path, hint: &HostActivityHint) -> 
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o644)
+        opts.mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
     }
 

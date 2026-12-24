@@ -281,7 +281,7 @@ pub fn build_mesh_snapshot_upload(
         memory_available_mib: snapshot.host_metrics.and_then(|m| m.memory_available_mib),
         environment: snapshot.host_environment.clone(),
         load_avg_1m_x100: snapshot.host_metrics.and_then(|m| m.load_avg_1m_x100),
-        parent_node_id: snapshot.parent_node_id.clone(),
+        parent_node_id: snapshot.parent_node_id.clone().filter(|pid| pid != node_id),
         gpu_utilization_percent: snapshot
             .host_metrics
             .and_then(|m| m.gpu_utilization_percent)

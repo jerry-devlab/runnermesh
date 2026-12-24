@@ -4019,9 +4019,11 @@ where
                     r.backend,
                     crate::RegistryBackendBinding::WindowsService { .. }
                 )
-            });
+            }) || self.observation.execution_identity
+                == ExecutionIdentityEvidence::Mismatch;
             let mut owned_worker_pids = Vec::new();
             let mut runner_mem_mib: u64 = 0;
+            let mut has_unattributed_tree = false;
             let statuses = if !self.external_resource_statuses.is_empty() {
                 self.external_resource_statuses.clone()
             } else {
@@ -4030,14 +4032,30 @@ where
             for st in &statuses {
                 if let Some(pid) = st.tracked_worker_pid {
                     owned_worker_pids.push(pid);
+                    // Only single-process worker trees are fully covered by PID-only delta ticks;
+                    // if descendant build processes exist or enforcement is ObserveOnly/Refused,
+                    // report attribution incomplete truthfully rather than under-counting CI CPU.
+                    if st.tracked_process_count > 1
+                        || matches!(
+                            st.effective_state,
+                            crate::ResourceEnforcementState::ObserveOnly
+                                | crate::ResourceEnforcementState::Refused
+                        )
+                    {
+                        has_unattributed_tree = true;
+                    }
                 }
                 if let Some(bytes) = st.memory_working_set_bytes {
                     runner_mem_mib = runner_mem_mib.saturating_add(bytes >> 20);
                 }
             }
+            if self.observation.runner_phase == RunnerPhase::Busy && owned_worker_pids.is_empty() {
+                has_unattributed_tree = true;
+            }
+            let can_attribute = !has_external_service && !has_unattributed_tree;
             let (runner_cpu_pct, all_readable) = self
                 .host_metrics_sampler
-                .sample_runner_cpu_attribution(&owned_worker_pids, !has_external_service);
+                .sample_runner_cpu_attribution(&owned_worker_pids, can_attribute);
             let sample = self.host_metrics_sampler.last_sample();
             let gpu_sample = self.host_metrics_sampler.last_gpu_sample();
             evidence.pressure = crate::compute_attributed_pressure(
@@ -4046,7 +4064,7 @@ where
                 sample.memory_available_mib,
                 runner_cpu_pct,
                 Some(runner_mem_mib),
-                !has_external_service && all_readable,
+                can_attribute && all_readable,
                 gpu_sample.validity,
                 gpu_sample.utilization_percent,
                 now_ms,
@@ -4110,6 +4128,14 @@ where
                     .clone()
                     .unwrap_or_else(|| static_reason("wsl-host-busy-protect"));
                 decision.reason_code = wsl_reason.clone();
+                eval.status.effective_activity = wsl_eval
+                    .host_activity
+                    .unwrap_or(crate::EffectiveActivityContext::Unknown);
+                if let Some(power) = wsl_eval.host_power {
+                    eval.status.power_context = power;
+                }
+                eval.status.evidence_fresh = wsl_eval.fresh;
+                eval.status.reason_code = Some(wsl_reason.clone());
                 if let Some(profile) = wsl_eval.recommended_resource_profile {
                     eval.resource_target = crate::ResolvedResourceTarget {
                         profile,
@@ -4142,7 +4168,7 @@ where
                 && host_env == crate::ENV_LINUX_WSL2
                 && !self.config.auto_policy.enhanced_enabled
             {
-                // Fresh WSL2 host-idle hint clears admission on linux-wsl2 under Auto Lite.
+                // Fresh WSL2 host-idle hint clears admission AND synchronizes Idle activity/profile.
                 let any_active_probe = effective_probes
                     .iter()
                     .any(|p| p.enabled && p.runtime_state == crate::ProbeRuntimeState::Active);
@@ -4151,6 +4177,21 @@ where
                     decision.drain_requested = false;
                     decision.desired_node_state = crate::NodeState::Full;
                     decision.reason_code = static_reason("wsl-host-idle-clear");
+                    eval.status.effective_activity = crate::EffectiveActivityContext::Idle;
+                    eval.status.power_context = wsl_eval
+                        .host_power
+                        .unwrap_or(crate::PowerContextSummary::Ac);
+                    eval.status.evidence_fresh = true;
+                    eval.status.reason_code = Some(static_reason("wsl-host-idle-clear"));
+                    eval.resource_target = crate::ResolvedResourceTarget {
+                        profile: crate::ResourcePolicyProfileKey::Idle,
+                        policy: self
+                            .config
+                            .resource_policy
+                            .profile(crate::ResourcePolicyProfileKey::Idle)
+                            .clone(),
+                        reason_code: static_reason("resource-auto-idle"),
+                    };
                 }
             }
         }

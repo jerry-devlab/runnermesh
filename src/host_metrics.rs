@@ -123,9 +123,11 @@ impl HostMetricsSampler {
     }
 
     /// Samples delta CPU% (`0..=100`) consumed by owned Runner Worker PIDs and updates
-    /// `last_sample.non_runner_cpu_percent` ONLY when every PID is provably readable.
+    /// `last_sample.non_runner_cpu_percent` ONLY when every PID is provably readable AND has
+    /// a monotonic prior baseline sample (`cur_ticks >= prev_ticks`).
     ///
-    /// Returns `(runner_cpu_percent, all_readable)`.
+    /// On unprimed warmup ticks, counter wrap/PID reuse, or missing host delta, still seeds
+    /// `prev_runner_proc_ticks` and returns `(None, false)` rather than fabricating `0%` runner CPU.
     pub fn sample_runner_cpu_attribution(
         &mut self,
         owned_worker_pids: &[u32],
@@ -141,17 +143,20 @@ impl HostMetricsSampler {
             self.last_sample.non_runner_cpu_percent = self.last_sample.cpu_utilization_percent;
             return (Some(0), true);
         }
-        let Some(host_total_delta) = self.last_total_cpu_delta.filter(|&d| d > 0) else {
-            return (None, true);
-        };
         let mut next_map = std::collections::BTreeMap::new();
         let mut runner_delta: u128 = 0;
         let mut all_ok = true;
+        let mut all_primed = true;
         for &pid in owned_worker_pids {
             if let Some(cur_ticks) = read_process_cpu_ticks(pid) {
-                if let Some(&prev_ticks) = self.prev_runner_proc_ticks.get(&pid) {
-                    if let Some(d) = cur_ticks.checked_sub(prev_ticks) {
-                        runner_delta = runner_delta.saturating_add(u128::from(d));
+                match self.prev_runner_proc_ticks.get(&pid) {
+                    Some(&prev_ticks) if cur_ticks >= prev_ticks => {
+                        runner_delta =
+                            runner_delta.saturating_add(u128::from(cur_ticks - prev_ticks));
+                    }
+                    _ => {
+                        // First tick for this PID or PID-reuse/counter wrap: cannot attribute delta yet.
+                        all_primed = false;
                     }
                 }
                 next_map.insert(pid, cur_ticks);
@@ -160,7 +165,11 @@ impl HostMetricsSampler {
             }
         }
         self.prev_runner_proc_ticks = next_map;
-        if !all_ok {
+        let Some(host_total_delta) = self.last_total_cpu_delta.filter(|&d| d > 0) else {
+            self.last_sample.non_runner_cpu_percent = None;
+            return (None, false);
+        };
+        if !all_ok || !all_primed {
             self.last_sample.non_runner_cpu_percent = None;
             return (None, false);
         }

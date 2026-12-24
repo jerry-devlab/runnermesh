@@ -9,8 +9,8 @@
 //! - Distinguishes `Valid`, `Stale`, `Unavailable`, `Disabled`, and `Unknown` explicitly;
 //!   `Unknown` and `Unavailable` never masquerade as `Inactive` or `Idle`.
 //! - Never guesses gaming activity from CPU/GPU utilization alone.
-//! - P1 attribution-aware CPU/memory pressure and read-only GPU telemetry are explicitly
-//!   deferred with a typed `Unavailable` placeholder (`pressure-probe-deferred-p1`).
+//! - P1 attribution-aware CPU/memory pressure and read-only GPU telemetry (v0.6-B)
+//!   subtract owned Worker load ONLY when provably complete and never impose GPU hard caps.
 
 use std::collections::BTreeSet;
 use std::path::Path;

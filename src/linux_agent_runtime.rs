@@ -158,6 +158,7 @@ impl StateDirFlockGuard {
 pub struct LinuxRuntimeObserver {
     runner_home: Option<PathBuf>,
     runner_observer: OfficialRunnerObserver<LinuxRunnerSource>,
+    start_instant: Instant,
 }
 
 impl LinuxRuntimeObserver {
@@ -166,6 +167,7 @@ impl LinuxRuntimeObserver {
         Self {
             runner_home,
             runner_observer: OfficialRunnerObserver::new(source),
+            start_instant: Instant::now(),
         }
     }
 
@@ -191,9 +193,10 @@ impl AgentObserver for LinuxRuntimeObserver {
             _ => HardSafetyState::Clear,
         };
 
-        let mut ws_evidence = crate::WorkstationEvidence::unavailable(0);
-        let power = crate::probe_linux_workstation_power(0);
-        let session = crate::probe_linux_workstation_session(0);
+        let now_ms = self.start_instant.elapsed().as_millis() as u64;
+        let mut ws_evidence = crate::WorkstationEvidence::unavailable(now_ms);
+        let power = crate::probe_linux_workstation_power(now_ms);
+        let session = crate::probe_linux_workstation_session(now_ms);
         if power.validity == crate::ObservationValidity::Valid
             || session.validity == crate::ObservationValidity::Valid
         {
@@ -340,6 +343,8 @@ pub fn run_linux_headless_agent(launch: LinuxAgentLaunchConfig) -> Result<(), St
                                     );
                                     guard.set_external_resource_statuses(vec![status]);
                                 }
+                            } else {
+                                guard.set_external_resource_statuses(Vec::new());
                             }
                         }
                     }

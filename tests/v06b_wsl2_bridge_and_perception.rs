@@ -151,6 +151,15 @@ fn windows_writer_and_wsl2_reader_coordinate_idle_busy_and_stale_fail_closed() {
         idle_snap.admission.reason_code.as_str(),
         "wsl-host-idle-clear"
     );
+    assert_eq!(
+        idle_snap.active_resource_profile,
+        ResourcePolicyProfileKey::Idle
+    );
+    assert_eq!(
+        idle_snap.auto_policy_status.effective_activity,
+        EffectiveActivityContext::Idle
+    );
+    assert!(idle_snap.auto_policy_status.evidence_fresh);
     let upload = build_mesh_snapshot_upload(
         &idle_snap,
         &[],

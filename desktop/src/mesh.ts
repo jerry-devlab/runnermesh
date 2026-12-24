@@ -420,15 +420,27 @@ export function groupMeshNodesByParent(nodes: MeshNodeView[]): GroupedMeshNode[]
   }
 
   const ordered: GroupedMeshNode[] = []
+  const visited = new Set<string>()
   for (const root of roots) {
+    if (visited.has(root.node_id)) continue
+    visited.add(root.node_id)
     ordered.push({ node: root, isChild: false, parentAlias: null })
     const children = childrenByParent.get(root.node_id) ?? []
     for (const child of children) {
+      if (visited.has(child.node_id)) continue
+      visited.add(child.node_id)
       ordered.push({
         node: child,
         isChild: true,
         parentAlias: root.display_alias ?? root.node_id,
       })
+    }
+  }
+  // Never drop nodes participating in mutual parent cycles or depth >= 2 chains.
+  for (const n of nodes) {
+    if (!visited.has(n.node_id)) {
+      visited.add(n.node_id)
+      ordered.push({ node: n, isChild: false, parentAlias: null })
     }
   }
   return ordered

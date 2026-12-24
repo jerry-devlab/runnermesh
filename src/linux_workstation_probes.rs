@@ -181,6 +181,7 @@ pub fn probe_linux_workstation_session(now_ms: u64) -> SessionEvidence {
         if !has_display
             || session_id.is_empty()
             || session_id.len() > 64
+            || !session_id.as_bytes()[0].is_ascii_alphanumeric()
             || !session_id
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
@@ -193,16 +194,31 @@ pub fn probe_linux_workstation_session(now_ms: u64) -> SessionEvidence {
                 reason_code: Some(static_reason("linux-session-probe-unavailable")),
             };
         }
-        let Ok(out) = std::process::Command::new("loginctl")
+        let loginctl_bin = ["/usr/bin/loginctl", "/bin/loginctl"]
+            .into_iter()
+            .find(|p| Path::new(p).is_file());
+        let Some(loginctl_bin) = loginctl_bin else {
+            return SessionEvidence {
+                validity: ObservationValidity::Unavailable,
+                state: WorkstationSessionState::Unavailable,
+                resumed_at_ms: None,
+                observed_at_ms: now_ms,
+                reason_code: Some(static_reason("linux-session-probe-unavailable")),
+            };
+        };
+        let Ok(mut child) = std::process::Command::new(loginctl_bin)
             .args([
                 "show-session",
-                &session_id,
                 "-p",
                 "LockedHint",
                 "-p",
                 "State",
+                "--",
+                &session_id,
             ])
-            .output()
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
         else {
             return SessionEvidence {
                 validity: ObservationValidity::Unavailable,
@@ -212,7 +228,30 @@ pub fn probe_linux_workstation_session(now_ms: u64) -> SessionEvidence {
                 reason_code: Some(static_reason("linux-session-probe-unavailable")),
             };
         };
-        if !out.status.success() {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break Some(st),
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+            }
+        };
+        let Some(status) = status else {
+            return SessionEvidence {
+                validity: ObservationValidity::Unavailable,
+                state: WorkstationSessionState::Unavailable,
+                resumed_at_ms: None,
+                observed_at_ms: now_ms,
+                reason_code: Some(static_reason("linux-session-probe-unavailable")),
+            };
+        };
+        if !status.success() {
             return SessionEvidence {
                 validity: ObservationValidity::Unavailable,
                 state: WorkstationSessionState::Unavailable,
@@ -221,7 +260,12 @@ pub fn probe_linux_workstation_session(now_ms: u64) -> SessionEvidence {
                 reason_code: Some(static_reason("linux-session-probe-unavailable")),
             };
         }
-        parse_loginctl_session_output(&String::from_utf8_lossy(&out.stdout), now_ms)
+        let mut stdout = String::new();
+        if let Some(mut out) = child.stdout.take() {
+            use std::io::Read;
+            let _ = out.take(4096).read_to_string(&mut stdout);
+        }
+        parse_loginctl_session_output(&stdout, now_ms)
     }
     #[cfg(not(target_os = "linux"))]
     {
