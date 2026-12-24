@@ -61,10 +61,7 @@ fn is_parent_host_idle(parent: &MeshNodeView) -> bool {
             .activity
             .power_context
             .eq_ignore_ascii_case("low-battery");
-    if on_low_battery || !snap.policy.allow_new_work {
-        return false;
-    }
-    true
+    !on_low_battery && snap.policy.allow_new_work
 }
 
 /// Evaluates current fleet supply against `policy` and produces bounded, deterministic
