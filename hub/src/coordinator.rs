@@ -292,15 +292,17 @@ pub fn evaluate_fleet_coordination(
 
         if in_flight_coord_nodes.contains(&node.node_id) {
             // Only count in-flight CoordinationHints for fresh, non-revoked, tag-matching,
-            // eligible Online nodes, weighted by their actual runner contribution so stale/offline
-            // or busy nodes never inflate supply or create phantom deficits.
-            if let Some(&admit_preferred) = in_flight_coord_hints.get(&node.node_id) {
-                if admit_preferred {
-                    if currently_paused_by_coord && node_busy == 0 && locally_idle {
-                        in_flight_fills = in_flight_fills.saturating_add(potential_runners);
+            // eligible Online nodes whose parent host is idle, weighted by their actual runner
+            // contribution so stale/offline/busy-parent nodes never inflate supply or create phantom deficits.
+            if !parent_host_not_idle {
+                if let Some(&admit_preferred) = in_flight_coord_hints.get(&node.node_id) {
+                    if admit_preferred {
+                        if currently_paused_by_coord && node_busy == 0 && locally_idle {
+                            in_flight_fills = in_flight_fills.saturating_add(potential_runners);
+                        }
+                    } else if node_busy == 0 && node_admitted_idle > 0 {
+                        in_flight_trims = in_flight_trims.saturating_add(node_admitted_idle);
                     }
-                } else if node_busy == 0 && node_admitted_idle > 0 {
-                    in_flight_trims = in_flight_trims.saturating_add(node_admitted_idle);
                 }
             }
             skipped_nodes.push(CoordinationNodeSkip {

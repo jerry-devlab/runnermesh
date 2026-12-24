@@ -261,7 +261,7 @@ pub fn probe_linux_workstation_session(now_ms: u64) -> SessionEvidence {
             };
         }
         let mut stdout = String::new();
-        if let Some(mut out) = child.stdout.take() {
+        if let Some(out) = child.stdout.take() {
             use std::io::Read;
             let _ = out.take(4096).read_to_string(&mut stdout);
         }
