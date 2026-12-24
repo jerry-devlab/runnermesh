@@ -99,6 +99,38 @@ fn linux_server_profile_admits_baseline_and_honors_zen_and_manual_modes() {
     let maint_snap = core.observe_decide_reconcile().unwrap();
     assert!(!maint_snap.admission.allow_new_work);
 
+    // Explicit Enhanced Auto protection rules are NEVER overridden by linux-server baseline.
+    let mut enhanced_cfg = AgentConfig {
+        node_profile: NodeProfile::LinuxServer,
+        ..AgentConfig::default()
+    };
+    enhanced_cfg.auto_policy.enhanced_enabled = true;
+    let mut enhanced_obs = AgentObservation::unobserved();
+    enhanced_obs.hard_safety = HardSafetyState::Clear;
+    enhanced_obs.runner_phase = RunnerPhase::Listening;
+    enhanced_obs.workstation_evidence = Some(runnermesh::WorkstationEvidence {
+        power: runnermesh::PowerEvidence {
+            validity: runnermesh::ObservationValidity::Valid,
+            source: runnermesh::PowerSourceState::Battery,
+            battery_percent: Some(30),
+            observed_at_ms: 1_000,
+            reason_code: None,
+        },
+        ..runnermesh::WorkstationEvidence::unavailable(1_000)
+    });
+    let mut enhanced_core = AgentCore::new(
+        StaticObserver(enhanced_obs),
+        NoopReconciler,
+        MemoryConfigStore::new(enhanced_cfg),
+        test_build(),
+    )
+    .unwrap();
+    let enhanced_snap = enhanced_core.observe_decide_reconcile().unwrap();
+    assert!(
+        !enhanced_snap.admission.allow_new_work,
+        "Enhanced Auto protection must not be overridden by linux-server baseline"
+    );
+
     // Upload snapshot preserves environment and validates cleanly.
     let upload = build_mesh_snapshot_upload(
         &snap,

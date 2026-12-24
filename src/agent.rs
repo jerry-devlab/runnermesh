@@ -3979,11 +3979,18 @@ where
                 decision.reason_code = guard_eval
                     .reason_code
                     .unwrap_or_else(|| static_reason("server-colocation-host-pressure"));
-            } else if host_env == crate::ENV_LINUX_SERVER {
-                decision.allow_new_work = true;
-                decision.drain_requested = false;
-                decision.desired_node_state = crate::NodeState::Full;
-                decision.reason_code = static_reason("linux-server-baseline-admit");
+            } else if host_env == crate::ENV_LINUX_SERVER
+                && !self.config.auto_policy.enhanced_enabled
+            {
+                let any_active_probe = effective_probes
+                    .iter()
+                    .any(|p| p.enabled && p.runtime_state == crate::ProbeRuntimeState::Active);
+                if !any_active_probe {
+                    decision.allow_new_work = true;
+                    decision.drain_requested = false;
+                    decision.desired_node_state = crate::NodeState::Full;
+                    decision.reason_code = static_reason("linux-server-baseline-admit");
+                }
             }
         }
         // v0.5 local coordination lease expiry & strict local sovereignty:
