@@ -526,13 +526,18 @@ pub fn doctor_remediation_hint(
         ("host-observation", _) => {
             "Verify standard-user session access and probe configuration; enable required probes via `runnermesh probe list`."
         }
-        ("runner-observation", _) => {
+        ("runner-observation", _) | ("runner-observer", _) => {
             "Run `runnermesh runners discover` to detect official GitHub Actions runners and enroll desired instances."
+        }
+        ("work-root-safety", _) => {
+            "Ensure each official GitHub Actions runner uses its own dedicated work directory owned by the active execution identity; never share an active work root across identities."
         }
         ("supervisor-adapter", _) => {
             "Confirm an official GitHub Actions runner installation is enrolled and owned by the current user session."
         }
-        ("admission-control", _) | ("admission-local-binding", _) => {
+        ("admission-control", _)
+        | ("admission-local-binding", _)
+        | ("runner-admission-control", _) => {
             "Attach a scoped GitHub credential reference via `runnermesh runners configure-admission <key> --managed-admission on --credential-key <key-name>` (never paste a raw PAT)."
         }
         ("resource-control", _) => {

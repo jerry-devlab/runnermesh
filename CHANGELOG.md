@@ -6,7 +6,7 @@ All notable milestones of RunnerMesh are documented here. Qualification states e
 
 ## `1.0.0-rc.1` — v1.0 GA Readiness & Contract Freeze (`SOURCE_CI_PASS`, pending Owner live gate & `v1.0.0` Tag)
 
-- **Public v1.0 LTS Contract Freeze (`docs/v1.0-contracts.md`)**: Froze CLI subcommands/flags/exit codes, Local IPC v1 (`IPC_PROTOCOL_VERSION = 1`), Mesh Protocol v1 (`MESH_PROTOCOL_SCHEMA_VERSION = 1`), persistent config migration (`0.2.0-rc.7` → `1.0`), and Hub SQLite migration (`v1 → v4`).
+- **Public v1.0 LTS Contract Freeze (`docs/v1.0-contracts.md`)**: Froze CLI subcommands/flags/exit codes, Local IPC (`IPC_PROTOCOL_VERSION = 2`, legacy read-only `1`), Mesh Protocol v1 (`MESH_PROTOCOL_SCHEMA_VERSION = 1`), persistent config migration (`0.2.0-rc.7` → `1.0`), and Hub SQLite migration (`v1 → v4`).
 - **Golden Compatibility & Migration Test Suites**: Added `tests/v10_contract_freeze.rs` and `hub/tests/v10_migration_matrix.rs` verifying lossless migration across all historical config and SQLite schema versions plus verified online backup/restore roundtrips.
 - **Actionable `doctor` Diagnostics**: Extended `DoctorCheck` (`remediation_hint`) and `HubDoctorReport` (`remediation_hints`) so every `WARN`/`FAIL`/`UNKNOWN` check emits both a stable reason code and concrete privacy-safe remediation guidance across Windows, Linux, and Hub.
 - **Reproducible Overhead & Enforcement Benchmark Harness**: Added `tests/v10_overhead_and_enforcement.rs` and `docs/v1.0-benchmarks.md` measuring idle Agent tick overhead, local IPC/command responsiveness under slow simulated GitHub REST I/O, and platform resource-control capabilities.

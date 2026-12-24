@@ -4,16 +4,17 @@
 //! Locks:
 //! - Persistent `agent.json` compatibility from `0.2.0-rc.7` through `1.0.0-rc.1`.
 //! - Persistent `runners-registry.json` (`RunnerRegistry`) and `mesh-viewer.json` (`MeshViewerConfig`).
-//! - Local IPC wire envelope (`IPC_PROTOCOL_VERSION == 1`) & typed `AgentCommand`/`AgentResponse`.
+//! - Local IPC wire envelope (`IPC_PROTOCOL_VERSION == 2`, legacy read-only `1`) & typed `AgentCommand`/`AgentResponse`.
+//! - Frozen v1.0 CLI command grammar (`parse_cli`).
 //! - Mesh Protocol v1 (`MESH_PROTOCOL_SCHEMA_VERSION == 1`) DTO stability & bidirectional v0.5 compat.
 //! - Actionable `doctor` checks emitting stable reason codes + privacy-safe remediation hints.
 
 use runnermesh::{
-    doctor_remediation_hint, execute_cli, AgentCommand, AgentConfig, AgentCore, AgentHealth,
-    AgentObservation, AgentObserver, AgentReconciler, AgentResponse, AgentTransport,
-    BuildProvenance, DesiredAdmissionState, DoctorCheck, DoctorReport, DoctorStatus, IpcRequest,
-    IpcResponse, IpcResponseBody, IpcTransportError, MemoryConfigStore, MeshViewerConfig,
-    ReasonCode, RunnerRegistry, CONFIG_SCHEMA_VERSION, IPC_PROTOCOL_VERSION,
+    doctor_remediation_hint, execute_cli, parse_cli, AgentCommand, AgentConfig, AgentCore,
+    AgentHealth, AgentObservation, AgentObserver, AgentReconciler, AgentResponse, AgentTransport,
+    BuildProvenance, CliCommand, CliError, DesiredAdmissionState, DoctorCheck, DoctorReport,
+    DoctorStatus, IpcRequest, IpcResponse, IpcResponseBody, IpcTransportError, MemoryConfigStore,
+    MeshViewerConfig, ReasonCode, RunnerRegistry, CONFIG_SCHEMA_VERSION, IPC_PROTOCOL_VERSION,
 };
 use runnermesh_protocol::{
     CoordinationPolicy, DemandSignalRequest, MeshNodeSnapshotUpload, QuietHoursRule,
@@ -345,14 +346,19 @@ fn actionable_doctor_emits_reason_codes_and_safe_remediation_hints_for_all_non_p
     .expect("render doctor");
     assert!(rendered.contains("hint:"));
 
-    // Verify all doctor check IDs produce safe hints for Warn/Fail/Unknown and None for Pass.
+    // Verify all doctor check IDs (including runtime observer/admission/work-root IDs)
+    // produce check-specific safe hints for Warn/Fail/Unknown and None for Pass.
     for id in [
         "agent-health",
         "runner-registry",
         "host-observation",
         "runner-observation",
+        "runner-observer",
+        "work-root-safety",
         "supervisor-adapter",
         "admission-control",
+        "admission-local-binding",
+        "runner-admission-control",
         "resource-control",
         "mesh-connector",
         "wsl-host-bridge",
@@ -366,6 +372,104 @@ fn actionable_doctor_emits_reason_codes_and_safe_remediation_hints_for_all_non_p
             let h = doctor_remediation_hint(id, st, Some("sample-reason"))
                 .expect("non-PASS must yield hint");
             assert!(!h.is_empty());
+            assert!(
+                !h.contains("docs/v1.0-operator-guide.md"),
+                "known check `{id}` should emit a check-specific hint, not generic fallback"
+            );
         }
     }
+}
+
+#[test]
+fn golden_v1_cli_command_grammar_matches_frozen_contract() {
+    let args = |parts: &[&str]| parts.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+
+    // Runners commands match docs/v1.0-contracts.md exactly.
+    assert!(matches!(
+        parse_cli(&args(&["runners", "discover", "--json"])),
+        Ok(CliCommand::Runners {
+            command: AgentCommand::RunnersDiscover,
+            json: true
+        })
+    ));
+    assert!(matches!(
+        parse_cli(&args(&["runners", "inspect", "rk-1", "--json"])),
+        Ok(CliCommand::Runners {
+            command: AgentCommand::RunnersInspect { .. },
+            json: true
+        })
+    ));
+    assert!(matches!(
+        parse_cli(&args(&["runners", "enable-all", "--prepare", "--json"])),
+        Ok(CliCommand::Runners {
+            command: AgentCommand::RunnersEnableAll { prepare_only: true },
+            json: true
+        })
+    ));
+    assert!(matches!(
+        parse_cli(&args(&["runners", "disable-all", "--when-idle", "--json"])),
+        Ok(CliCommand::Runners {
+            command: AgentCommand::RunnersDisableAll {
+                when_idle: true,
+                prepare_only: false
+            },
+            json: true
+        })
+    ));
+    assert!(matches!(
+        parse_cli(&args(&["runners", "discover", "--path", "/tmp"])),
+        Err(CliError::Usage)
+    ));
+    assert!(matches!(
+        parse_cli(&args(&["runners", "locations", "rk-1"])),
+        Err(CliError::Usage)
+    ));
+
+    // Mesh remote-control and coordination grammar match docs/v1.0-contracts.md exactly.
+    assert!(matches!(
+        parse_cli(&args(&["mesh", "remote-control", "enable"])),
+        Ok(CliCommand::Mesh { .. })
+    ));
+    assert!(matches!(
+        parse_cli(&args(&["mesh", "remote-control", "disable"])),
+        Ok(CliCommand::Mesh { .. })
+    ));
+    assert!(matches!(
+        parse_cli(&args(&["mesh", "remote-control", "on"])),
+        Err(CliError::Usage)
+    ));
+    assert!(matches!(
+        parse_cli(&args(&["mesh", "coordination", "enable"])),
+        Ok(CliCommand::Mesh { .. })
+    ));
+    assert!(matches!(
+        parse_cli(&args(&["mesh", "coordination", "disable"])),
+        Ok(CliCommand::Mesh { .. })
+    ));
+    assert!(matches!(
+        parse_cli(&args(&["mesh", "coordination", "dry-run", "--json"])),
+        Ok(CliCommand::Mesh { .. })
+    ));
+    assert!(matches!(
+        parse_cli(&args(&["mesh", "coordination", "evaluate", "--json"])),
+        Ok(CliCommand::Mesh { .. })
+    ));
+    assert!(matches!(
+        parse_cli(&args(&["mesh", "coordination", "evaluate", "--live"])),
+        Err(CliError::Usage)
+    ));
+    assert!(matches!(
+        parse_cli(&args(&["mesh", "metrics"])),
+        Ok(CliCommand::Mesh { .. })
+    ));
+    assert!(matches!(
+        parse_cli(&args(&[
+            "update",
+            "check",
+            "--channel-url",
+            "https://updates.example.invalid/channel.json",
+            "--json"
+        ])),
+        Ok(CliCommand::UpdateCheck { json: true, .. })
+    ));
 }
