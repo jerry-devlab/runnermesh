@@ -224,6 +224,7 @@ pub struct LinuxWorkerTarget {
     pub worker_pid: Option<u32>,
     pub worker_start_ticks: Option<u64>,
     pub worker_vm_rss_bytes: Option<u64>,
+    pub descendant_pids: Vec<(u32, u64)>,
     pub tracked_process_count: u32,
     pub cross_uid_external: bool,
 }
@@ -324,8 +325,11 @@ impl LinuxResourceController {
 
         let (Some(worker_pid), Some(start_ticks)) = (target.worker_pid, target.worker_start_ticks)
         else {
-            // Worker exited cleanly; clear any stale tracking without touching reused PIDs.
-            self.mutations.remove(key);
+            // Worker exited cleanly: reset cgroup files to max so no stale limits leak to future Workers,
+            // without touching any reused PIDs via setpriority.
+            if let Some(prev) = self.mutations.remove(key) {
+                reset_sub_cgroup_limits(&prev);
+            }
             return RunnerResourceControlStatus {
                 local_runner_key: key.clone(),
                 backend_kind: target.backend_kind.clone(),
@@ -351,10 +355,13 @@ impl LinuxResourceController {
             };
         };
 
-        // PID-reuse safety: if a tracked entry refers to a different (pid, start_ticks), drop stale mutation record.
+        // PID-reuse safety: if a tracked entry refers to a different (pid, start_ticks),
+        // reset cgroup files to max and drop stale mutation record without touching the reused PID.
         if let Some(prev) = self.mutations.get(key) {
             if prev.worker_pid != worker_pid || prev.worker_start_ticks != start_ticks {
-                self.mutations.remove(key);
+                if let Some(stale) = self.mutations.remove(key) {
+                    reset_sub_cgroup_limits(&stale);
+                }
             }
         }
 
@@ -398,15 +405,28 @@ impl LinuxResourceController {
         let mut mem_high_modified = false;
 
         if let Some(ref delegated_dir) = probe.delegated_dir {
+            // Satisfy Linux cgroup v2 no-internal-processes rule on real kernels:
+            // move agent PID to a sibling leaf and enable `+cpu +memory` in subtree_control if present.
+            ensure_delegated_subtree_control(
+                delegated_dir,
+                probe.cpu_controller_delegated,
+                probe.memory_controller_delegated,
+            );
             let safe_name = sanitize_cgroup_leaf_name(key);
             let worker_cg = delegated_dir.join(format!("runnermesh-worker-{safe_name}"));
             if fs::create_dir_all(&worker_cg).is_ok() {
-                // Attach Worker PID to sub-cgroup.
+                // Attach verified Worker PID (and verified same-UID descendants) to sub-cgroup.
                 if fs::write(worker_cg.join("cgroup.procs"), format!("{worker_pid}\n")).is_ok() {
+                    for &(desc_pid, desc_ticks) in &target.descendant_pids {
+                        if verify_pid_start_ticks_matches(desc_pid, desc_ticks) {
+                            let _ =
+                                fs::write(worker_cg.join("cgroup.procs"), format!("{desc_pid}\n"));
+                        }
+                    }
                     cgroup_attached = true;
                     sub_dir_used = Some(worker_cg.clone());
 
-                    // Apply cpu.max if requested and cpu controller delegated.
+                    // Apply cpu.max if requested and cpu controller delegated; always clear stale cap if omitted.
                     if probe.cpu_controller_delegated {
                         if let Some(cap) = target_policy.normalized_cpu_cap() {
                             let val = format_cgroup_cpu_max(cap, self.logical_cpu_count);
@@ -418,7 +438,7 @@ impl LinuxResourceController {
                                         parse_cgroup_cpu_max_percent(&s, self.logical_cpu_count)
                                     });
                             }
-                        } else if self.mutations.get(key).is_some_and(|m| m.cpu_max_modified) {
+                        } else if worker_cg.join("cpu.max").exists() {
                             let _ = fs::write(
                                 worker_cg.join("cpu.max"),
                                 format!("max {CGROUP_CPU_PERIOD_US}\n"),
@@ -435,11 +455,7 @@ impl LinuxResourceController {
                             {
                                 mem_high_modified = true;
                             }
-                        } else if self
-                            .mutations
-                            .get(key)
-                            .is_some_and(|m| m.memory_high_modified)
-                        {
+                        } else if worker_cg.join("memory.high").exists() {
                             let _ = fs::write(worker_cg.join("memory.high"), "max\n");
                         }
 
@@ -458,7 +474,7 @@ impl LinuxResourceController {
         let mut effective_priority = None;
         let mut recorded_orig_nice = self.mutations.get(key).and_then(|m| m.original_nice);
 
-        if self.apply_os_nice {
+        if self.apply_os_nice && verify_pid_start_ticks_matches(worker_pid, start_ticks) {
             if let Some(applied_class) =
                 apply_linux_nice(worker_pid, desired_nice, &mut recorded_orig_nice)
             {
@@ -554,29 +570,87 @@ impl LinuxResourceController {
                 let _ = fs::write(cg_dir.join("memory.high"), "max\n");
             }
         }
-        if self.apply_os_nice {
+        if self.apply_os_nice && verify_pid_start_ticks_matches(worker_pid, start_ticks) {
             if let Some(orig_nice) = tracked.original_nice {
                 restore_linux_nice(worker_pid, orig_nice);
             }
         }
     }
 
-    /// Restores all controller-modified cgroup attributes cleanly on graceful Agent shutdown.
+    /// Restores all controller-modified cgroup and nice attributes cleanly on graceful Agent shutdown.
     pub fn restore_all_on_shutdown(&mut self) {
         let entries: Vec<_> = std::mem::take(&mut self.mutations).into_values().collect();
         for tracked in entries {
-            if let Some(ref cg_dir) = tracked.sub_cgroup_dir {
-                if tracked.cpu_max_modified {
-                    let _ = fs::write(
-                        cg_dir.join("cpu.max"),
-                        format!("max {CGROUP_CPU_PERIOD_US}\n"),
-                    );
-                }
-                if tracked.memory_high_modified {
-                    let _ = fs::write(cg_dir.join("memory.high"), "max\n");
+            reset_sub_cgroup_limits(&tracked);
+            if self.apply_os_nice
+                && verify_pid_start_ticks_matches(tracked.worker_pid, tracked.worker_start_ticks)
+            {
+                if let Some(orig_nice) = tracked.original_nice {
+                    restore_linux_nice(tracked.worker_pid, orig_nice);
                 }
             }
         }
+    }
+}
+
+fn reset_sub_cgroup_limits(tracked: &TrackedLinuxMutation) {
+    if let Some(ref cg_dir) = tracked.sub_cgroup_dir {
+        if tracked.cpu_max_modified {
+            let _ = fs::write(
+                cg_dir.join("cpu.max"),
+                format!("max {CGROUP_CPU_PERIOD_US}\n"),
+            );
+        }
+        if tracked.memory_high_modified {
+            let _ = fs::write(cg_dir.join("memory.high"), "max\n");
+        }
+    }
+}
+
+fn ensure_delegated_subtree_control(delegated_dir: &Path, has_cpu: bool, has_mem: bool) {
+    let subtree_path = delegated_dir.join("cgroup.subtree_control");
+    if !subtree_path.exists() {
+        return;
+    }
+    let current = fs::read_to_string(&subtree_path).unwrap_or_default();
+    let need_cpu = has_cpu && !current.split_whitespace().any(|c| c == "cpu");
+    let need_mem = has_mem && !current.split_whitespace().any(|c| c == "memory");
+    if !need_cpu && !need_mem {
+        return;
+    }
+    // Move self into a dedicated leaf cgroup before enabling subtree_control (cgroup v2 no-internal-processes rule).
+    let agent_leaf = delegated_dir.join("runnermesh-agent-leaf");
+    if fs::create_dir_all(&agent_leaf).is_ok() {
+        let _ = fs::write(
+            agent_leaf.join("cgroup.procs"),
+            format!("{}\n", std::process::id()),
+        );
+    }
+    let mut tokens = Vec::new();
+    if need_cpu {
+        tokens.push("+cpu");
+    }
+    if need_mem {
+        tokens.push("+memory");
+    }
+    if !tokens.is_empty() {
+        let _ = fs::write(&subtree_path, format!("{}\n", tokens.join(" ")));
+    }
+}
+
+fn verify_pid_start_ticks_matches(pid: u32, expected_start_ticks: u64) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return false;
+        };
+        crate::linux_runner_observer::parse_proc_stat_start_ticks(&stat)
+            == Some(expected_start_ticks)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (pid, expected_start_ticks);
+        true
     }
 }
 
@@ -732,6 +806,7 @@ mod tests {
             worker_pid: Some(4242),
             worker_start_ticks: Some(99999),
             worker_vm_rss_bytes: Some(512 * 1024 * 1024),
+            descendant_pids: Vec::new(),
             tracked_process_count: 2,
             cross_uid_external: false,
         };
@@ -825,6 +900,7 @@ mod tests {
             worker_pid: Some(555),
             worker_start_ticks: Some(12345),
             worker_vm_rss_bytes: Some(128 * 1024 * 1024),
+            descendant_pids: Vec::new(),
             tracked_process_count: 1,
             cross_uid_external: false,
         };

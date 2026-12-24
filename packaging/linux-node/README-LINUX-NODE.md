@@ -25,7 +25,7 @@ cat runnermesh-node-0.6.0-rc.1-linux-x64.provenance.json
 1. Create a dedicated non-root account (`runnermesh-node`) matching your official GitHub Runner execution UID if you want local cgroup v2 enforcement (cross-UID external runners degrade honestly to `OBSERVE_ONLY`).
 2. Install binaries to `/usr/local/bin/runnermesh-agent` and `/usr/local/bin/runnermesh` (`0755`).
 3. Install `runnermesh-runners.slice` and `runnermesh-node.service` into `/etc/systemd/system/`.
-4. Copy `config.example.json` to `/etc/runnermesh-agent/agent.json` (`0640`, owned by `root:runnermesh-node`).
+4. Copy `config.example.json` to `/var/lib/runnermesh-agent/agent.json` (`0600`, owned by `runnermesh-node:runnermesh-node`) so `ProtectSystem=strict` keeps `/etc` read-only while `mesh register`, `mesh enable`, `mode`, and `zen` persist state safely under `StateDirectory=/var/lib/runnermesh-agent`.
 5. Start the service:
 
 ```bash

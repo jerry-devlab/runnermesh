@@ -193,6 +193,7 @@ fn linux_resource_controller_never_creates_memory_max_and_handles_pid_reuse() {
         backend_kind: "user-session".to_owned(),
         worker_pid: Some(777),
         worker_start_ticks: Some(100),
+        descendant_pids: Vec::new(),
         worker_vm_rss_bytes: Some(256 * 1024 * 1024),
         tracked_process_count: 1,
         cross_uid_external: false,
@@ -200,15 +201,32 @@ fn linux_resource_controller_never_creates_memory_max_and_handles_pid_reuse() {
     let st = ctrl.reconcile_runner(true, ResourcePolicyProfileKey::Work, &pol, &target, 1_000);
     assert_eq!(st.effective_state, ResourceEnforcementState::Enforced);
     assert_eq!(st.effective_cpu_max_percent, Some(50));
-    assert!(!delegated.join("runnermesh-worker-r1/memory.max").exists());
+    let leaf = delegated.join("runnermesh-worker-r1");
+    assert!(!leaf.join("memory.max").exists());
+    assert!(std::fs::read_to_string(leaf.join("cpu.max"))
+        .unwrap()
+        .starts_with("200000 "));
 
-    // PID reuse (same PID, new start_ticks): disable must NOT touch stale mutation record.
+    // PID reuse (same PID, new start_ticks): disable must reset cgroup cpu.max/memory.high
+    // back to "max" without migrating or renicing the unrelated new PID.
     let reused = LinuxWorkerTarget {
         worker_start_ticks: Some(999),
         ..target
     };
     let st2 = ctrl.reconcile_runner(false, ResourcePolicyProfileKey::Work, &pol, &reused, 2_000);
     assert_eq!(st2.effective_state, ResourceEnforcementState::Disabled);
+    assert_eq!(
+        std::fs::read_to_string(leaf.join("cpu.max"))
+            .unwrap()
+            .trim(),
+        "max 100000"
+    );
+    assert_eq!(
+        std::fs::read_to_string(leaf.join("memory.high"))
+            .unwrap()
+            .trim(),
+        "max"
+    );
 
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -249,11 +267,19 @@ fn unix_uds_ipc_roundtrip_enforces_same_uid_permissions_and_single_instance_lock
         Err(IpcTransportError::InstanceAlreadyRunning)
     ));
 
+    let store = MemoryConfigStore::new(AgentConfig::default());
+    let mut core = AgentCore::new(store, test_build());
+    let mut observer = StaticObserver(AgentObservation::unobserved());
+    let mut reconciler = NoopReconciler;
+    let snap = core
+        .observe_decide_reconcile(&mut observer, &mut reconciler, 1_000)
+        .expect("initial snapshot");
+
     let handle = std::thread::spawn(move || {
         server
             .serve_once(|cmd| {
-                assert_eq!(cmd, AgentCommand::GetVersion);
-                Ok(AgentResponse::Version(test_build()))
+                assert_eq!(cmd, AgentCommand::GetSnapshot);
+                Ok(AgentResponse::Snapshot(snap.clone()))
             })
             .expect("serve_once");
         drop(server);
@@ -261,11 +287,11 @@ fn unix_uds_ipc_roundtrip_enforces_same_uid_permissions_and_single_instance_lock
 
     let client = IpcClient::new(ep, Duration::from_secs(3));
     let resp = client
-        .call(IpcRequest::new(AgentCommand::GetVersion))
+        .call(IpcRequest::new(AgentCommand::GetSnapshot))
         .expect("UDS IPC call");
     match resp.body {
         IpcResponseBody::Success(boxed) => match *boxed {
-            AgentResponse::Version(b) => assert_eq!(b.version, "0.6.0-rc.1"),
+            AgentResponse::Snapshot(s) => assert_eq!(s.build.version, "0.6.0-rc.1"),
             other => panic!("unexpected response: {other:?}"),
         },
         other => panic!("unexpected body: {other:?}"),
@@ -273,5 +299,18 @@ fn unix_uds_ipc_roundtrip_enforces_same_uid_permissions_and_single_instance_lock
     handle.join().unwrap();
     // Owned socket is cleaned up on Drop.
     assert!(!sock.exists());
+
+    // Binding over a pre-existing regular file MUST fail without deleting the file.
+    let regular = base.join("run").join("precious.txt");
+    std::fs::write(&regular, b"do-not-delete").unwrap();
+    let reg_ep = IpcEndpoint::for_unix_socket_path(regular.clone());
+    assert!(IpcServer::bind(reg_ep).is_err());
+    assert_eq!(std::fs::read(&regular).unwrap(), b"do-not-delete");
+
+    // Ownership verification must reject dangling symlinks rather than falling through.
+    let dangling = base.join("run").join("dangling-link");
+    std::os::unix::fs::symlink(base.join("nonexistent-target"), &dangling).unwrap();
+    assert!(!runnermesh::verify_path_and_ancestor_ownership(&dangling));
+
     let _ = std::fs::remove_dir_all(&base);
 }

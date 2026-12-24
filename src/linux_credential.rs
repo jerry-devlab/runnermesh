@@ -295,17 +295,26 @@ fn read_vault_credential_file(
     vault_dir: &Path,
     key: &str,
 ) -> Result<Vec<u8>, CredentialStoreError> {
-    use std::os::unix::fs::MetadataExt;
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
     verify_strict_owner_dir(vault_dir)?;
     let path = vault_dir.join(key);
-    let meta = match fs::symlink_metadata(&path) {
-        Ok(m) => m,
+    let file = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&path)
+    {
+        Ok(f) => f,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             return Err(CredentialStoreError::NotFound);
         }
         Err(_) => return Err(CredentialStoreError::Unavailable),
     };
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+    let meta = file
+        .metadata()
+        .map_err(|_| CredentialStoreError::Unavailable)?;
+    if !meta.file_type().is_file() {
         return Err(CredentialStoreError::Unavailable);
     }
     let euid = unsafe { libc::geteuid() };
@@ -315,7 +324,18 @@ fn read_vault_credential_file(
     if meta.len() > MAX_CREDENTIAL_FILE_BYTES {
         return Err(CredentialStoreError::Malformed);
     }
-    let raw = fs::read(&path).map_err(|_| CredentialStoreError::Unavailable)?;
+    let mut raw = Vec::new();
+    let read_res = file
+        .take(MAX_CREDENTIAL_FILE_BYTES + 1)
+        .read_to_end(&mut raw);
+    if read_res.is_err() {
+        secure_zero_bytes(&mut raw);
+        return Err(CredentialStoreError::Unavailable);
+    }
+    if (raw.len() as u64) > MAX_CREDENTIAL_FILE_BYTES {
+        secure_zero_bytes(&mut raw);
+        return Err(CredentialStoreError::Malformed);
+    }
     sanitize_secret_bytes(raw)
 }
 
@@ -324,7 +344,9 @@ fn read_systemd_credential_file(
     cred_dir: &Path,
     key: &str,
 ) -> Result<Vec<u8>, CredentialStoreError> {
-    use std::os::unix::fs::MetadataExt;
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
     let dir_meta = match fs::symlink_metadata(cred_dir) {
         Ok(m) => m,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -343,14 +365,21 @@ fn read_systemd_credential_file(
         return Err(CredentialStoreError::Unavailable);
     }
     let path = cred_dir.join(key);
-    let meta = match fs::symlink_metadata(&path) {
-        Ok(m) => m,
+    let file = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&path)
+    {
+        Ok(f) => f,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             return Err(CredentialStoreError::NotFound);
         }
         Err(_) => return Err(CredentialStoreError::Unavailable),
     };
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+    let meta = file
+        .metadata()
+        .map_err(|_| CredentialStoreError::Unavailable)?;
+    if !meta.file_type().is_file() {
         return Err(CredentialStoreError::Unavailable);
     }
     if (meta.uid() != euid && meta.uid() != 0)
@@ -362,7 +391,18 @@ fn read_systemd_credential_file(
     if meta.len() > MAX_CREDENTIAL_FILE_BYTES {
         return Err(CredentialStoreError::Malformed);
     }
-    let raw = fs::read(&path).map_err(|_| CredentialStoreError::Unavailable)?;
+    let mut raw = Vec::new();
+    let read_res = file
+        .take(MAX_CREDENTIAL_FILE_BYTES + 1)
+        .read_to_end(&mut raw);
+    if read_res.is_err() {
+        secure_zero_bytes(&mut raw);
+        return Err(CredentialStoreError::Unavailable);
+    }
+    if (raw.len() as u64) > MAX_CREDENTIAL_FILE_BYTES {
+        secure_zero_bytes(&mut raw);
+        return Err(CredentialStoreError::Malformed);
+    }
     sanitize_secret_bytes(raw)
 }
 
@@ -401,7 +441,7 @@ fn write_vault_credential_file(
     }
 
     let mut rand_bytes = [0u8; 8];
-    let _ = getrandom::fill(&mut rand_bytes);
+    getrandom::fill(&mut rand_bytes).map_err(|_| "mesh-entropy-unavailable")?;
     let suffix: String = rand_bytes.iter().map(|b| format!("{b:02x}")).collect();
     let tmp_path = vault_dir.join(format!(".tmp-{}-{suffix}", std::process::id()));
 
@@ -409,16 +449,20 @@ fn write_vault_credential_file(
         .write(true)
         .create_new(true)
         .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(&tmp_path)
         .map_err(|_| "mesh-vault-write-failed")?;
-    let write_res = file.write_all(secret_bytes).and_then(|()| file.sync_all());
-    drop(file);
-    if write_res.is_err() {
+    if file
+        .set_permissions(fs::Permissions::from_mode(0o600))
+        .is_err()
+    {
+        drop(file);
         let _ = fs::remove_file(&tmp_path);
         return Err("mesh-vault-write-failed");
     }
-    // Enforce explicit 0600 regardless of process umask.
-    if fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600)).is_err() {
+    let write_res = file.write_all(secret_bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if write_res.is_err() {
         let _ = fs::remove_file(&tmp_path);
         return Err("mesh-vault-write-failed");
     }
@@ -573,14 +617,8 @@ mod tests {
         assert!(store.write_secret(&tok, &lease).is_err());
 
         // Delete removes owned key cleanly.
-        assert_eq!(
-            store.delete_secret("runnermesh-mesh-node-test").unwrap(),
-            true
-        );
-        assert_eq!(
-            store.delete_secret("runnermesh-mesh-node-test").unwrap(),
-            false
-        );
+        assert!(store.delete_secret("runnermesh-mesh-node-test").unwrap());
+        assert!(!store.delete_secret("runnermesh-mesh-node-test").unwrap());
 
         // Systemd CREDENTIALS_DIRECTORY readback (0500/0400).
         fs::create_dir_all(&systemd_dir).unwrap();

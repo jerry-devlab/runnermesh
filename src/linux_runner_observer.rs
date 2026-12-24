@@ -42,6 +42,19 @@ pub fn parse_runner_metadata_json(raw: &str) -> Result<LinuxRunnerMetadata, &'st
     {
         return Err("linux-runner-metadata-incomplete");
     }
+    let work_path = Path::new(&parsed.work_folder);
+    if work_path.is_absolute()
+        || work_path.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        })
+    {
+        return Err("linux-runner-metadata-invalid");
+    }
     Ok(parsed)
 }
 
@@ -120,20 +133,44 @@ fn entry_matches_runner_home(
     runner_home: &Path,
     binary_token: &str,
 ) -> bool {
-    let home_str = runner_home.to_string_lossy();
-    let has_bin = entry.cmdline.iter().any(|arg| arg.contains(binary_token));
-    if !has_bin {
+    let Some(argv0) = entry.cmdline.first() else {
+        return false;
+    };
+    let argv0_path = Path::new(argv0);
+    let argv0_name = argv0_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    let dll_name = format!("{binary_token}.dll");
+
+    // Match strictly on executable basename (`Runner.Listener` / `Runner.Worker`) or
+    // `dotnet <path>/Runner.{Listener,Worker}.dll`, never arbitrary argument substrings like `grep`.
+    let (is_runner_exec, exec_path) = if argv0_name == binary_token {
+        (true, Some(argv0_path))
+    } else if argv0_name == "dotnet" {
+        match entry.cmdline.get(1) {
+            Some(arg1)
+                if Path::new(arg1).file_name().and_then(|n| n.to_str())
+                    == Some(dll_name.as_str()) =>
+            {
+                (true, Some(Path::new(arg1)))
+            }
+            _ => (false, None),
+        }
+    } else {
+        (false, None)
+    };
+    if !is_runner_exec {
         return false;
     }
-    let cmdline_matches_home = entry
-        .cmdline
-        .iter()
-        .any(|arg| arg.starts_with(home_str.as_ref()) || arg.contains(&format!("{home_str}/")));
+
+    // Component-aware path prefix check (prevents `/srv/runner-1` matching `/srv/runner-10`).
+    let exec_matches_home = exec_path.is_some_and(|p| p.starts_with(runner_home));
     let cwd_matches_home = entry
         .cwd
         .as_deref()
-        .is_some_and(|cwd| cwd == runner_home || cwd.starts_with(runner_home));
-    cmdline_matches_home || cwd_matches_home
+        .is_some_and(|cwd| cwd.starts_with(runner_home));
+    exec_matches_home || cwd_matches_home
 }
 
 /// Pure classifier mapping a `/proc` snapshot + current UID + path ownership onto exact Runner state.
@@ -243,11 +280,18 @@ impl LinuxRunnerSource {
             let canonical_home = std::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
             let entries = scan_linux_proc_entries().ok()?;
             let current_uid = unsafe { libc::geteuid() };
-            let owned = crate::verify_path_and_ancestor_ownership(&canonical_home);
+            let home_owned = crate::verify_path_and_ancestor_ownership(&canonical_home);
+            let work_owned = std::fs::read_to_string(canonical_home.join(".runner"))
+                .ok()
+                .and_then(|raw| parse_runner_metadata_json(&raw).ok())
+                .map(|m| {
+                    crate::verify_path_and_ancestor_ownership(&canonical_home.join(&m.work_folder))
+                })
+                .unwrap_or(false);
             Some(classify_linux_runner_processes(
                 &canonical_home,
                 current_uid,
-                owned,
+                home_owned && work_owned,
                 &entries,
             ))
         }
@@ -438,5 +482,39 @@ mod tests {
         assert!(cross_obs.cross_uid_external);
         assert!(!cross_obs.ownership_verified);
         assert!(cross_obs.descendant_pids.is_empty());
+
+        // Prefix collision (`/srv/runner-1` vs `/srv/runner-10`) and unrelated `grep Runner.Worker` MUST NOT match.
+        let tricky = vec![
+            LinuxProcEntry {
+                pid: 300,
+                ppid: 1,
+                uid: 1001,
+                start_ticks: 30,
+                vm_rss_bytes: Some(10_000_000),
+                cmdline: vec!["/srv/runner-10/bin/Runner.Worker".to_owned()],
+                cwd: Some(PathBuf::from("/srv/runner-10")),
+            },
+            LinuxProcEntry {
+                pid: 301,
+                ppid: 1,
+                uid: 1001,
+                start_ticks: 31,
+                vm_rss_bytes: Some(5_000_000),
+                cmdline: vec![
+                    "/usr/bin/grep".to_owned(),
+                    "Runner.Worker".to_owned(),
+                    "/srv/runner-1/log".to_owned(),
+                ],
+                cwd: Some(PathBuf::from("/srv/runner-1")),
+            },
+        ];
+        let no_match =
+            classify_linux_runner_processes(Path::new("/srv/runner-1"), 1001, true, &tricky);
+        assert_eq!(no_match.worker_pid, None);
+        assert_eq!(no_match.listener_pid, None);
+
+        // Path-traversal workFolder in `.runner` must be rejected.
+        let bad_meta = r#"{"agentId": 42, "agentName": "x", "gitHubUrl": "https://github.com/a/b", "workFolder": "../escape"}"#;
+        assert!(parse_runner_metadata_json(bad_meta).is_err());
     }
 }

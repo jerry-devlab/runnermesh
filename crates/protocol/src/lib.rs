@@ -1240,6 +1240,19 @@ impl NodeRegisterRequest {
 }
 
 impl MeshNodeSnapshotUpload {
+    /// Returns `true` if any additive v0.6 optional fields are populated.
+    pub fn has_v06_extensions(&self) -> bool {
+        self.host.environment.is_some()
+            || self.host.load_avg_1m_x100.is_some()
+            || self.resource_capabilities.cgroup_v2_cpu_max.is_some()
+            || self
+                .resource_capabilities
+                .cgroup_v2_memory_current
+                .is_some()
+            || self.resource_capabilities.cgroup_v2_memory_high.is_some()
+            || self.resource_capabilities.cgroup_v2_delegation.is_some()
+    }
+
     /// Returns a backwards-compatible copy with v0.6 additive optional fields cleared
     /// so rolling-upgrade nodes can interoperate with strict `0.5.0-rc.1` Hubs.
     pub fn without_v06_extensions(&self) -> Self {

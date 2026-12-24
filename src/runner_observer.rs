@@ -633,15 +633,20 @@ pub fn paths_have_matching_owner(path_a: &Path, path_b: &Path) -> Result<bool, (
 
 #[cfg(unix)]
 pub fn verify_path_and_ancestor_ownership(path: &Path) -> bool {
-    if path.exists() {
-        return current_user_owns_path(path) == Ok(true);
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => return current_user_owns_path(path) == Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return false,
     }
     let mut cur = path.parent();
     while let Some(parent) = cur {
-        if parent.exists() {
-            return current_user_owns_path(parent) == Ok(true);
+        match std::fs::symlink_metadata(parent) {
+            Ok(_) => return current_user_owns_path(parent) == Ok(true),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                cur = parent.parent();
+            }
+            Err(_) => return false,
         }
-        cur = parent.parent();
     }
     false
 }

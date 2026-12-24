@@ -102,7 +102,7 @@ impl fmt::Display for IpcTransportError {
                 "IPC response protocol version {received} does not match {expected}"
             ),
             Self::UnsupportedPlatform => {
-                formatter.write_str("local IPC is only implemented on Windows")
+                formatter.write_str("local IPC is unsupported on this platform")
             }
             Self::InstanceAlreadyRunning => {
                 formatter.write_str("a controlling Agent is already running")
@@ -1035,7 +1035,7 @@ fn bind_unix_listener(
     socket_path: &std::path::Path,
 ) -> Result<(std::os::unix::net::UnixListener, std::fs::File), IpcTransportError> {
     use std::os::unix::{
-        fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+        fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
         io::AsRawFd,
         net::{UnixListener, UnixStream},
     };
@@ -1078,14 +1078,15 @@ fn bind_unix_listener(
         .write(true)
         .create(true)
         .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(&lock_path)?;
     if unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         return Err(IpcTransportError::InstanceAlreadyRunning);
     }
 
-    // Safe stale-socket cleanup: refuse symlinks and never unlink an active listener.
+    // Safe stale-socket cleanup: refuse symlinks and non-socket regular files, and never unlink an active listener.
     if let Ok(sock_meta) = std::fs::symlink_metadata(socket_path) {
-        if sock_meta.file_type().is_symlink() {
+        if sock_meta.file_type().is_symlink() || !sock_meta.file_type().is_socket() {
             return Err(IpcTransportError::UnauthorizedClient);
         }
         if UnixStream::connect(socket_path).is_ok() {

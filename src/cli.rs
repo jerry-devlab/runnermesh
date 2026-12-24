@@ -1177,7 +1177,7 @@ fn execute_mesh_cli(
                 }));
             }
             return Ok(format!(
-                "credential_key={key} deleted_local={deleted} remote_revoked=false\nNote: deleting the local Windows credential does not revoke the token on the Hub. Ask the Hub administrator to run `runnermesh-hub revoke-token` or `revoke-node`."
+                "credential_key={key} deleted_local={deleted} remote_revoked=false\nNote: deleting the local OS credential does not revoke the token on the Hub. Ask the Hub administrator to run `runnermesh-hub revoke-token` or `revoke-node`."
             ));
         }
         _ => {}

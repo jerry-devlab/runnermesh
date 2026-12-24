@@ -24,7 +24,7 @@ use std::{
 use crate::{
     linux_resource_control::{LinuxResourceController, LinuxWorkerTarget},
     linux_runner_observer::LinuxRunnerSource,
-    node_profile::{detect_host_environment, NodeProfile, ServerCoLocationGuard},
+    node_profile::{detect_host_environment, NodeProfile},
     AdmissionControlSnapshot, AdmissionDecision, AgentCommand, AgentCore, AgentHealth,
     AgentObservation, AgentObserver, AgentReconciler, AgentResponse, BuildProvenance,
     DesiredAdmissionState, ExecutionIdentityEvidence, FileConfigStore, FileRegistryStore,
@@ -156,8 +156,6 @@ impl StateDirFlockGuard {
 pub struct LinuxRuntimeObserver {
     runner_home: Option<PathBuf>,
     runner_observer: OfficialRunnerObserver<LinuxRunnerSource>,
-    server_guard: ServerCoLocationGuard,
-    started: Instant,
 }
 
 impl LinuxRuntimeObserver {
@@ -166,8 +164,6 @@ impl LinuxRuntimeObserver {
         Self {
             runner_home,
             runner_observer: OfficialRunnerObserver::new(source),
-            server_guard: ServerCoLocationGuard::new(),
-            started: Instant::now(),
         }
     }
 
@@ -192,8 +188,6 @@ impl AgentObserver for LinuxRuntimeObserver {
             }
             _ => HardSafetyState::Clear,
         };
-        let _elapsed = self.started.elapsed();
-        let _ = &self.server_guard;
 
         Ok(AgentObservation {
             health,
@@ -238,11 +232,8 @@ pub fn run_linux_headless_agent(launch: LinuxAgentLaunchConfig) -> Result<(), St
     if let Some(cfg_parent) = launch.config_path.parent() {
         fs::create_dir_all(cfg_parent).map_err(|e| format!("create config dir failed: {e}"))?;
     }
-    let registry_path = launch
-        .config_path
-        .parent()
-        .map(|p| p.join("runners-registry.json"))
-        .unwrap_or_else(|| PathBuf::from("runners-registry.json"));
+    // Persist mutable runner registry under writable `state_dir` (compatible with systemd ProtectSystem=strict).
+    let registry_path = launch.state_dir.join("runners-registry.json");
 
     let endpoint = match launch.socket_path.clone() {
         Some(path) => IpcEndpoint::for_unix_socket_path(path),
@@ -310,6 +301,7 @@ pub fn run_linux_headless_agent(launch: LinuxAgentLaunchConfig) -> Result<(), St
                                     worker_pid: proc_obs.worker_pid,
                                     worker_start_ticks: proc_obs.worker_start_ticks,
                                     worker_vm_rss_bytes: proc_obs.worker_vm_rss_bytes,
+                                    descendant_pids: proc_obs.descendant_pids.clone(),
                                     tracked_process_count: proc_obs
                                         .descendant_pids
                                         .len()
@@ -354,9 +346,7 @@ pub fn run_linux_headless_agent(launch: LinuxAgentLaunchConfig) -> Result<(), St
                         });
                     }
                     exit_requested.store(true, Ordering::Release);
-                    Ok(AgentResponse::Accepted {
-                        snapshot: Box::new(snap),
-                    })
+                    Ok(AgentResponse::Accepted { snapshot: snap })
                 }
                 other => guard
                     .handle_command(other)

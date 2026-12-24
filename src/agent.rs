@@ -1642,7 +1642,7 @@ pub type AdmissionBackendFactory = Arc<
 
 /// Builds the authentic exact BoundRunnerAdmissionCoordinator for an active enrolled record
 /// that requests managed admission and has a valid credential reference.
-#[cfg(windows)]
+#[cfg(any(windows, unix))]
 pub fn default_runner_admission_coordinator(
     record: &RunnerRecord,
 ) -> Option<Arc<dyn MultiRunnerAdmissionCoordinator>> {
@@ -1663,20 +1663,32 @@ pub fn default_runner_admission_coordinator(
         ownership,
     )
     .ok()?;
-    let backend = crate::windows_github_admission_backend(binding).ok()?;
-    let bound = crate::BoundRunnerAdmissionCoordinator::new(
-        record.registration_scope.clone(),
-        record.runner_id,
-        backend,
-    );
-    // Wrap real Windows GitHub admission I/O in a non-blocking coalescing background worker
-    // so slow HTTP calls never stall Mutex<AgentCore>, local policy, or Named Pipe IPC.
+    #[cfg(windows)]
+    let bound = {
+        let backend = crate::windows_github_admission_backend(binding).ok()?;
+        crate::BoundRunnerAdmissionCoordinator::new(
+            record.registration_scope.clone(),
+            record.runner_id,
+            backend,
+        )
+    };
+    #[cfg(unix)]
+    let bound = {
+        let backend = crate::unix_tls::unix_github_admission_backend(binding).ok()?;
+        crate::BoundRunnerAdmissionCoordinator::new(
+            record.registration_scope.clone(),
+            record.runner_id,
+            backend,
+        )
+    };
+    // Wrap real GitHub admission I/O in a non-blocking coalescing background worker
+    // so slow HTTP calls never stall Mutex<AgentCore>, local policy, or local IPC.
     Some(Arc::new(crate::BackgroundAdmissionCoordinator::spawn(
         bound,
     )))
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, unix)))]
 pub fn default_runner_admission_coordinator(
     _record: &RunnerRecord,
 ) -> Option<Arc<dyn MultiRunnerAdmissionCoordinator>> {
@@ -3956,19 +3968,18 @@ where
             last_metrics.memory_available_mib,
             now_ms,
         );
-        if host_env == crate::ENV_LINUX_SERVER
-            && self.config.user_mode == UserMode::Auto
+        if self.config.user_mode == UserMode::Auto
             && self.config.zen == ZenOverride::Disabled
             && self.observation.hard_safety == HardSafetyState::Clear
         {
-            if guard_eval.protecting {
+            if guard_eval.active && guard_eval.protecting {
                 decision.allow_new_work = false;
                 decision.drain_requested = true;
                 decision.desired_node_state = crate::NodeState::Drained;
                 decision.reason_code = guard_eval
                     .reason_code
                     .unwrap_or_else(|| static_reason("server-colocation-host-pressure"));
-            } else {
+            } else if host_env == crate::ENV_LINUX_SERVER {
                 decision.allow_new_work = true;
                 decision.drain_requested = false;
                 decision.desired_node_state = crate::NodeState::Full;

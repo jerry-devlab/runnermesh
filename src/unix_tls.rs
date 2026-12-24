@@ -111,7 +111,11 @@ pub fn execute_unix_https_raw(
     let mut tls = StreamOwned::new(conn, tcp);
 
     let host_header = if port == 443 {
-        host.to_owned()
+        if host.contains(':') {
+            format!("[{host}]")
+        } else {
+            host.to_owned()
+        }
     } else {
         host_for_addr
     };
@@ -126,15 +130,18 @@ pub fn execute_unix_https_raw(
         header.push_str(val);
         header.push_str("\r\n");
     }
+    if !payload.is_empty() {
+        header.push_str(&format!("Content-Length: {}\r\n", payload.len()));
+    }
     if let Some(lease) = bearer {
         let token_str = std::str::from_utf8(lease.expose_for_transport())
             .map_err(|_| "unix-tls-credential-invalid")?;
+        // Pre-reserve exact final length so appending Bearer token + CRLF never reallocates
+        // and leaves an unzeroed heap copy behind.
+        header.reserve("Authorization: Bearer ".len() + token_str.len() + 4);
         header.push_str("Authorization: Bearer ");
         header.push_str(token_str);
         header.push_str("\r\n");
-    }
-    if !payload.is_empty() {
-        header.push_str(&format!("Content-Length: {}\r\n", payload.len()));
     }
     header.push_str("\r\n");
 
@@ -160,6 +167,7 @@ pub fn execute_unix_https_raw(
                 }
                 raw.extend_from_slice(&chunk[..n]);
             }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(err)
                 if matches!(
                     err.kind(),
@@ -274,14 +282,17 @@ fn decode_unix_chunked(
             saw_zero_chunk = true;
             break;
         }
-        if data.len() < len + 2 || &data[len..len + 2] != b"\r\n" {
-            return Err("unix-tls-truncated-chunk");
-        }
-        if out.len().saturating_add(len) > max_response_bytes {
+        if len > max_response_bytes || out.len().saturating_add(len) > max_response_bytes {
             return Err("unix-tls-response-too-large");
         }
+        let Some(chunk_end) = len.checked_add(2) else {
+            return Err("unix-tls-malformed-chunk");
+        };
+        if data.len() < chunk_end || &data[len..chunk_end] != b"\r\n" {
+            return Err("unix-tls-truncated-chunk");
+        }
         out.extend_from_slice(&data[..len]);
-        data = &data[len + 2..];
+        data = &data[chunk_end..];
     }
     if !saw_zero_chunk {
         return Err("unix-tls-truncated-chunk");
@@ -465,6 +476,11 @@ mod tests {
             parse_unix_http1_response(raw, 4).unwrap_err(),
             "unix-tls-response-too-large"
         );
+
+        // Crafted u64::MAX / usize::MAX chunk header must fail closed without integer overflow.
+        let crafted_overflow =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\nab\r\n0\r\n\r\n";
+        assert!(parse_unix_http1_response(crafted_overflow, 4096).is_err());
     }
 
     #[test]

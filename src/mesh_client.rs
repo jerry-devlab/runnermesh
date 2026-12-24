@@ -228,14 +228,7 @@ impl MeshHttpClient {
             Ok(b) => b,
             Err(MeshClientError::HttpStatus {
                 status: 400 | 422, ..
-            }) if snapshot.host.environment.is_some()
-                || snapshot.host.load_avg_1m_x100.is_some()
-                || snapshot.resource_capabilities.cgroup_v2_cpu_max.is_some()
-                || snapshot
-                    .resource_capabilities
-                    .cgroup_v2_delegation
-                    .is_some() =>
-            {
+            }) if snapshot.has_v06_extensions() => {
                 // Seamless rolling-upgrade fallback for strict 0.5.0-rc.1 Hubs.
                 let compat = snapshot.without_v06_extensions();
                 let compat_body = serde_json::to_vec(&compat)
@@ -636,14 +629,17 @@ fn decode_chunked(mut data: &[u8]) -> Result<Vec<u8>, MeshClientError> {
             saw_zero_chunk = true;
             break;
         }
-        if data.len() < len + 2 || &data[len..len + 2] != b"\r\n" {
-            return Err(MeshClientError::InvalidResponse("hub-truncated-chunk"));
-        }
-        if out.len().saturating_add(len) > MAX_HUB_RESPONSE_BYTES {
+        if len > MAX_HUB_RESPONSE_BYTES || out.len().saturating_add(len) > MAX_HUB_RESPONSE_BYTES {
             return Err(MeshClientError::InvalidResponse("hub-response-too-large"));
         }
+        let Some(chunk_end) = len.checked_add(2) else {
+            return Err(MeshClientError::InvalidResponse("hub-malformed-chunk"));
+        };
+        if data.len() < chunk_end || &data[len..chunk_end] != b"\r\n" {
+            return Err(MeshClientError::InvalidResponse("hub-truncated-chunk"));
+        }
         out.extend_from_slice(&data[..len]);
-        data = &data[len + 2..];
+        data = &data[chunk_end..];
     }
     if !saw_zero_chunk {
         return Err(MeshClientError::InvalidResponse("hub-truncated-chunk"));
