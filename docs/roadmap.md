@@ -87,14 +87,16 @@ single GUI in existing Desktop (Local/Mesh views). No Web Console.
 - [x] Linux headless Hub `SIGTERM` graceful stop with WAL checkpoint, strictly read-only `runnermesh-hub status`, and SQLite Online Backup API `runnermesh-hub backup --output <path>` with integrity verification.
 - [ ] Real external deployment-manager Hub deployment, live multi-device enrollment, and Owner hands-on Desktop Mesh experience (unproven; requires explicit Owner admission; Headscale deferred). No Web UI, remote commands, or public Release.
 
-### v0.4-B — Mesh remote management (`0.4.0-rc.3` source candidate)
+### v0.4-B — Mesh remote management & GA hardening (`0.4.0-rc.3` accepted, `0.4.0-rc.4` hardening candidate)
 
-See [v0.4-B Protocol & Safety Contract](mesh-v0.4b.md). **Status: Implemented & CI/loopback-verified (`0.4.0-rc.3`); managed Hub upgrade and live multi-node control verification require explicit Owner admission.**
+See [v0.4-B Protocol & Safety Contract](mesh-v0.4b.md). **Status: Implemented, CI/loopback-verified, and single-workstation live-verified (`0.4.0-rc.3`, PR #89); `0.4.0-rc.4` adds IPC contention resilience, opt-in `--allow-observe-only-external-services` upgrade safe-point, and read-only host CPU/memory telemetry. Multi-device fleet enrollment and formal `v0.4.0` public Release remain pending separate Owner authorization.**
 
 - [x] Per-node and separated `rmm_` manager authority (`provision-manager`), explicit local consent (`remote_control_enabled = false` default), bounded allowlisted commands with opaque ID, TTL, idempotency, optimistic `expected_policy_revision`, and redacted execution receipts; zero arbitrary shell, secrets, or forced Worker kills.
 - [x] Outbound-only Agent command polling + unified Desktop/CLI remote mode, Zen, resource-control, and non-destructive admission-suspension/natural-drain controls with observed outcome audit trail; local `HardSafety > Zen > manual` precedence always wins.
 - [x] Transactional SQLite `v1 -> v2` migration preserving existing viewer/node credentials, negative auth/consent/expiry/revision/idempotency/concurrency tests, and independent exact-head read-only security review.
-- [ ] Managed Hub upgrade and live multi-node verification (requires explicit Owner admission; no public Release).
+- [x] Owner-reported managed Linux headless Hub install (`0.4.0-rc.2`), in-place upgrade (`0.4.0-rc.3`), single Windows workstation activation + Hub enrollment, and 6/6 live v0.4-B remote-control safety loop (consent-off `403`, viewer-scope rejection, optimistic `set-mode`, `local-zen-precedence` refusal, non-destructive `request-natural-drain`, audit trail & token revocation).
+- [x] `0.4.0-rc.4` GA hardening: bounded transient IPC connect retry & 5s CLI timeout, opt-in `--allow-observe-only-external-services` graceful upgrade exit (preserving strict default fail-closed semantics), read-only Win32/Linux host CPU/memory telemetry in `NodeSnapshot`/`MeshHostSummary`, and Desktop viewer/manager role badge.
+- [ ] Multi-device fleet enrollment and formal `v0.4.0` public Release (pending Owner authorization).
 
 ## v0.5 — Dynamic capacity coordination (future design)
 

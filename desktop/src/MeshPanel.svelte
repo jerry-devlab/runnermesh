@@ -525,7 +525,16 @@
 
 <section class="card" aria-label={isEn ? 'Hub Viewer Connection' : 'Hub 连接与凭据'}>
   <header class="card-head">
-    <h2>{isEn ? 'Hub Connection (Viewer & Optional Manager)' : 'Hub 连接（只读查看与可选远程管理凭据）'}</h2>
+  <h2>
+      {isEn ? 'Hub Connection (Viewer & Optional Manager)' : 'Hub 连接（只读查看与可选远程管理凭据）'}
+      {#if viewerCfg.credential_key.trim()}
+        <span class="status" data-state={viewerCfg.manager_credential_key?.trim() ? 'ONLINE' : 'UNKNOWN'}>
+          {viewerCfg.manager_credential_key?.trim()
+            ? (isEn ? 'Viewer + Manager' : '只读 + 远程管理')
+            : (isEn ? 'Viewer Only' : '仅只读查看')}
+        </span>
+      {/if}
+    </h2>
     <div class="actions">
       <button disabled={viewerBusy || !viewerCfg.hub_url.trim()} onclick={importViewerWithOsPrompt}>
         {isEn ? 'Import Viewer Token (rmv_)' : '导入只读令牌 (rmv_)'}

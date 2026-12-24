@@ -478,6 +478,9 @@ pub struct AgentSnapshot {
     /// Monotonic local policy revision bumped on every accepted policy mutation (v0.4-B optimistic concurrency).
     #[serde(default)]
     pub policy_revision: u64,
+    /// Read-only host CPU utilization and memory availability summary (zero elevation).
+    #[serde(default)]
+    pub host_metrics: Option<crate::HostMetricsSample>,
 }
 
 /// A machine-readable doctor check result.
@@ -577,6 +580,13 @@ pub enum AgentCommand {
     OpenDataDirectory,
     OpenLogs,
     ExitAfterDrain,
+    /// Graceful upgrade exit: still fails closed on active bound Workers, busy/draining
+    /// runners, or unknown enabled runners, with explicit opt-in to ignore disabled
+    /// external `windows-service` observe-only records verified to have zero active Workers.
+    ExitForUpgrade {
+        #[serde(default)]
+        allow_observe_only_external_services: bool,
+    },
     GetRunnerStatus,
     GetVersion,
     RunnersList,
@@ -931,6 +941,7 @@ mod tests {
             mesh_config: crate::MeshConnectorConfig::default(),
             mesh_status: crate::MeshConnectorStatus::default(),
             policy_revision: 1,
+            host_metrics: None,
         }
     }
 

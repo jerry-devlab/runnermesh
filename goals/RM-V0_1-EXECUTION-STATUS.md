@@ -54,7 +54,8 @@ Evidence-scope flags are not top-level result dispositions:
 | RM-V03-LIVE-ACTIVATION-001 | BLOCKED_PRECONDITION | exact rc.1 artifact `17322046960` (`8548ea262a0f495987928ed24a2b149f20c56057`) | containing train closeout | Read-only T00 verified artifact integrity and active `0.2.0-rc.7` runtime, but an enrolled cross-identity external service keeps global drain `UNKNOWN` so `ExitAfterDrain` cannot cleanly exit; deferred as `DEFERRED_SAFE_PRECONDITION` with `V03_PRODUCTION_MUTATION=false` and zero live changes | Fresh Owner-authorized cold-window activation or `0.4.0-rc.1` upgrade decision |
 | RM-V04A-MESH-OBSERVATION-001 (`0.4.0-rc.1`) | ACCEPTED | `a3037dc364d44651aebceeb23c3acf13cbc81c30` | #86 (PR CI 50600923831; main CI 50602570061 PASS) | Source-only headless Mesh observation (`crates/protocol`, standalone Linux `hub/`, scoped runner keys, hashed `rmb_`/`rmn_`/`rmv_` auth, non-blocking opt-in Agent connector, read-only Desktop Mesh & CLI, dual Windows Node + Linux Hub `0.4.0-rc.1` packages); CI + synthetic loopback sandbox + independent exact-head review PASS; `V04A_PRODUCTION_MUTATION=false`; real Hub deployment & multi-device enrollment UNPROVEN; P1 pressure/GPU & D1 DEFERRED | Node artifact 17356552497 / Hub artifact 17356386531; first-use & managed deployment closeout |
 | RM-V04A-FIRST-USE-AND-DEPLOYMENT-001 (`0.4.0-rc.2` Phase A source) | ACCEPTED | `01b88a6ba8793c0cc849ddc934aff42beac8b902` | #88 (main CI 50616094312 PASS) | Phase A (`A00`-`A04`) source/CI/sandbox verified: native Windows OS secure onboarding (`CredUIPromptForWindowsCredentialsW` + owned `runnermesh-mesh-*` Generic Credential Store write/delete + CLI no-echo/stdin onboarding + fail-closed cleanup), 30/90/300 & 7d/12000-row retention with offline-node expiration, Hub `SIGTERM` graceful stop + WAL checkpoint + online `backup` + strictly read-only `status`; hosted Node artifact 17362278684 / Hub artifact 17361818473 | v0.4-B remote management (`0.4.0-rc.3`) and authorized live Hub/node rollout |
-| RM-V04B-MESH-REMOTE-MANAGEMENT-001 (`0.4.0-rc.3` source) | PREPARED | containing protected-main merge | containing implementation PR | Bounded opt-in Mesh remote management: separated `rmm_` manager-control scope (`provision-manager`), explicit local node `remote_control_enabled = false` consent default, outbound-only polling & redacted execution receipts, allowlisted `set-mode`/`set-zen`/`set-resource-control`/`suspend-admission`/`request-natural-drain`, TTL/idempotency/optimistic `expected_policy_revision`, local `HardSafety > Zen > manual` precedence, non-destructive drain, transactional SQLite `v1 -> v2` migration, Desktop/CLI manager controls & audit trail, loopback E2E, and independent exact-head read-only review; `SOURCE_PRODUCTION_MUTATION=false` | Protected-main CI Gate, exact `main` hosted artifacts, and authorized managed Hub upgrade & node rollout |
+| RM-V04B-MESH-REMOTE-MANAGEMENT-001 (`0.4.0-rc.3`) | ACCEPTED | `181becb12878104fc054b0d7f6e091d19204863d` | #89 (PR CI `51154492982`; main CI `51157675863` PASS) | Bounded opt-in Mesh remote management (`rmm_` scope, local consent default `false`, outbound polling & receipts, allowlisted commands, TTL/idempotency/optimistic revision, `HardSafety > Zen > manual` precedence, SQLite `v1 -> v2`, Desktop/CLI controls, independent exact-head review PASS); hosted Node artifact `17589109361` / Hub artifact `17590346143`. Owner-reported managed Linux Hub upgrade (`0.4.0-rc.2 -> 0.4.0-rc.3`), single Windows workstation activation & Hub enrollment, and 6/6 live v0.4-B safety loop PASS; multi-device fleet enrollment remains pending | `0.4.0-rc.4` GA hardening and v0.5 capacity coordination |
+| RM-V04-GA-HARDENING-001 (`0.4.0-rc.4` source) | PREPARED | containing protected-main merge | containing implementation PR | Bounded transient IPC connect retry & 5s CLI timeout, opt-in `--allow-observe-only-external-services` graceful upgrade safe-point (preserving strict default fail-closed invariants), read-only host CPU/memory telemetry (`HostMetricsSampler`), Desktop viewer/manager role badge, and privacy-safe public ledger sync; `SOURCE_PRODUCTION_MUTATION=false` | Protected-main CI Gate, exact `main` hosted artifacts, then v0.5 capacity coordination |
 | v0.5 dynamic capacity coordination | TODO | planned only | roadmap PR | [ADR 0008](../docs/adr/0008-headless-mesh-monorepo.md) | Post-v0.4-B daily-use feedback & new scoped Goal authorization |
 | G01-G10 + G06R + G10R | ACCEPTED | historical accepted main | #1-#13 | frozen domain/runtime/product foundation | none |
 | Windows no-tasklist hotfix | ACCEPTED | `b6dfdf92dae4e9ba20a2a4abc4e6ee26a356ab1b` | #18 | native ToolHelp process snapshot; console-flash regression closed | none |
@@ -212,11 +213,16 @@ V04A_MAIN=a3037dc364d44651aebceeb23c3acf13cbc81c30
 V04A_MAIN_CI=PASS_50602570061
 V04A_NODE_ARTIFACT=17356552497
 V04A_HUB_ARTIFACT=17356386531
-V04A_FIRST_USE_CLOSEOUT=APPROVED_NOT_STARTED
-V04A_REAL_HUB_DEPLOYMENT=UNPROVEN
-V04A_REAL_MULTI_DEVICE_ENROLLMENT=UNPROVEN
-V04A_PRODUCTION_ADMISSION=PENDING_EXACT_PLAN
-V04B_REMOTE_MANAGEMENT=NOT_STARTED
+V04A_FIRST_USE_CLOSEOUT=ACCEPTED_PR88
+V04A_REAL_HUB_DEPLOYMENT=OWNER_REPORTED_PASS
+V04A_REAL_MULTI_DEVICE_ENROLLMENT=SINGLE_WORKSTATION_PASS_MULTI_PENDING
+V04A_PRODUCTION_ADMISSION=OWNER_GATED_PER_HOST
+V04B_REMOTE_MANAGEMENT=ACCEPTED_PR89_SINGLE_WORKSTATION_LIVE_PASS
+V04B_MAIN=181becb12878104fc054b0d7f6e091d19204863d
+V04B_MAIN_CI=PASS_51157675863
+V04B_NODE_ARTIFACT=17589109361
+V04B_HUB_ARTIFACT=17590346143
+V04_GA_HARDENING_TARGET=0.4.0-rc.4
 HEADSCALE=DEFERRED
 HUB_ARCHITECTURE=HEADLESS_MONOREPO_IMPLEMENTED
 D1_CROSS_CONTROLLER_HANDOFF=DEFERRED

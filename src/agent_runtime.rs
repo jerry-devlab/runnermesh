@@ -1382,15 +1382,30 @@ fn spawn_pipe_loop(
                 let mut core = core
                     .lock()
                     .map_err(|_| static_reason("agent-runtime-poisoned"))?;
-                let response = if matches!(command, AgentCommand::ExitAfterDrain) {
+                let response = if matches!(
+                    command,
+                    AgentCommand::ExitAfterDrain | AgentCommand::ExitForUpgrade { .. }
+                ) {
+                    let allow_observe_only_external_services = matches!(
+                        command,
+                        AgentCommand::ExitForUpgrade {
+                            allow_observe_only_external_services: true
+                        }
+                    );
+                    let current_snapshot = core.snapshot();
                     let has_runner_control =
                         core.has_runner_control_authority(readiness.runner_control_configured);
-                    if development_controls || !has_runner_control {
-                        // Development and unconfigured installed runtimes have
-                        // no selector authority, so only the Agent exits.
+                    if development_controls
+                        || !has_runner_control
+                        || (allow_observe_only_external_services
+                            && core.can_exit_with_observe_only_external_services(&current_snapshot))
+                    {
+                        // Development, unconfigured installed runtimes, and explicitly opted-in
+                        // upgrade exits where only disabled external observe-only Windows Services
+                        // with zero active Workers remain can exit cleanly without touching Runners.
                         exit.requested.store(true, Ordering::Release);
                         AgentResponse::Accepted {
-                            snapshot: core.snapshot(),
+                            snapshot: current_snapshot,
                         }
                     } else {
                         // A configured runtime (legacy binding and/or active
@@ -2499,6 +2514,7 @@ mod tests {
             mesh_config: crate::MeshConnectorConfig::default(),
             mesh_status: crate::MeshConnectorStatus::default(),
             policy_revision: 1,
+            host_metrics: None,
         };
         assert!(is_exit_after_drain_ready(&make(
             AdmissionLifecycleState::Drained,

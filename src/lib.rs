@@ -13,6 +13,7 @@ mod github_transport;
 mod h1_artifact;
 mod h1_live;
 mod host;
+mod host_metrics;
 mod hux2_synthetic;
 mod hux_sandbox;
 mod installation;
@@ -76,8 +77,9 @@ pub use admission::{
     RESERVED_ADMISSION_LABEL,
 };
 pub use agent::{
-    AdmissionBackendFactory, AdmissionCoordinatorFactory, AdmissionSelectorObservation,
-    AgentConfig, AgentCore, AgentCoreError, AgentObservation, AgentObserver, AgentReconciler,
+    is_verified_idle_disabled_external_service, AdmissionBackendFactory,
+    AdmissionCoordinatorFactory, AdmissionSelectorObservation, AgentConfig, AgentCore,
+    AgentCoreError, AgentObservation, AgentObserver, AgentReconciler,
     AuthoritativeMultiRunnerLifecycleBackend, BoundRunnerAdmissionCoordinator, ConfigStore,
     ConfigStoreError, FileConfigStore, GatedUserSessionProcessTransport,
     InProcessAdmissionCoordinator, InertUserSessionProcessTransport, LiveSessionExecutionGate,
@@ -134,6 +136,7 @@ pub use host::{
     RecoveryDirective, RecoveryObservation, RecoveryReconstructor, RecoverySnapshot,
     RecoverySource, RecoveryTrigger, SessionState, WindowsHostSource,
 };
+pub use host_metrics::{compute_cpu_utilization_percent, HostMetricsSample, HostMetricsSampler};
 pub use hux2_synthetic::{
     run_hux2_synthetic_failure_matrix, run_hux2_synthetic_happy_path, Hux2SyntheticReceipt,
     SyntheticDisposition,

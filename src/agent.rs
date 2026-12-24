@@ -51,6 +51,50 @@ pub struct MultiRunnerDispatchSummary {
 /// The currently supported persisted Agent configuration schema.
 pub const CONFIG_SCHEMA_VERSION: u32 = 1;
 
+/// Positive, fail-closed proof that a runner record represents a disabled external
+/// `windows-service` whose local process observation affirmatively confirms zero active Workers.
+///
+/// Rejects `observation == None`, `Refused`/`Busy`/`Draining`, missing or `Unknown`/`Busy`
+/// `listener_state`, and incomplete/unavailable observation reason codes so `Unknown`/`Unavailable`
+/// never masquerades as `Idle`.
+pub fn is_verified_idle_disabled_external_service(record: &crate::RunnerRecordView) -> bool {
+    if record.backend_kind != "windows-service"
+        || record.desired_enabled
+        || matches!(
+            record.presentation_status,
+            RunnerPresentationStatus::Busy
+                | RunnerPresentationStatus::Draining
+                | RunnerPresentationStatus::Refused
+        )
+    {
+        return false;
+    }
+    let Some(obs) = record.observation.as_ref() else {
+        return false;
+    };
+    if obs.worker_present {
+        return false;
+    }
+    if !matches!(
+        obs.listener_state,
+        Some(DiscoveredLifecycle::Listening | DiscoveredLifecycle::Stopped)
+    ) {
+        return false;
+    }
+    if let Some(code) = obs.reason_code.as_ref().map(|r| r.as_str()) {
+        if matches!(
+            code,
+            "runners-process-evidence-incomplete"
+                | "runners-scm-query-unavailable"
+                | "runners-scm-state-unknown"
+                | "runners-service-binding-drift"
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Persistent user intent. Runtime process, link, probe, host, and derived
 /// admission observations deliberately do not appear here.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -2176,6 +2220,7 @@ pub struct AgentCore<O, R, S> {
     zen_locally_enabled: bool,
     processed_remote_commands: VecDeque<(String, runnermesh_protocol::CommandReceiptRequest)>,
     last_remote_command_id: Option<String>,
+    host_metrics_sampler: crate::HostMetricsSampler,
 }
 
 impl<O, R, S> AgentCore<O, R, S>
@@ -2270,6 +2315,7 @@ where
             zen_locally_enabled: initial_zen_local,
             processed_remote_commands: VecDeque::new(),
             last_remote_command_id: None,
+            host_metrics_sampler: crate::HostMetricsSampler::new(),
         };
         core.reconfigure_mesh_connector();
         Ok(core)
@@ -3030,6 +3076,60 @@ where
         }
     }
 
+    /// Defense-in-depth server-side check for `ExitForUpgrade { allow_observe_only_external_services: true }`.
+    ///
+    /// Fails closed unless the Agent is healthy, zero active bound Workers exist, admission
+    /// lifecycle is not busy/draining/refused/withdrawal-blocked, and EVERY active enrolled
+    /// runner is strictly a disabled external `windows-service` with positive process-backed
+    /// idle observation (`worker_present == false`, `listener_state` `Listening|Stopped`, no
+    /// incomplete/unavailable observation reason code). Any enabled or user-session runner
+    /// falls through to standard `ExitAfterDrain` (`SetMode(Work)` + verified withdrawal).
+    pub fn can_exit_with_observe_only_external_services(
+        &mut self,
+        snapshot: &AgentSnapshot,
+    ) -> bool {
+        if snapshot.health != AgentHealth::Healthy || snapshot.admission_control.active_bound_worker
+        {
+            return false;
+        }
+        if matches!(
+            snapshot.admission_control.lifecycle,
+            AdmissionLifecycleState::Busy
+                | AdmissionLifecycleState::DrainPending
+                | AdmissionLifecycleState::WithdrawRequested
+                | AdmissionLifecycleState::Withdrawing
+                | AdmissionLifecycleState::Refused
+                | AdmissionLifecycleState::WithdrawalBlocked
+        ) {
+            return false;
+        }
+        if matches!(
+            snapshot.runner_phase,
+            RunnerPhase::Busy | RunnerPhase::DrainPending | RunnerPhase::Stopping
+        ) {
+            return false;
+        }
+        if self.multi_runner_backend.is_none() {
+            return false;
+        }
+        let Ok(AgentResponse::Runners(report)) = self.handle_command(AgentCommand::RunnersStatus {
+            local_runner_key: None,
+        }) else {
+            return false;
+        };
+        let active_records: Vec<_> = report
+            .records
+            .iter()
+            .filter(|r| r.enrollment_state == crate::EnrollmentState::Enrolled)
+            .collect();
+        if active_records.is_empty() {
+            return false;
+        }
+        active_records
+            .into_iter()
+            .all(is_verified_idle_disabled_external_service)
+    }
+
     fn derive_multi_runner_admission_control(
         &self,
         desired: DesiredAdmissionState,
@@ -3605,6 +3705,7 @@ where
             mesh_config: self.config.mesh.clone(),
             mesh_status,
             policy_revision: self.policy_revision,
+            host_metrics: Some(self.host_metrics_sampler.last_sample()),
         }
     }
 
@@ -3654,6 +3755,7 @@ where
     /// Runs the complete G03 synthetic loop in its fixed architectural order.
     pub fn observe_decide_reconcile(&mut self) -> Result<AgentSnapshot, AgentCoreError> {
         let observation = self.observer.observe().map_err(AgentCoreError::Observer)?;
+        let _ = self.host_metrics_sampler.sample();
         let elapsed_ms = self.started_instant.elapsed().as_millis() as u64;
         let wall_unix_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -3872,7 +3974,8 @@ where
             | AgentCommand::OpenConfig
             | AgentCommand::OpenDataDirectory
             | AgentCommand::OpenLogs
-            | AgentCommand::ExitAfterDrain => Ok(AgentResponse::Rejected {
+            | AgentCommand::ExitAfterDrain
+            | AgentCommand::ExitForUpgrade { .. } => Ok(AgentResponse::Rejected {
                 reason_code: static_reason("not-implemented"),
             }),
             AgentCommand::RunnersLocations { local_runner_key } => {

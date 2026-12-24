@@ -147,6 +147,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         mesh_config: runnermesh::MeshConnectorConfig::default(),
         mesh_status: runnermesh::MeshConnectorStatus::default(),
         policy_revision: 1,
+        host_metrics: None,
     };
     let server = IpcServer::bind(IpcEndpoint::for_test_scope(format!(
         "rm-ui-fixture-{scope}"

@@ -265,7 +265,9 @@ impl IpcClient {
         expected_image: &std::path::Path,
     ) -> Result<Option<VerifiedAgentConnection>, IpcTransportError> {
         let canonical_expected = std::fs::canonicalize(expected_image)?;
-        let Some((pipe, peer)) = connect_and_identify_peer(&self.endpoint, self.timeout, None)?
+        let initial_grace = self.timeout.min(Duration::from_millis(250));
+        let Some((pipe, peer)) =
+            connect_and_identify_peer(&self.endpoint, self.timeout, None, initial_grace)?
         else {
             return Ok(None);
         };
@@ -439,6 +441,7 @@ fn connect_and_identify_peer(
     endpoint: &IpcEndpoint,
     timeout: Duration,
     bound_process: Option<&std::os::windows::io::OwnedHandle>,
+    initial_not_found_grace: Duration,
 ) -> Result<Option<(std::fs::File, IdentifiedPipePeer)>, IpcTransportError> {
     use std::{
         ffi::OsString,
@@ -498,6 +501,13 @@ fn connect_and_identify_peer(
                     std::thread::sleep(remaining.min(Duration::from_millis(20)));
                     continue;
                 }
+            } else if started.elapsed() < initial_not_found_grace
+                && remaining > Duration::from_millis(15)
+            {
+                // Initial probe may land in the sub-10ms gap between one-shot
+                // CreateNamedPipeW instances while Desktop/CLI polls are active.
+                std::thread::sleep(remaining.min(Duration::from_millis(15)));
+                continue;
             }
             return Ok(None);
         }
@@ -605,8 +615,12 @@ impl VerifiedAgentConnection {
             initial
         } else {
             let reconnect_timeout = self.timeout.min(Duration::from_millis(1500));
-            let Some((pipe, peer)) =
-                connect_and_identify_peer(&self.endpoint, reconnect_timeout, Some(&self.process))?
+            let Some((pipe, peer)) = connect_and_identify_peer(
+                &self.endpoint,
+                reconnect_timeout,
+                Some(&self.process),
+                Duration::ZERO,
+            )?
             else {
                 return Err(IpcTransportError::EmptyFrame);
             };
@@ -1830,6 +1844,12 @@ mod tests {
                 },
             ),
             (34, AgentCommand::ExitAfterDrain),
+            (
+                35,
+                AgentCommand::ExitForUpgrade {
+                    allow_observe_only_external_services: true,
+                },
+            ),
         ] {
             let req = IpcRequest {
                 protocol_version: super::IPC_LEGACY_READ_ONLY_PROTOCOL_VERSION,
