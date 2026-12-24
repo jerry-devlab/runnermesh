@@ -2,7 +2,7 @@
 
 > **Planning roadmap, not a claim that future features are implemented.** The active [v0.6–v1.0 delivery plan](../goals/RM-V06-V10-DELIVERY-PLAN.md) and [ADR 0010 (Linux Headless Node & WSL2)](adr/0010-linux-headless-node-and-wsl2-architecture.md) govern the remaining development sequence through `v1.0.0`. The [execution ledger](../goals/RM-V0_1-EXECUTION-STATUS.md) preserves accepted evidence; the [v0.3–v0.5 delivery plan](../goals/RM-V03-V05-DELIVERY-PLAN.md) and [historical portfolio plan](../goals/RM-END-TO-END-DELIVERY-PLAN.md) remain historical references.
 
-Planning update: **2026-12-25 (`0.6.0-rc.1` Linux Headless Node Agent + Desktop Supply Profile UI source candidate in progress under the accepted `v0.6–v1.0` delivery plan)**. Historical dual-track development has ended: `main` is the single product track. Standalone `v0.1.0` release publication is retired while preserving all v0.1 safety contracts (`runnermesh-admit`, two-phase withdrawal, non-destructive Worker handling, immutable versioned installs) and historical H1 qualification evidence. The detailed multi-runner design is [ADR 0005](adr/0005-local-multi-runner-lifecycle.md).
+Planning update: **2026-12-25 (`0.6.0-rc.2` Windows ↔ WSL2 Host Bridge, Hub Shared-Host Coordination & P1 Attributed Pressure/GPU Perception source candidate under the accepted `v0.6–v1.0` delivery plan)**. Historical dual-track development has ended: `main` is the single product track. Standalone `v0.1.0` release publication is retired while preserving all v0.1 safety contracts (`runnermesh-admit`, two-phase withdrawal, non-destructive Worker handling, immutable versioned installs) and historical H1 qualification evidence. The detailed multi-runner design is [ADR 0005](adr/0005-local-multi-runner-lifecycle.md).
 
 ## Why these stages
 
@@ -122,14 +122,14 @@ Executable Goal: [RM-V06A-LINUX-HEADLESS-NODE-001](../goals/RM-V06A-LINUX-HEADLE
 - [x] Cloud server (`linux-server`) co-location pressure guard protecting co-hosted services + standalone `linux-wsl2` auto-detection + Desktop Mesh `supply_profile` editor UI.
 - [x] Independent `runnermesh-node-0.6.0-rc.1-linux-x64.tar.gz` package with systemd/JIT-compatible templates, SHA-256 provenance, and Ubuntu CI smoke verification.
 
-### v0.6-B — Windows ↔ WSL2 Host Bridge & P1 Attribution/GPU Perception (`0.6.0-rc.2` planned)
+### v0.6-B — Windows ↔ WSL2 Host Bridge & P1 Attribution/GPU Perception (`0.6.0-rc.2` source candidate)
 
-Executable Goal: [RM-V06B-WSL2-BRIDGE-AND-DEEP-PERCEPTION-001](../goals/RM-V06B-WSL2-BRIDGE-AND-DEEP-PERCEPTION-001.md).
+Executable Goal: [RM-V06B-WSL2-BRIDGE-AND-DEEP-PERCEPTION-001](../goals/RM-V06B-WSL2-BRIDGE-AND-DEEP-PERCEPTION-001.md). **Status: Implemented & CI/isolated-tested (`SOURCE_CI_PASS`); real Windows ↔ WSL2 host/guest and live GPU/Linux workstation deployment remain `LIVE_UNPROVEN` pending separate Owner admission.**
 
-- [ ] Offline read-only Windows ↔ WSL2 `host-activity-hint.json` TTL bridge (zero secrets, zero open ports, fail-closed on staleness) so WSL2 pauses & throttles within `< 2s` when Windows enters Work/Gaming/Zen/Battery.
-- [ ] Hub `parent_node_id` + `environment` shared-physical-host coordination awareness and Desktop parent-child WSL2 grouping.
-- [ ] P1 attribution-aware CPU/memory pressure (subtracting Runner Worker load on Windows & Linux to prevent self-CI oscillation) and read-only GPU utilization observation (strictly zero GPU hard caps).
-- [ ] Optional Linux workstation desktop probes (UPower/sysfs battery + session idle where available).
+- [x] Offline read-only Windows ↔ WSL2 `host-activity-hint.json` TTL bridge (zero secrets, zero open ports, fail-closed on staleness) so WSL2 pauses & throttles when Windows enters Work/Gaming/Zen/Battery.
+- [x] Hub `parent_node_id` + `environment` shared-physical-host coordination awareness and Desktop parent-child WSL2 grouping.
+- [x] P1 attribution-aware CPU/memory pressure (subtracting Runner Worker load on Windows & Linux to prevent self-CI oscillation) and read-only GPU utilization observation (strictly zero GPU hard caps).
+- [x] Optional Linux workstation desktop probes (sysfs battery + session lock/idle where available, cleanly `Unavailable` on headless servers).
 
 ## v0.7 — Demand Elasticity, Quiet Hours, Hub `/metrics`, Guided Updates & ARM64 (`0.7.0-rc.1` planned)
 

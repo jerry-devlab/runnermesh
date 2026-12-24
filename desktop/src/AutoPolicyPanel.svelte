@@ -283,6 +283,13 @@
           </dd>
         </div>
         <div>
+          <dt>{isEn ? 'Attributed Pressure & GPU (Read-Only)' : '归因压力与只读 GPU 观测'}</dt>
+          <dd>
+            {isEn ? 'Non-CI CPU' : '非 CI CPU'}: {status?.non_runner_cpu_percent != null ? `${status.non_runner_cpu_percent}%` : (isEn ? 'Unattributed/N/A' : '未归因/不可用')}
+            {' · '}GPU ({isEn ? 'Read-Only' : '仅只读'}): {status?.gpu_utilization_percent != null ? `${status.gpu_utilization_percent}%` : (isEn ? 'Unavailable' : '不可用')}
+          </dd>
+        </div>
+        <div>
           <dt>{isEn ? 'Decision Reason' : '触发原因'}</dt>
           <dd>
             {explainAutoReason(status?.reason_code ?? snapshot.admission.reason_code, locale)}
@@ -411,6 +418,27 @@
           <input type="number" min="5" max="95" value={draft.battery_policy.low_battery_threshold_percent} disabled={!connected || busy}
             oninput={(e) => updateLowBattery(e.currentTarget.value)} />
         </label>
+
+        {#if draft.pressure_policy}
+          <h3 class="subsection-title">{isEn ? 'P1 Attribution-Aware Pressure & Read-Only GPU (Opt-In)' : 'P1 归因感知压力与只读 GPU 保护（可选）'}</h3>
+          <label class="check">
+            <input type="checkbox" checked={draft.pressure_policy.enabled} disabled={!connected || busy}
+              onchange={(e) => { if (draft?.pressure_policy) { draft.pressure_policy.enabled = e.currentTarget.checked; markDirty() } }} />
+            {isEn
+              ? 'Protect against external non-CI CPU & optional read-only GPU load (own CI jobs subtracted; zero GPU hard caps)'
+              : '启用外部非 CI CPU 与可选只读 GPU 压力保护（自动剔除自身 CI 占用，绝不施加 GPU 硬限额）'}
+          </label>
+          <label>
+            {isEn ? 'External non-CI CPU threshold (30–98 %)' : '外部非 CI CPU 触发阈值（30–98%）'}
+            <input type="number" min="30" max="98" value={draft.pressure_policy.non_runner_cpu_protect_percent} disabled={!connected || busy || !draft.pressure_policy.enabled}
+              oninput={(e) => { if (draft?.pressure_policy) { const p = Number.parseInt(e.currentTarget.value, 10); draft.pressure_policy.non_runner_cpu_protect_percent = Number.isFinite(p) ? p : -1; markDirty() } }} />
+          </label>
+          <label>
+            {isEn ? 'Read-only GPU threshold (30–98 %, empty = off)' : '只读 GPU 触发阈值（30–98%，留空关闭）'}
+            <input type="number" min="30" max="98" placeholder={isEn ? 'Disabled' : '关闭'} value={draft.pressure_policy.gpu_protect_percent ?? ''} disabled={!connected || busy || !draft.pressure_policy.enabled}
+              oninput={(e) => { if (draft?.pressure_policy) { const raw = e.currentTarget.value.trim(); if (!raw) { draft.pressure_policy.gpu_protect_percent = null } else { const p = Number.parseInt(raw, 10); draft.pressure_policy.gpu_protect_percent = Number.isFinite(p) ? p : -1 } markDirty() } }} />
+          </label>
+        {/if}
 
         {#if validationError}<p class="notice" role="alert">{validationError}</p>{/if}
         {#if applyError}<p class="notice" role="alert">{applyError}</p>{/if}

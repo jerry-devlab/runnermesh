@@ -191,6 +191,24 @@ impl AgentObserver for LinuxRuntimeObserver {
             _ => HardSafetyState::Clear,
         };
 
+        let mut ws_evidence = crate::WorkstationEvidence::unavailable(0);
+        let power = crate::probe_linux_workstation_power(0);
+        let session = crate::probe_linux_workstation_session(0);
+        if power.validity == crate::ObservationValidity::Valid
+            || session.validity == crate::ObservationValidity::Valid
+        {
+            ws_evidence.power = power;
+            ws_evidence.session = session;
+        }
+        let workstation_evidence = if ws_evidence.power.validity
+            == crate::ObservationValidity::Valid
+            || ws_evidence.session.validity == crate::ObservationValidity::Valid
+        {
+            Some(ws_evidence)
+        } else {
+            None
+        };
+
         Ok(AgentObservation {
             health,
             health_reason_code,
@@ -204,7 +222,8 @@ impl AgentObserver for LinuxRuntimeObserver {
             links: vec![runner_obs.github_link],
             probes: Vec::new(),
             system_preferences: SystemPreferences::default(),
-            workstation_evidence: None,
+            workstation_evidence,
+            wsl_host_hint_override: None,
         })
     }
 }

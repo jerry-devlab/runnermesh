@@ -606,7 +606,7 @@ dependencies = [
 
 [[package]]
 name = "runnermesh"
-version = "0.6.0-rc.1"
+version = "0.6.0-rc.2"
 dependencies = [
  "embed-resource",
  "getrandom 0.3.4",
@@ -628,7 +628,7 @@ dependencies = [
 
 [[package]]
 name = "runnermesh-protocol"
-version = "0.6.0-rc.1"
+version = "0.6.0-rc.2"
 dependencies = [
  "serde",
  "serde_json",

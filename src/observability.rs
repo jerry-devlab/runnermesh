@@ -214,10 +214,35 @@ pub struct PowerEvidence {
     pub reason_code: Option<ReasonCode>,
 }
 
-/// P1 deferred placeholder for attribution-aware CPU/memory pressure and read-only GPU evidence.
+/// Attribution-aware CPU/memory pressure and read-only GPU observational evidence (v0.6-B G03).
+///
+/// Safety invariants:
+/// - `non_runner_cpu_percent` and `non_runner_memory_available_mib` are populated ONLY when
+///   `attributed == true` (all owned Runner Worker process trees were provably attributed).
+/// - When external cross-identity services or inaccessible processes exist, `attributed` stays
+///   `false` rather than fabricating attribution.
+/// - GPU telemetry is strictly read-only observation (ZERO GPU hard caps or driver hooks).
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct PressureEvidence {
     pub validity: ObservationValidity,
+    #[serde(default)]
+    pub attributed: bool,
+    #[serde(default)]
+    pub host_cpu_percent: Option<u8>,
+    #[serde(default)]
+    pub runner_cpu_percent: Option<u8>,
+    #[serde(default)]
+    pub non_runner_cpu_percent: Option<u8>,
+    #[serde(default)]
+    pub host_memory_available_mib: Option<u64>,
+    #[serde(default)]
+    pub runner_memory_mib: Option<u64>,
+    #[serde(default)]
+    pub non_runner_memory_available_mib: Option<u64>,
+    #[serde(default)]
+    pub gpu_utilization_percent: Option<u8>,
+    #[serde(default)]
+    pub gpu_validity: ObservationValidity,
     pub observed_at_ms: u64,
     pub reason_code: Option<ReasonCode>,
 }
@@ -226,9 +251,95 @@ impl Default for PressureEvidence {
     fn default() -> Self {
         Self {
             validity: ObservationValidity::Unavailable,
+            attributed: false,
+            host_cpu_percent: None,
+            runner_cpu_percent: None,
+            non_runner_cpu_percent: None,
+            host_memory_available_mib: None,
+            runner_memory_mib: None,
+            non_runner_memory_available_mib: None,
+            gpu_utilization_percent: None,
+            gpu_validity: ObservationValidity::Unavailable,
             observed_at_ms: 0,
-            reason_code: Some(static_reason("pressure-probe-deferred-p1")),
+            reason_code: Some(static_reason("pressure-probe-unavailable")),
         }
+    }
+}
+
+/// Computes attribution-aware `PressureEvidence` by subtracting owned Runner Worker CPU% and
+/// memory from total host pressure ONLY when attribution is complete (`all_runners_attributable`).
+#[allow(clippy::too_many_arguments)]
+pub fn compute_attributed_pressure(
+    host_cpu_percent: Option<u8>,
+    host_memory_total_mib: Option<u64>,
+    host_memory_available_mib: Option<u64>,
+    runner_cpu_percent: Option<u8>,
+    runner_memory_mib: Option<u64>,
+    all_runners_attributable: bool,
+    gpu_validity: ObservationValidity,
+    gpu_utilization_percent: Option<u8>,
+    observed_at_ms: u64,
+) -> PressureEvidence {
+    let clamped_host_cpu = host_cpu_percent.map(|p| p.min(100));
+    let clamped_runner_cpu = runner_cpu_percent.map(|p| p.min(100));
+    let clamped_gpu = gpu_utilization_percent.map(|p| p.min(100));
+
+    if !all_runners_attributable {
+        return PressureEvidence {
+            validity: if clamped_host_cpu.is_some() || host_memory_available_mib.is_some() {
+                ObservationValidity::Valid
+            } else {
+                ObservationValidity::Unavailable
+            },
+            attributed: false,
+            host_cpu_percent: clamped_host_cpu,
+            runner_cpu_percent: None,
+            non_runner_cpu_percent: None,
+            host_memory_available_mib,
+            runner_memory_mib: None,
+            non_runner_memory_available_mib: None,
+            gpu_utilization_percent: clamped_gpu,
+            gpu_validity,
+            observed_at_ms,
+            reason_code: Some(static_reason("pressure-attribution-incomplete")),
+        };
+    }
+
+    let non_runner_cpu_percent = clamped_host_cpu.map(|host| {
+        let runner = clamped_runner_cpu.unwrap_or(0);
+        host.saturating_sub(runner).min(100)
+    });
+    let non_runner_memory_available_mib = host_memory_available_mib.map(|avail| {
+        let adjusted = avail.saturating_add(runner_memory_mib.unwrap_or(0));
+        match host_memory_total_mib {
+            Some(total) => adjusted.min(total),
+            None => adjusted,
+        }
+    });
+    let has_cpu_or_mem =
+        non_runner_cpu_percent.is_some() || non_runner_memory_available_mib.is_some();
+
+    PressureEvidence {
+        validity: if has_cpu_or_mem {
+            ObservationValidity::Valid
+        } else {
+            ObservationValidity::Unavailable
+        },
+        attributed: has_cpu_or_mem,
+        host_cpu_percent: clamped_host_cpu,
+        runner_cpu_percent: clamped_runner_cpu,
+        non_runner_cpu_percent,
+        host_memory_available_mib,
+        runner_memory_mib,
+        non_runner_memory_available_mib,
+        gpu_utilization_percent: clamped_gpu,
+        gpu_validity,
+        observed_at_ms,
+        reason_code: if has_cpu_or_mem {
+            None
+        } else {
+            Some(static_reason("pressure-probe-unavailable"))
+        },
     }
 }
 
@@ -297,7 +408,8 @@ impl WorkstationEvidence {
             pressure: PressureEvidence {
                 validity: ObservationValidity::Unavailable,
                 observed_at_ms: now_ms,
-                reason_code: Some(static_reason("pressure-probe-deferred-p1")),
+                reason_code: Some(static_reason("pressure-probe-unavailable")),
+                ..PressureEvidence::default()
             },
         }
     }
@@ -524,7 +636,8 @@ impl WorkstationEvidenceSource for WindowsWorkstationObserver {
                 pressure: PressureEvidence {
                     validity: ObservationValidity::Unavailable,
                     observed_at_ms: now_ms,
-                    reason_code: Some(static_reason("pressure-probe-deferred-p1")),
+                    reason_code: Some(static_reason("pressure-probe-unavailable")),
+                    ..PressureEvidence::default()
                 },
             }
         }

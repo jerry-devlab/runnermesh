@@ -462,7 +462,7 @@ checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[package]]
 name = "runnermesh-hub"
-version = "0.6.0-rc.1"
+version = "0.6.0-rc.2"
 dependencies = [
  "axum",
  "getrandom 0.3.4",
@@ -479,7 +479,7 @@ dependencies = [
 
 [[package]]
 name = "runnermesh-protocol"
-version = "0.6.0-rc.1"
+version = "0.6.0-rc.2"
 dependencies = [
  "serde",
  "serde_json",

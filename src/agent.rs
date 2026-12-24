@@ -129,6 +129,9 @@ pub struct AgentConfig {
     /// Co-location host pressure guard configuration (auto-enabled on `linux-server`).
     #[serde(default)]
     pub server_guard: crate::ServerGuardConfig,
+    /// Opt-in WSL2 read-only Windows host activity hint bridge configuration (default disabled).
+    #[serde(default)]
+    pub wsl_host_bridge: crate::WslHostBridgeConfig,
 }
 
 impl Default for AgentConfig {
@@ -147,6 +150,7 @@ impl Default for AgentConfig {
             mesh: crate::MeshConnectorConfig::default(),
             node_profile: crate::NodeProfile::default(),
             server_guard: crate::ServerGuardConfig::default(),
+            wsl_host_bridge: crate::WslHostBridgeConfig::default(),
         }
     }
 }
@@ -169,6 +173,8 @@ pub struct AgentObservation {
     /// Optional enhanced workstation evidence collected by `WindowsWorkstationObserver`
     /// or synthetic v0.3 tests. When `None`, derived conservatively from `probes`.
     pub workstation_evidence: Option<crate::WorkstationEvidence>,
+    /// Optional synthetic WSL2 host-activity-hint override for deterministic tests.
+    pub wsl_host_hint_override: Option<Result<crate::HostActivityHint, String>>,
 }
 
 impl AgentObservation {
@@ -191,6 +197,7 @@ impl AgentObservation {
             probes: Vec::new(),
             system_preferences: SystemPreferences::default(),
             workstation_evidence: None,
+            wsl_host_hint_override: None,
         }
     }
 }
@@ -2254,6 +2261,9 @@ pub struct AgentCore<O, R, S> {
     node_profile_override: Option<crate::NodeProfile>,
     server_colocation_guard: crate::ServerCoLocationGuard,
     external_resource_statuses: Vec<crate::RunnerResourceControlStatus>,
+    host_hint_output_path: Option<std::path::PathBuf>,
+    last_host_hint_written: Option<(crate::HostActivityHint, std::time::Instant)>,
+    last_wsl_bridge_eval: crate::WslHostBridgeEvaluation,
 }
 
 impl<O, R, S> AgentCore<O, R, S>
@@ -2353,6 +2363,9 @@ where
             node_profile_override: None,
             server_colocation_guard: crate::ServerCoLocationGuard::new(),
             external_resource_statuses: Vec::new(),
+            host_hint_output_path: None,
+            last_host_hint_written: None,
+            last_wsl_bridge_eval: crate::WslHostBridgeEvaluation::inactive(),
         };
         core.reconfigure_mesh_connector();
         Ok(core)
@@ -2380,6 +2393,46 @@ where
         statuses: Vec<crate::RunnerResourceControlStatus>,
     ) {
         self.external_resource_statuses = statuses;
+    }
+
+    /// Binds the atomic Windows -> WSL2 `host-activity-hint.json` output path inside `state_root`.
+    pub fn bind_host_activity_hint(&mut self, state_root: &Path) {
+        self.host_hint_output_path = Some(state_root.join(crate::HOST_ACTIVITY_HINT_FILENAME));
+    }
+
+    fn publish_host_activity_hint_if_bound(&mut self, snapshot: &AgentSnapshot, wall_unix_ms: u64) {
+        let Some(ref path) = self.host_hint_output_path else {
+            return;
+        };
+        let parent_id = self
+            .config
+            .mesh
+            .node_id
+            .clone()
+            .filter(|id| runnermesh_protocol::validate_node_id(id).is_ok());
+        let hint = crate::HostActivityHint::from_agent_snapshot(
+            snapshot,
+            parent_id,
+            wall_unix_ms.max(1),
+            crate::DEFAULT_HOST_HINT_TTL_SECS,
+        );
+        let now = std::time::Instant::now();
+        let should_write = match &self.last_host_hint_written {
+            None => true,
+            Some((prev, prev_instant)) => {
+                let state_changed = prev.parent_node_id != hint.parent_node_id
+                    || prev.effective_activity != hint.effective_activity
+                    || prev.power_context != hint.power_context
+                    || prev.user_mode != hint.user_mode
+                    || prev.zen != hint.zen
+                    || prev.allow_new_work != hint.allow_new_work;
+                state_changed
+                    || now.duration_since(*prev_instant) >= std::time::Duration::from_secs(10)
+            }
+        };
+        if should_write && crate::write_host_activity_hint_atomic(path, &hint).is_ok() {
+            self.last_host_hint_written = Some((hint, now));
+        }
     }
 
     fn effective_host_environment(&self) -> &'static str {
@@ -3855,6 +3908,12 @@ where
             policy_revision: self.policy_revision,
             host_metrics: Some(self.host_metrics_sampler.last_sample()),
             host_environment: Some(self.effective_host_environment().to_owned()),
+            parent_node_id: self.last_wsl_bridge_eval.parent_node_id.clone(),
+            wsl_bridge_status: if self.config.wsl_host_bridge.enabled {
+                Some(self.last_wsl_bridge_eval.to_status(true))
+            } else {
+                None
+            },
         }
     }
 
@@ -3938,12 +3997,65 @@ where
         }
 
         let effective_probes = self.effective_probes();
-        let evidence = self
+        let mut evidence = self
             .observation
             .workstation_evidence
             .clone()
             .unwrap_or_else(|| crate::WorkstationEvidence::unavailable(now_ms));
-        let eval = self.auto_engine.evaluate(
+        // Enrich PressureEvidence with attribution-aware non-Runner CPU/memory & read-only GPU
+        // when the platform observer did not already provide synthetic/explicit pressure evidence.
+        if evidence.pressure.validity == crate::ObservationValidity::Unavailable
+            && evidence.pressure.gpu_validity == crate::ObservationValidity::Unavailable
+        {
+            let active_records: Vec<&RunnerRecord> = self
+                .runner_registry
+                .registry()
+                .records
+                .iter()
+                .filter(|r| r.is_active_enrollment())
+                .collect();
+            let has_external_service = active_records.iter().any(|r| {
+                matches!(
+                    r.backend,
+                    crate::RegistryBackendBinding::WindowsService { .. }
+                )
+            });
+            let mut owned_worker_pids = Vec::new();
+            let mut runner_mem_mib: u64 = 0;
+            let statuses = if !self.external_resource_statuses.is_empty() {
+                self.external_resource_statuses.clone()
+            } else {
+                self.resource_controller.statuses()
+            };
+            for st in &statuses {
+                if let Some(pid) = st.tracked_worker_pid {
+                    owned_worker_pids.push(pid);
+                }
+                if let Some(bytes) = st.memory_working_set_bytes {
+                    runner_mem_mib = runner_mem_mib.saturating_add(bytes >> 20);
+                }
+            }
+            let (runner_cpu_pct, all_readable) = self
+                .host_metrics_sampler
+                .sample_runner_cpu_attribution(&owned_worker_pids, !has_external_service);
+            let sample = self.host_metrics_sampler.last_sample();
+            let gpu_sample = self.host_metrics_sampler.last_gpu_sample();
+            evidence.pressure = crate::compute_attributed_pressure(
+                sample.cpu_utilization_percent,
+                sample.memory_total_mib,
+                sample.memory_available_mib,
+                runner_cpu_pct,
+                Some(runner_mem_mib),
+                !has_external_service && all_readable,
+                gpu_sample.validity,
+                gpu_sample.utilization_percent,
+                now_ms,
+            );
+        } else {
+            self.host_metrics_sampler
+                .apply_pressure_evidence(&evidence.pressure);
+        }
+        let mut eval = self.auto_engine.evaluate(
             &self.config.auto_policy,
             &self.config.resource_policy,
             self.config.user_mode,
@@ -3955,6 +4067,21 @@ where
             wall_unix_ms,
         );
         let mut decision = eval.admission.clone();
+        // v0.6-B opt-in Windows <-> WSL2 offline read-only host activity bridge:
+        let wsl_eval = if self.config.wsl_host_bridge.enabled {
+            let hint_res = match self.observation.wsl_host_hint_override.clone() {
+                Some(Ok(h)) => Ok(h),
+                Some(Err(_)) => Err("wsl-host-hint-unreadable"),
+                None => match self.config.wsl_host_bridge.hint_file_path.as_deref() {
+                    Some(p) => crate::read_host_activity_hint_readonly(p),
+                    None => Err("wsl-host-hint-unreadable"),
+                },
+            };
+            crate::evaluate_wsl_host_hint(&self.config.wsl_host_bridge, hint_res, wall_unix_ms)
+        } else {
+            crate::WslHostBridgeEvaluation::inactive()
+        };
+        self.last_wsl_bridge_eval = wsl_eval.clone();
         // v0.6-A linux-server baseline & co-location host pressure guard:
         // In `linux-server` mode under `Auto` with Clear HardSafety & Zen disabled, human
         // desktop/Steam probes are intentionally absent; baseline allows new work unless
@@ -3964,7 +4091,9 @@ where
         let guard_eval = self.server_colocation_guard.evaluate(
             &self.config.server_guard,
             host_env,
-            last_metrics.cpu_utilization_percent,
+            last_metrics
+                .non_runner_cpu_percent
+                .or(last_metrics.cpu_utilization_percent),
             last_metrics.memory_available_mib,
             now_ms,
         );
@@ -3972,7 +4101,23 @@ where
             && self.config.zen == ZenOverride::Disabled
             && self.observation.hard_safety == HardSafetyState::Clear
         {
-            if guard_eval.active && guard_eval.protecting {
+            if wsl_eval.active && wsl_eval.protecting {
+                decision.allow_new_work = false;
+                decision.drain_requested = true;
+                decision.desired_node_state = crate::NodeState::Drained;
+                let wsl_reason = wsl_eval
+                    .reason_code
+                    .clone()
+                    .unwrap_or_else(|| static_reason("wsl-host-busy-protect"));
+                decision.reason_code = wsl_reason.clone();
+                if let Some(profile) = wsl_eval.recommended_resource_profile {
+                    eval.resource_target = crate::ResolvedResourceTarget {
+                        profile,
+                        policy: self.config.resource_policy.profile(profile).clone(),
+                        reason_code: wsl_reason,
+                    };
+                }
+            } else if guard_eval.active && guard_eval.protecting {
                 decision.allow_new_work = false;
                 decision.drain_requested = true;
                 decision.desired_node_state = crate::NodeState::Drained;
@@ -3990,6 +4135,22 @@ where
                     decision.drain_requested = false;
                     decision.desired_node_state = crate::NodeState::Full;
                     decision.reason_code = static_reason("linux-server-baseline-admit");
+                }
+            } else if wsl_eval.active
+                && wsl_eval.fresh
+                && !wsl_eval.protecting
+                && host_env == crate::ENV_LINUX_WSL2
+                && !self.config.auto_policy.enhanced_enabled
+            {
+                // Fresh WSL2 host-idle hint clears admission on linux-wsl2 under Auto Lite.
+                let any_active_probe = effective_probes
+                    .iter()
+                    .any(|p| p.enabled && p.runtime_state == crate::ProbeRuntimeState::Active);
+                if !any_active_probe {
+                    decision.allow_new_work = true;
+                    decision.drain_requested = false;
+                    decision.desired_node_state = crate::NodeState::Full;
+                    decision.reason_code = static_reason("wsl-host-idle-clear");
                 }
             }
         }
@@ -4054,6 +4215,8 @@ where
         self.reconcile_resource_controls();
 
         let snap = self.snapshot();
+        // Non-blocking atomic Windows -> WSL2 read-only host activity hint export (if bound).
+        self.publish_host_activity_hint_if_bound(&snap, wall_unix_ms);
         // Non-blocking outbound Mesh observation publish (default disabled; never blocks local control).
         self.publish_mesh_snapshot_if_enabled(&snap, wall_unix_ms, any_remote_applied);
 
@@ -5122,6 +5285,10 @@ fn validate_schema(config: &AgentConfig) -> Result<(), ConfigStoreError> {
         .server_guard
         .validate()
         .map_err(ConfigStoreError::InvalidConfig)?;
+    config
+        .wsl_host_bridge
+        .validate()
+        .map_err(ConfigStoreError::InvalidConfig)?;
     Ok(())
 }
 
@@ -5360,6 +5527,7 @@ mod tests {
             }],
             system_preferences: SystemPreferences::default(),
             workstation_evidence: None,
+            wsl_host_hint_override: None,
         };
         let observer = QueueObserver::new(vec![observation]);
         let reconciler = RecordingReconciler::default();
@@ -5467,6 +5635,7 @@ mod tests {
             }],
             system_preferences: SystemPreferences::default(),
             workstation_evidence: None,
+            wsl_host_hint_override: None,
         };
         let observer = QueueObserver::new(vec![observation]);
         let reconciler = RecordingReconciler::default();
@@ -5564,6 +5733,7 @@ mod tests {
             probes: Vec::new(),
             system_preferences: SystemPreferences::default(),
             workstation_evidence: None,
+            wsl_host_hint_override: None,
         }
     }
 

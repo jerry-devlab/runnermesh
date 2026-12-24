@@ -770,11 +770,11 @@ fn windows_read_only_workstation_observer_is_safe_and_basename_only() {
     let mut observer = WindowsWorkstationObserver::new();
     let ev = observer.collect();
     assert_eq!(ev.user_input.observed_at_ms, ev.observed_at_ms);
-    // P1 pressure/GPU telemetry is explicitly deferred and reported honestly as Unavailable.
+    // Workstation observer leaves pressure Unavailable so AgentCore enriches it with attributed Worker/GPU metrics.
     assert_eq!(ev.pressure.validity, ObservationValidity::Unavailable);
     assert_eq!(
         ev.pressure.reason_code.as_ref().map(|r| r.as_str()),
-        Some("pressure-probe-deferred-p1")
+        Some("pressure-probe-unavailable")
     );
     // Foreground executable (if present) MUST be a bare basename without any path or title characters.
     if let Some(exe) = &ev.foreground_app.executable_name {

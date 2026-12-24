@@ -9,9 +9,11 @@ mod auto_policy;
 mod cli;
 mod credential;
 mod github_transport;
+pub mod gpu_probe;
 mod h1_artifact;
 mod h1_live;
 mod host;
+pub mod host_bridge;
 mod host_metrics;
 mod hux2_synthetic;
 mod hux_sandbox;
@@ -22,6 +24,8 @@ pub mod linux_agent_runtime;
 pub mod linux_credential;
 pub mod linux_resource_control;
 pub mod linux_runner_observer;
+pub mod linux_workstation_probes;
+pub mod linux_wsl_bridge;
 mod lrm_integration;
 mod mesh_client;
 mod mesh_connector;
@@ -108,11 +112,12 @@ pub use auto_policy::{
     simulate_auto_policy, AutoEngineMode, AutoPolicyConfig, AutoPolicySimulationInput,
     AutoPolicySimulationResult, AutoPolicyStatus, BatteryPolicyConfig, EffectiveActivityContext,
     HighPerformanceTarget, IntelligentAutoEngine, PolicyDecisionEvent, PolicyEvaluation,
-    PowerContextSummary, SessionContextSummary, MAX_EVIDENCE_STALE_SECONDS,
+    PowerContextSummary, PressurePolicyConfig, SessionContextSummary, MAX_EVIDENCE_STALE_SECONDS,
     MAX_GAME_EXIT_COOLDOWN_SECONDS, MAX_IDLE_ADMISSION_SECONDS, MAX_LOW_BATTERY_PERCENT,
-    MAX_POLICY_HISTORY_EVENTS, MAX_PROTECT_DEBOUNCE_SECONDS, MAX_RESUME_REVERIFY_SECONDS,
-    MIN_EVIDENCE_STALE_SECONDS, MIN_GAME_EXIT_COOLDOWN_SECONDS, MIN_IDLE_ADMISSION_SECONDS,
-    MIN_LOW_BATTERY_PERCENT, MIN_PROTECT_DEBOUNCE_SECONDS, MIN_RESUME_REVERIFY_SECONDS,
+    MAX_POLICY_HISTORY_EVENTS, MAX_PRESSURE_COOLDOWN_SECONDS, MAX_PRESSURE_THRESHOLD_PERCENT,
+    MAX_PROTECT_DEBOUNCE_SECONDS, MAX_RESUME_REVERIFY_SECONDS, MIN_EVIDENCE_STALE_SECONDS,
+    MIN_GAME_EXIT_COOLDOWN_SECONDS, MIN_IDLE_ADMISSION_SECONDS, MIN_LOW_BATTERY_PERCENT,
+    MIN_PRESSURE_THRESHOLD_PERCENT, MIN_PROTECT_DEBOUNCE_SECONDS, MIN_RESUME_REVERIFY_SECONDS,
 };
 pub use cli::{execute_cli, parse_cli, AgentTransport, CliCommand, CliError, LocalAgentTransport};
 #[cfg(windows)]
@@ -125,6 +130,10 @@ pub use credential::{
 pub(crate) use github_transport::{
     GithubApiTransport, GithubWireClient, GithubWireError, GithubWireRequest, GithubWireResponse,
     GITHUB_API_HOST, GITHUB_API_USER_AGENT,
+};
+pub use gpu_probe::{
+    aggregate_gpu_engine_samples, parse_drm_gpu_busy_percent, read_linux_drm_gpu_busy,
+    GpuProbeSampler, GpuSample,
 };
 pub use h1_artifact::{assess_h1_artifacts, H1ArtifactAssessment};
 pub use h1_live::{
@@ -142,6 +151,11 @@ pub use host::{
     AdoptionRefusal, ExistingListenerAdoption, HostEvidence, HostHealth, HostSnapshot, HostSource,
     RecoveryDirective, RecoveryObservation, RecoveryReconstructor, RecoverySnapshot,
     RecoverySource, RecoveryTrigger, SessionState, WindowsHostSource,
+};
+pub use host_bridge::{
+    write_host_activity_hint_atomic, HostActivityHint, DEFAULT_HOST_HINT_TTL_SECS,
+    HOST_ACTIVITY_HINT_FILENAME, HOST_ACTIVITY_HINT_SCHEMA_VERSION, MAX_HOST_HINT_BYTES,
+    MAX_HOST_HINT_TTL_SECS, MIN_HOST_HINT_TTL_SECS,
 };
 pub use host_metrics::{
     compute_cpu_utilization_percent, parse_proc_loadavg_1m_x100, parse_proc_stat_cpu_line,
@@ -172,6 +186,14 @@ pub use linux_credential::{
     default_linux_credential_dir, validate_protected_credential_key, LinuxMeshCredentialStore,
     LinuxProtectedFileCredentialProvider, ProtectedFileCredentialStore,
     LINUX_PROTECTED_FILE_PROVIDER,
+};
+pub use linux_workstation_probes::{
+    parse_loginctl_session_output, probe_linux_workstation_power, probe_linux_workstation_session,
+    read_linux_power_supply_dir,
+};
+pub use linux_wsl_bridge::{
+    evaluate_wsl_host_hint, read_host_activity_hint_readonly, WslHostBridgeConfig,
+    WslHostBridgeEvaluation, WslHostBridgeStatus,
 };
 pub use lrm_integration::{
     run_lrm_synthetic_matrix, LrmOwnerPrepReceipt, LrmPrepDisposition, LrmSyntheticMatrixReport,
@@ -213,12 +235,12 @@ pub use node_snapshot::{
     NodePolicySummary, NodeRunnerSummary, NodeSnapshot, NODE_SNAPSHOT_SCHEMA_VERSION,
 };
 pub use observability::{
-    detect_sleep_resume_jump, evaluate_app_rules, extract_executable_basename, validate_app_rules,
-    AppMatchScope, AppRule, AppRuleCategory, AppRuleMatchEvidence, ForegroundAppEvidence,
-    ObservationValidity, PowerEvidence, PowerSourceState, PressureEvidence, SessionEvidence,
-    SteamEvidence, UserInputEvidence, WindowsWorkstationObserver, WorkstationEvidence,
-    WorkstationEvidenceSource, WorkstationSessionState, DEFAULT_RESUME_JUMP_MS, MAX_APP_RULES,
-    MAX_RULE_FIELD_LEN,
+    compute_attributed_pressure, detect_sleep_resume_jump, evaluate_app_rules,
+    extract_executable_basename, validate_app_rules, AppMatchScope, AppRule, AppRuleCategory,
+    AppRuleMatchEvidence, ForegroundAppEvidence, ObservationValidity, PowerEvidence,
+    PowerSourceState, PressureEvidence, SessionEvidence, SteamEvidence, UserInputEvidence,
+    WindowsWorkstationObserver, WorkstationEvidence, WorkstationEvidenceSource,
+    WorkstationSessionState, DEFAULT_RESUME_JUMP_MS, MAX_APP_RULES, MAX_RULE_FIELD_LEN,
 };
 pub use package::{
     PackageDoctor, PackageDoctorReport, PackageError, PackageInput, PackageManifest,

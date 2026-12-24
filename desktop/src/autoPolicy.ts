@@ -158,6 +158,12 @@ const reasonLabels: Record<UiLocale, Record<string, string>> = {
     'auto-user-input-active': '检测到键盘/鼠标活跃操作，暂不投放新任务',
     'auto-awaiting-verified-idle': '等待持续空闲时间达到阈值后恢复接单',
     'auto-game-exit-cooldown': '游戏刚退出，处于冷却期，暂不恢复接单',
+    'auto-non-runner-cpu-pressure': '检测到外部非 CI 进程持续高 CPU 压力，已撤回新任务准入',
+    'auto-gpu-pressure': '检测到高 GPU 占用（只读观测，无 GPU 硬限额），已撤回新任务准入',
+    'auto-pressure-exit-cooldown': '外部 CPU/GPU 压力刚回落，处于防抖冷却期',
+    'wsl-host-busy-protect': 'Windows 宿主机处于忙碌/游戏/电池状态，WSL2 已同步撤回准入',
+    'wsl-host-hint-stale': 'Windows 宿主状态桥文件缺失、损坏或超过 TTL，WSL2 按 fail-closed 停单',
+    'wsl-host-idle-clear': 'Windows 宿主机状态新鲜且空闲，WSL2 允许接单',
     'auto-protect-debounce': '检测到活动，保护防抖计时中',
     'auto-battery-protection': '当前使用电池供电，按策略阻止新任务准入',
     'auto-low-battery-protection': '当前处于低电量状态，阻止新任务准入并优先保护续航',
@@ -204,6 +210,12 @@ const reasonLabels: Record<UiLocale, Record<string, string>> = {
     'auto-user-input-active': 'Recent keyboard/mouse input detected; new admission paused',
     'auto-awaiting-verified-idle': 'Waiting for verified sustained idle threshold',
     'auto-game-exit-cooldown': 'Game recently exited; holding admission during cooldown',
+    'auto-non-runner-cpu-pressure': 'External non-CI CPU pressure above threshold; new admission withdrawn',
+    'auto-gpu-pressure': 'Read-only GPU utilization above threshold (no GPU hard caps); new admission withdrawn',
+    'auto-pressure-exit-cooldown': 'External CPU/GPU pressure recently cleared; holding cooldown',
+    'wsl-host-busy-protect': 'Windows parent host is active/busy/on battery; WSL2 admission withdrawn',
+    'wsl-host-hint-stale': 'Windows host bridge hint missing, malformed, or stale past TTL; fail-closed',
+    'wsl-host-idle-clear': 'Fresh Windows host idle hint verified; WSL2 admission cleared',
     'auto-protect-debounce': 'Activity detected; protection debounce active',
     'auto-battery-protection': 'Running on battery; new admission blocked by policy',
     'auto-low-battery-protection': 'Low battery detected; new admission blocked',
@@ -239,6 +251,7 @@ export function explainAutoReason(code: string | null | undefined, locale: UiLoc
 }
 
 export function cloneAutoPolicy(policy: AutoPolicyConfig): AutoPolicyConfig {
+  const pp = policy.pressure_policy
   return {
     enhanced_enabled: policy.enhanced_enabled,
     protect_debounce_seconds: policy.protect_debounce_seconds,
@@ -249,6 +262,14 @@ export function cloneAutoPolicy(policy: AutoPolicyConfig): AutoPolicyConfig {
     battery_policy: { ...policy.battery_policy },
     high_performance_maps_to: policy.high_performance_maps_to,
     app_rules: policy.app_rules.map((rule) => ({ ...rule })),
+    pressure_policy: pp
+      ? { ...pp }
+      : {
+          enabled: false,
+          non_runner_cpu_protect_percent: 80,
+          gpu_protect_percent: null,
+          pressure_exit_cooldown_seconds: 30,
+        },
   }
 }
 
@@ -307,6 +328,26 @@ export function validateAutoPolicy(policy: AutoPolicyConfig, locale: UiLocale = 
     const key = rule.id.trim().toLowerCase()
     if (seen.has(key)) return reasonLabels[locale]['auto-policy-duplicate-rule-id']
     seen.add(key)
+  }
+  if (policy.pressure_policy) {
+    if (!inIntRange(policy.pressure_policy.non_runner_cpu_protect_percent, 30, 98)) {
+      return locale === 'en'
+        ? 'Non-Runner CPU pressure threshold must be between 30% and 98%'
+        : '外部非 CI CPU 压力保护阈值必须在 30%–98% 之间'
+    }
+    if (
+      policy.pressure_policy.gpu_protect_percent !== null
+      && !inIntRange(policy.pressure_policy.gpu_protect_percent, 30, 98)
+    ) {
+      return locale === 'en'
+        ? 'Read-only GPU pressure threshold must be between 30% and 98%'
+        : '只读 GPU 压力保护阈值必须在 30%–98% 之间'
+    }
+    if (!inIntRange(policy.pressure_policy.pressure_exit_cooldown_seconds, 0, 600)) {
+      return locale === 'en'
+        ? 'Pressure-exit cooldown must be between 0 and 600 seconds'
+        : '压力退出冷却时间必须在 0–600 秒之间'
+    }
   }
   return null
 }
