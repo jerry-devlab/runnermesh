@@ -2,7 +2,7 @@
 
 > **Planning roadmap, not a claim that future features are implemented.** The active [v0.6–v1.0 delivery plan](../goals/RM-V06-V10-DELIVERY-PLAN.md) and [ADR 0010 (Linux Headless Node & WSL2)](adr/0010-linux-headless-node-and-wsl2-architecture.md) govern the remaining development sequence through `v1.0.0`. The [execution ledger](../goals/RM-V0_1-EXECUTION-STATUS.md) preserves accepted evidence; the [v0.3–v0.5 delivery plan](../goals/RM-V03-V05-DELIVERY-PLAN.md) and [historical portfolio plan](../goals/RM-END-TO-END-DELIVERY-PLAN.md) remain historical references.
 
-Planning update: **2026-12-25 (`0.7.0-rc.1` Demand Elasticity, Quiet Hours, Hub `/metrics`, Guided Updates & Linux ARM64 source candidate under the accepted `v0.6–v1.0` delivery plan)**. Historical dual-track development has ended: `main` is the single product track. Standalone `v0.1.0` release publication is retired while preserving all v0.1 safety contracts (`runnermesh-admit`, two-phase withdrawal, non-destructive Worker handling, immutable versioned installs) and historical H1 qualification evidence. The detailed multi-runner design is [ADR 0005](adr/0005-local-multi-runner-lifecycle.md).
+Planning update: **2026-12-25 (`1.0.0-rc.1` GA Readiness & Contract Freeze source candidate under the accepted `v0.6–v1.0` delivery plan; Owner-gated `v1.0.0` live acceptance & public Release next)**. Historical dual-track development has ended: `main` is the single product track. Standalone `v0.1.0` release publication is retired while preserving all v0.1 safety contracts (`runnermesh-admit`, two-phase withdrawal, non-destructive Worker handling, immutable versioned installs) and historical H1 qualification evidence. The detailed multi-runner design is [ADR 0005](adr/0005-local-multi-runner-lifecycle.md).
 
 ## Why these stages
 
@@ -141,14 +141,14 @@ Executable Goal: [RM-V07-DEMAND-ELASTICITY-AND-OPS-001](../goals/RM-V07-DEMAND-E
 - [x] Opt-in read-only release-channel update checker (`src/update_check.rs`, `runnermesh update check`, Desktop Settings card) verifying SHA-256 & provenance and guiding official transactional upgrades (never silent auto-update).
 - [x] Linux `aarch64` (ARM64) cross-built Hub (`runnermesh-hub-0.7.0-rc.1-linux-arm64.tar.gz`) and Linux Node (`runnermesh-node-0.7.0-rc.1-linux-arm64.tar.gz`) artifacts with ELF architecture & zero-OpenSSL verification in CI.
 
-## v1.0 — Workstation + Cloud CI Mesh GA (`1.0.0-rc.1` → Owner-gated `v1.0.0`)
+## v1.0 — Workstation + Cloud CI Mesh GA (`1.0.0-rc.1` source candidate → Owner-gated `v1.0.0`)
 
-Executable Goal: [RM-V10-GA-READINESS-AND-CONTRACT-FREEZE-001](../goals/RM-V10-GA-READINESS-AND-CONTRACT-FREEZE-001.md).
+Executable Goal: [RM-V10-GA-READINESS-AND-CONTRACT-FREEZE-001](../goals/RM-V10-GA-READINESS-AND-CONTRACT-FREEZE-001.md). **Status: Implemented & CI/isolated-tested (`SOURCE_CI_PASS`); heterogeneous multi-node live qualification and formal `v1.0.0` Tag/Release remain `LIVE_UNPROVEN` pending explicit Owner Gate.**
 
-- [ ] Versioned stable public CLI/config/IPC/Mesh/SQLite v1 LTS contracts with golden backward-compatibility & migration test suites.
-- [ ] Complete bilingual operator/first-run/troubleshooting guides, actionable `doctor`, and `CHANGELOG.md`.
-- [ ] Reproducible idle overhead, IPC latency, and Windows Job / Linux cgroup v2 enforcement benchmark suite.
-- [ ] Independent end-to-end trust/privacy/security audit with zero release-blocking P0/P1 defects.
+- [x] Versioned stable public CLI/config/IPC/Mesh/SQLite v1 LTS contracts ([`docs/v1.0-contracts.md`](v1.0-contracts.md)) with golden `0.2.0-rc.7 -> 1.0` config and Hub SQLite `v1 -> v4` migration & online-backup restore matrices (`tests/v10_contract_freeze.rs`, `hub/tests/v10_migration_matrix.rs`).
+- [x] Complete bilingual operator/first-run/troubleshooting manual ([`docs/v1.0-operator-guide.md`](v1.0-operator-guide.md)), actionable Windows/Linux/Hub `doctor` remediation hints, and [`CHANGELOG.md`](../CHANGELOG.md).
+- [x] Reproducible idle overhead, IPC latency under slow REST I/O, and Windows Job / Linux cgroup v2 enforcement benchmark suite & report ([`docs/v1.0-benchmarks.md`](v1.0-benchmarks.md), `tests/v10_overhead_and_enforcement.rs`).
+- [x] Independent end-to-end trust/privacy/security audit with zero release-blocking P0/P1 defects and full 5-target `1.0.0-rc.1` hosted bundles (Windows x64 Desktop, Linux x64/ARM64 Hub, Linux x64/ARM64 Node).
 - [ ] Owner-gated heterogeneous multi-node live qualification (Cloud Linux Server + Windows + WSL2 + multi-workstation) and formal `v1.0.0` Tag/Release publication.
 
 **Definition of complete:** v1.0 meets the explicitly supported platform/feature matrix (Windows x64 Workstation + Linux x64/ARM64 Cloud Server & WSL2 + Linux Headless Hub for GitHub Actions) and the evidence above. Explicitly deferred beyond `v1.0`: D1 cross-controller handoff, Headscale/Tailscale overlay automation, untrusted public-fork ephemeral VM/container execution, macOS Node, MSIX/code-signing, Web Console, and non-GitHub CI backends.

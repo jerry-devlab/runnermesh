@@ -2299,6 +2299,7 @@ fn append_runtime_doctor_checks(
         id: static_reason(id),
         status,
         reason_code: reason.map(static_reason),
+        remediation_hint: crate::doctor_remediation_hint(id, status, reason),
     };
     let probes_ready = ["user-activity", "steam-game", "process-list"]
         .into_iter()

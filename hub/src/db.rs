@@ -235,6 +235,9 @@ pub struct HubDoctorReport {
     pub registered_nodes: usize,
     pub active_credentials: usize,
     pub history_rows: usize,
+    /// Actionable privacy-safe remediation hints when integrity/schema or provisioning needs attention.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remediation_hints: Vec<String>,
 }
 
 /// Strictly read-only preflight status of `runnermesh-hub status`.
@@ -675,6 +678,23 @@ impl HubStore {
             })
             .map_err(|e| HubStoreError::Internal(e.to_string()))?;
 
+        let mut remediation_hints = Vec::new();
+        if integrity != "ok" {
+            remediation_hints.push(
+                "SQLite integrity check failed; stop runnermesh-hub.service and restore from the latest verified `runnermesh-hub backup` snapshot.".to_owned(),
+            );
+        }
+        if schema_version != HUB_DB_SCHEMA_VERSION {
+            remediation_hints.push(format!(
+                "SQLite schema version ({schema_version}) differs from expected v{HUB_DB_SCHEMA_VERSION}; verify binary version match and backup before upgrading."
+            ));
+        }
+        if active_credentials == 0 {
+            remediation_hints.push(
+                "No active viewer/manager/node credentials provisioned yet; run `runnermesh-hub provision-viewer` or `provision-node`.".to_owned(),
+            );
+        }
+
         Ok(HubDoctorReport {
             ok: integrity == "ok" && schema_version == HUB_DB_SCHEMA_VERSION,
             schema_version,
@@ -682,6 +702,7 @@ impl HubStore {
             registered_nodes: registered_nodes.max(0) as usize,
             active_credentials: active_credentials.max(0) as usize,
             history_rows: history_rows.max(0) as usize,
+            remediation_hints,
         })
     }
 

@@ -1,4 +1,4 @@
-# RunnerMesh Headless Linux Node `0.7.0-rc.1` (Linux x64 Preview)
+# RunnerMesh Headless Linux Node `1.0.0-rc.1` (Linux x64 / ARM64)
 
 Pure headless Linux Node Agent (`runnermesh-agent` + `runnermesh` CLI) for **Cloud / Dedicated Linux CI Servers (`linux-server`)** and **standalone WSL2 Linux instances (`linux-wsl2`)** — zero GUI, zero OpenSSL ABI coupling (pure-Rust `rustls`), and strict non-destructive worker safety.
 
@@ -11,13 +11,13 @@ Pure headless Linux Node Agent (`runnermesh-agent` + `runnermesh` CLI) for **Clo
 - `config.example.json` — Safe default `linux-server` configuration (`mesh.enabled = false`, `resource_policy.enabled = false`).
 - `README-LINUX-NODE.md` — This guide.
 
-Outer release distribution also includes `SHA256SUMS` and `runnermesh-node-0.7.0-rc.1-linux-x64.provenance.json`.
+Outer release distribution also includes `SHA256SUMS` and `runnermesh-node-1.0.0-rc.1-linux-x64.provenance.json`.
 
 ## 1. Verify Checksum & Provenance
 
 ```bash
 sha256sum -c SHA256SUMS
-cat runnermesh-node-0.7.0-rc.1-linux-x64.provenance.json
+cat runnermesh-node-1.0.0-rc.1-linux-x64.provenance.json
 ```
 
 ## 2. Cloud / Dedicated Linux Server Setup (`systemd` or `native-files-v1`)

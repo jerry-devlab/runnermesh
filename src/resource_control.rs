@@ -538,6 +538,10 @@ impl WindowsResourceController {
             self.last_statuses.remove(&key);
         }
 
+        if active_keys.is_empty() {
+            return Vec::new();
+        }
+
         #[cfg(windows)]
         let process_snapshot = crate::process_snapshot::executable_images().ok();
 

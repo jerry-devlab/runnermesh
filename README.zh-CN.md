@@ -4,7 +4,7 @@
 
 [English](README.md) · 简体中文
 
-[预发布下载](https://github.com/jerry-devlab/runnermesh/releases/tag/v0.2.0-rc.2) · [快速开始](#快速开始) · [产品路线图](docs/roadmap.md) · [执行台账](goals/RM-V0_1-EXECUTION-STATUS.md) · [MIT 许可证](LICENSE)
+[预发布下载](https://github.com/jerry-devlab/runnermesh/releases/tag/v0.2.0-rc.2) · [快速开始](#快速开始) · [v1.0 运维手册](docs/v1.0-operator-guide.md) · [v1.0 稳定契约](docs/v1.0-contracts.md) · [v1.0 基准报告](docs/v1.0-benchmarks.md) · [变更日志](CHANGELOG.md) · [产品路线图](docs/roadmap.md) · [执行台账](goals/RM-V0_1-EXECUTION-STATUS.md) · [MIT 许可证](LICENSE)
 
 RunnerMesh 管理 Windows 工作站上官方 GitHub Actions 自托管 Runner 何时可以接收任务。本地 Windows Agent 是唯一策略与准入权威；桌面端（Desktop）、系统托盘和 CLI 通过本地命名管道读取 `AgentSnapshot` 并发送类型化命令。GitHub Actions 继续负责任务调度、日志和产物存储。
 
@@ -27,13 +27,13 @@ RunnerMesh 已结束历史双轨开发，将 Local Runner Manager（LRM）产品
 | 无头 Linux 节点与 Desktop 供给配置 UI（v0.6-A — `0.6.0-rc.1`） | **已实现并经 CI / 隔离测试（`SOURCE_CI_PASS`）** | Unix 纯 Rust `rustls` HTTPS（贯通 Hub API 与 GitHub REST `runnermesh-admit`，零 OpenSSL ABI 依赖）、`0700`/`0600` 与 systemd `LoadCredential` 受保护凭据库、Unix Domain Socket + `SO_PEERCRED` 同 UID IPC、无头 Linux `runnermesh-agent`（`/proc/stat` + `/proc/loadavg`、`/proc` Runner 观测、委派 `cgroup v2` `cpu.max`/`memory.high`/`nice` 且严禁 `memory.max`）、`linux-server` 同机共存护栏、Desktop Mesh 供给配置编辑与 OS 徽章及 `runnermesh-node-0.6.0-rc.1-linux-x64.tar.gz` 独立包；真实云服务器与 WSL2 实机部署尚属 `LIVE_UNPROVEN`。[ADR 0010](docs/adr/0010-linux-headless-node-and-wsl2-architecture.md) · [Linux 节点指南](packaging/linux-node/README-LINUX-NODE.md) |
 | Windows ↔ WSL2 宿主桥接与 P1 归因/GPU 深度感知（v0.6-B — `0.6.0-rc.2`） | **已实现并经 CI / 隔离测试（`SOURCE_CI_PASS`）** | Windows 原子写出零秘密 TTL `host-activity-hint.json` + WSL2 可选只读 fail-closed 桥接、Hub `parent_node_id` 共享物理机协同与 Desktop 父子节点归组、P1 归因感知 CPU/内存压力（剔除自身 CI 占用防止振荡）、Windows PDH / Linux DRM 只读 GPU 观测（严禁 GPU 硬限额）及可选 Linux 工作站电源/会话探针；WSL2 与 GPU 实机部署尚属 `LIVE_UNPROVEN`。[v0.6-B 开发清单](goals/RM-V06B-WSL2-BRIDGE-AND-DEEP-PERCEPTION-001.md) |
 | 需求弹性、静默时段、Hub `/metrics`、引导升级与 Linux ARM64（v0.7 — `0.7.0-rc.1`） | **已实现并经 CI / 隔离测试（`SOURCE_CI_PASS`）** | 可选有界队列需求弹性（`min_warm`..`max_warm`、升降容冷却防抖、脱敏 `POST /api/v1/coordination/demand-signal`、SQLite `v3 -> v4`）、静默/错峰时段权重（本地与 Hub 协同 + Desktop 编辑器与 Dry-Run 预览）、受认证脱敏 Prometheus `GET /api/v1/metrics`、只读发布通道更新检查与引导式事务升级（`runnermesh update check` + Desktop 设置卡片，严禁静默覆盖）以及 Linux `aarch64` (ARM64) 跨架构 Hub 与 Node 制品包；真实 ARM64 与多机弹性联调尚属 `LIVE_UNPROVEN`。[v0.7 开发清单](goals/RM-V07-DEMAND-ELASTICITY-AND-OPS-001.md) |
-| `v1.0` GA 就绪与契约冻结（v1.0 — `1.0.0-rc.1` → Owner 门禁 `v1.0.0`） | **推进中（已批准交付计划）** | v1 LTS 契约冻结与黄金兼容迁移测试、完整中英文运维手册与 `CHANGELOG.md`、可复现空载与限额基准套件、端到端独立安全终审及 Owner 实机验收。[v0.6–v1.0 完整交付计划](goals/RM-V06-V10-DELIVERY-PLAN.md) |
+| `v1.0` GA 就绪与契约冻结（v1.0 — `1.0.0-rc.1` → Owner 门禁 `v1.0.0`） | **已实现并经 CI / 隔离测试（`SOURCE_CI_PASS`）** | 冻结 v1 LTS 公共契约（[`docs/v1.0-contracts.md`](docs/v1.0-contracts.md)）与 `0.2.0-rc.7 → 1.0` 配置 / SQLite `v1 → v4` 黄金迁移及在线备份恢复测试矩阵、Windows/Linux/Hub `doctor` 可行动修复建议、完整双语运维排障手册（[`docs/v1.0-operator-guide.md`](docs/v1.0-operator-guide.md)）与 [`CHANGELOG.md`](CHANGELOG.md)、可复现空载/IPC/限额基准套件与报告（[`docs/v1.0-benchmarks.md`](docs/v1.0-benchmarks.md)）、端到端独立安全与隐私终审及全套 5 平台 `1.0.0-rc.1` 托管制品（Windows x64 桌面版、Linux x64/ARM64 Hub、Linux x64/ARM64 Node）；异构多机实机验收与正式 `v1.0.0` 发布尚属 `LIVE_UNPROVEN`，留待 Owner 门禁。[v1.0 开发清单](goals/RM-V10-GA-READINESS-AND-CONTRACT-FREEZE-001.md) |
 
 ## 快速开始
 
 请在 Windows 10/11 x64 工作站的普通标准用户会话中使用（无需永久管理员权限），并提前配置好一个或多个官方 GitHub Actions 自托管 Runner。
 
-- **从 `main`（`0.7.0-rc.1` 配对 Windows 桌面版、Linux x64/ARM64 纯服务端 Hub 与 Linux x64/ARM64 无头节点）安装/升级**：参见 [`packaging/windows/README-FIRST-USE.md`](packaging/windows/README-FIRST-USE.md)、[`packaging/linux-hub/README-HUB.md`](packaging/linux-hub/README-HUB.md) 与 [`packaging/linux-node/README-LINUX-NODE.md`](packaging/linux-node/README-LINUX-NODE.md)。
+- **从 `main`（`1.0.0-rc.1` 配对 Windows 桌面版、Linux x64/ARM64 纯服务端 Hub 与 Linux x64/ARM64 无头节点）安装/升级**：参见 [v1.0 运维手册](docs/v1.0-operator-guide.md)、[`packaging/windows/README-FIRST-USE.md`](packaging/windows/README-FIRST-USE.md)、[`packaging/linux-hub/README-HUB.md`](packaging/linux-hub/README-HUB.md) 与 [`packaging/linux-node/README-LINUX-NODE.md`](packaging/linux-node/README-LINUX-NODE.md)。
 - **使用当前公开 GitHub 预发布版（`v0.2.0-rc.2`，仅 Agent + 托盘 + CLI）**：
 
 1. 从 [v0.2.0-rc.2 预发布页面](https://github.com/jerry-devlab/runnermesh/releases/tag/v0.2.0-rc.2)下载 `runnermesh-0.2.0-rc.2-windows-x64.zip`、`runnermesh-package.exe` 和 `SHA256SUMS`。
@@ -101,7 +101,7 @@ RunnerMesh 只在已绑定的确切 Runner 上添加或移除 `runnermesh-admit`
 
 ## 开发与路线图
 
-[产品路线图](docs/roadmap.md)说明后续版本规划（`main` 已完成 v0.4-B 实机单机验证与 `0.4.0-rc.4` GA 收口加固，下一步推进 v0.5 动态容量协同）。[执行台账](goals/RM-V0_1-EXECUTION-STATUS.md)记录历史 v0.1 证据与主线整合后的资格状态。
+[产品路线图](docs/roadmap.md)追踪至 `1.0.0-rc.1` GA 就绪的完整阶段进度（正式 `v1.0.0` 发布与异构多机实机验收留待 Owner 授权）。[执行台账](goals/RM-V0_1-EXECUTION-STATUS.md)记录历史 v0.1 证据与主线整合后的资格状态。
 
 ```powershell
 cargo check

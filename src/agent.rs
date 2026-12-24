@@ -5235,14 +5235,20 @@ where
             AgentHealth::Starting => (DoctorStatus::Unknown, Some(static_reason("agent-starting"))),
         };
 
+        let health_reason = self
+            .observation
+            .health_reason_code
+            .clone()
+            .or(fallback_reason);
         let mut checks = vec![DoctorCheck {
             id: static_reason("agent-health"),
             status,
-            reason_code: self
-                .observation
-                .health_reason_code
-                .clone()
-                .or(fallback_reason),
+            remediation_hint: crate::doctor_remediation_hint(
+                "agent-health",
+                status,
+                health_reason.as_ref().map(ReasonCode::as_str),
+            ),
+            reason_code: health_reason,
         }];
 
         let registry = self.runner_registry.registry();
@@ -5255,7 +5261,9 @@ where
         } else {
             DoctorStatus::Pass
         };
-        let migration_reason = if registry.legacy_v01_binding_key.is_some() {
+        let migration_reason = if registry_status == DoctorStatus::Fail {
+            Some(static_reason("registry-corrupt-entry"))
+        } else if registry.legacy_v01_binding_key.is_some() {
             Some(static_reason("registry-v01-migrated"))
         } else {
             None
@@ -5263,8 +5271,88 @@ where
         checks.push(DoctorCheck {
             id: static_reason("runner-registry"),
             status: registry_status,
+            remediation_hint: crate::doctor_remediation_hint(
+                "runner-registry",
+                registry_status,
+                migration_reason.as_ref().map(ReasonCode::as_str),
+            ),
             reason_code: migration_reason,
         });
+
+        if self.config.mesh.enabled {
+            let mesh_status = self.snapshot().mesh_status;
+            let (mesh_doc_status, mesh_reason) = match mesh_status.state {
+                crate::MeshConnectorState::Connected => (DoctorStatus::Pass, None),
+                crate::MeshConnectorState::Connecting => (
+                    DoctorStatus::Unknown,
+                    Some(static_reason("mesh-connecting")),
+                ),
+                crate::MeshConnectorState::Disconnected => (
+                    DoctorStatus::Warn,
+                    mesh_status
+                        .reason_code
+                        .clone()
+                        .or_else(|| Some(static_reason("mesh-hub-unreachable"))),
+                ),
+                crate::MeshConnectorState::AuthFailed => (
+                    DoctorStatus::Fail,
+                    mesh_status
+                        .reason_code
+                        .clone()
+                        .or_else(|| Some(static_reason("mesh-auth-failed"))),
+                ),
+                crate::MeshConnectorState::SessionSuperseded => (
+                    DoctorStatus::Fail,
+                    mesh_status
+                        .reason_code
+                        .clone()
+                        .or_else(|| Some(static_reason("mesh-session-superseded"))),
+                ),
+                crate::MeshConnectorState::ConfigInvalid => (
+                    DoctorStatus::Fail,
+                    mesh_status
+                        .reason_code
+                        .clone()
+                        .or_else(|| Some(static_reason("mesh-config-invalid"))),
+                ),
+                crate::MeshConnectorState::Disabled => (DoctorStatus::Pass, None),
+            };
+            checks.push(DoctorCheck {
+                id: static_reason("mesh-connector"),
+                status: mesh_doc_status,
+                remediation_hint: crate::doctor_remediation_hint(
+                    "mesh-connector",
+                    mesh_doc_status,
+                    mesh_reason.as_ref().map(ReasonCode::as_str),
+                ),
+                reason_code: mesh_reason,
+            });
+        }
+
+        if self.config.wsl_host_bridge.enabled {
+            let bridge = self.last_wsl_bridge_eval.to_status(true);
+            let (bridge_status, bridge_reason) = if bridge.fresh {
+                (DoctorStatus::Pass, None)
+            } else {
+                (
+                    DoctorStatus::Warn,
+                    bridge
+                        .reason_code
+                        .clone()
+                        .or_else(|| Some(static_reason("wsl-host-hint-stale"))),
+                )
+            };
+            checks.push(DoctorCheck {
+                id: static_reason("wsl-host-bridge"),
+                status: bridge_status,
+                remediation_hint: crate::doctor_remediation_hint(
+                    "wsl-host-bridge",
+                    bridge_status,
+                    bridge_reason.as_ref().map(ReasonCode::as_str),
+                ),
+                reason_code: bridge_reason,
+            });
+        }
 
         DoctorReport { checks }
     }

@@ -1,10 +1,10 @@
-# RunnerMesh Headless Hub `0.7.0-rc.1` (Linux x64 Preview)
+# RunnerMesh Headless Hub `1.0.0-rc.1` (Linux x64 / ARM64)
 
-Pure server-side headless observation & opt-in remote management Hub for RunnerMesh `v0.4-B`.
+Pure server-side headless observation, opt-in bounded remote management, capacity coordination, demand elasticity, and authenticated redacted Prometheus `/metrics` Hub for RunnerMesh `v1.0`.
 
 - **Headless only**: Zero Web Console, zero HTML/browser assets, zero Windows/Tauri dependencies.
-- **Observation + bounded opt-in remote control**: Aggregates sanitized opt-in node snapshots and bounded history in SQLite, and relays strictly allowlisted, TTL-bounded remote management commands (`rmm_` manager scope) ONLY to nodes that explicitly opt into local remote-control consent. Never executes shell commands, never manages GitHub Runner registrations, and never overrides local node hard safety or Zen.
-- **Qualification status**: Source, CI, Linux package build, SQLite `v1 -> v2` migration, and isolated synthetic loopback tests are verified. Production upgrades and live multi-device enrollment require explicit Owner admission.
+- **Observation + bounded opt-in remote control & coordination**: Aggregates sanitized opt-in node snapshots and bounded history in SQLite (`v1 -> v4` lossless migrations), relays strictly allowlisted TTL-bounded remote management commands (`rmm_` manager scope) ONLY to nodes that explicitly opt into local consent, and evaluates deterministic supply/demand coordination hints without ever overriding local node hard safety or Zen.
+- **Qualification status**: Source, CI, Linux x64 & ARM64 package builds, SQLite `v1 -> v4` migration & online-backup restore matrix, and isolated synthetic loopback tests are verified (`SOURCE_CI_PASS`). Live production upgrades and multi-device enrollment require explicit Owner admission (`LIVE_UNPROVEN`).
 
 ## Included Files
 
@@ -13,18 +13,18 @@ Pure server-side headless observation & opt-in remote management Hub for RunnerM
 - `hub.example.json` — Default loopback configuration (`127.0.0.1:8787`, `/var/lib/runnermesh-hub`).
 - `README-HUB.md` — Operator setup, TLS boundary, provisioning, backup/restore, and upgrade guide.
 
-Outer release distribution also includes `SHA256SUMS` and `runnermesh-hub-0.7.0-rc.1-linux-x64.provenance.json`.
+Outer release distribution also includes `SHA256SUMS` and `runnermesh-hub-1.0.0-rc.1-linux-x64.provenance.json`.
 
 ## 1. Verify Checksums and Provenance
 
 ```bash
 sha256sum -c SHA256SUMS
-cat runnermesh-hub-0.7.0-rc.1-linux-x64.provenance.json
-tar -xzf runnermesh-hub-0.7.0-rc.1-linux-x64.tar.gz
+cat runnermesh-hub-1.0.0-rc.1-linux-x64.provenance.json
+tar -xzf runnermesh-hub-1.0.0-rc.1-linux-x64.tar.gz
 ./runnermesh-hub version
 ```
 
-Confirm that `version`, `commit` (40-character SHA), `channel`, and `target` (`x86_64-unknown-linux-gnu`) match `runnermesh-hub-0.7.0-rc.1-linux-x64.provenance.json`.
+Confirm that `version`, `commit` (40-character SHA), `channel`, and `target` (`x86_64-unknown-linux-gnu`) match `runnermesh-hub-1.0.0-rc.1-linux-x64.provenance.json`.
 
 ## 2. TLS and Network Boundary
 
