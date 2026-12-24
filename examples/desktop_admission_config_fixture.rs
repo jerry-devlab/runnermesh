@@ -93,6 +93,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         policy_revision: 1,
         host_metrics: None,
         host_environment: None,
+        parent_node_id: None,
+        wsl_bridge_status: None,
     };
 
     let server = IpcServer::bind(IpcEndpoint::for_test_scope(format!(

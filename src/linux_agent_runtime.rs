@@ -158,6 +158,7 @@ impl StateDirFlockGuard {
 pub struct LinuxRuntimeObserver {
     runner_home: Option<PathBuf>,
     runner_observer: OfficialRunnerObserver<LinuxRunnerSource>,
+    start_instant: Instant,
 }
 
 impl LinuxRuntimeObserver {
@@ -166,6 +167,7 @@ impl LinuxRuntimeObserver {
         Self {
             runner_home,
             runner_observer: OfficialRunnerObserver::new(source),
+            start_instant: Instant::now(),
         }
     }
 
@@ -191,6 +193,25 @@ impl AgentObserver for LinuxRuntimeObserver {
             _ => HardSafetyState::Clear,
         };
 
+        let now_ms = self.start_instant.elapsed().as_millis() as u64;
+        let mut ws_evidence = crate::WorkstationEvidence::unavailable(now_ms);
+        let power = crate::probe_linux_workstation_power(now_ms);
+        let session = crate::probe_linux_workstation_session(now_ms);
+        if power.validity == crate::ObservationValidity::Valid
+            || session.validity == crate::ObservationValidity::Valid
+        {
+            ws_evidence.power = power;
+            ws_evidence.session = session;
+        }
+        let workstation_evidence = if ws_evidence.power.validity
+            == crate::ObservationValidity::Valid
+            || ws_evidence.session.validity == crate::ObservationValidity::Valid
+        {
+            Some(ws_evidence)
+        } else {
+            None
+        };
+
         Ok(AgentObservation {
             health,
             health_reason_code,
@@ -204,7 +225,8 @@ impl AgentObserver for LinuxRuntimeObserver {
             links: vec![runner_obs.github_link],
             probes: Vec::new(),
             system_preferences: SystemPreferences::default(),
-            workstation_evidence: None,
+            workstation_evidence,
+            wsl_host_hint_override: None,
         })
     }
 }
@@ -321,6 +343,8 @@ pub fn run_linux_headless_agent(launch: LinuxAgentLaunchConfig) -> Result<(), St
                                     );
                                     guard.set_external_resource_statuses(vec![status]);
                                 }
+                            } else {
+                                guard.set_external_resource_statuses(Vec::new());
                             }
                         }
                     }

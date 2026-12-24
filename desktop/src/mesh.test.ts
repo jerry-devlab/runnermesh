@@ -4,6 +4,7 @@ import {
   filterMeshNodes,
   formatOptionalMetric,
   formatRemoteCommandKind,
+  groupMeshNodesByParent,
   looksLikeRawSecret,
   parseCapabilityTags,
   validateHubUrl,
@@ -109,6 +110,91 @@ assert(
   validateSupplyProfile({ ...disabledPublish, priority_weight: 250, max_admitted_runners: 4, capability_tags: ['linux-x64', 'rust'] }, 'en') === null,
   'valid supply profile passes',
 )
+
+const wslChildNode: MeshNodeView = {
+  ...nodes[0],
+  node_id: 'node-wsl-child-0003',
+  display_alias: 'Ubuntu-WSL2',
+  latest_snapshot: {
+    schema_version: 1,
+    node_id: 'node-wsl-child-0003',
+    display_alias: 'Ubuntu-WSL2',
+    session_epoch: 1,
+    sequence: 1,
+    agent_version: '0.6.0-rc.2',
+    agent_commit: 'b'.repeat(40),
+    observed_at_unix_ms: 2000,
+    health: 'HEALTHY',
+    health_reason_code: null,
+    host: {
+      os: 'linux',
+      arch: 'x86_64',
+      logical_cpu_count: 8,
+      windows_build: null,
+      cpu_utilization_percent: 10,
+      memory_total_mib: 16384,
+      memory_available_mib: 12000,
+      environment: 'linux-wsl2',
+      parent_node_id: 'node-alpha-0001',
+      non_runner_cpu_percent: 5,
+      gpu_utilization_percent: null,
+    },
+    activity: {
+      engine_mode: 'auto-lite',
+      effective_activity: 'IDLE',
+      power_context: 'AC',
+      battery_percent: null,
+      session_context: 'UNAVAILABLE',
+      evidence_fresh: true,
+    },
+    policy: {
+      user_mode: 'auto',
+      zen: 'disabled',
+      desired_node_state: 'FULL',
+      achieved_node_state: 'FULL',
+      allow_new_work: true,
+      active_resource_profile: 'idle',
+      resource_control_enabled: false,
+      reason_code: 'wsl-host-idle-clear',
+      policy_revision: 1,
+      remote_control_enabled: true,
+    },
+    resource_capabilities: {
+      job_object_cpu_rate: 'UNSUPPORTED',
+      process_priority: 'SUPPORTED',
+      eco_qos: 'UNSUPPORTED',
+      memory_monitoring: 'SUPPORTED',
+      requires_elevation: false,
+    },
+    runners: [],
+  },
+}
+const grouped = groupMeshNodesByParent([nodes[1], wslChildNode, nodes[0]])
+assert(grouped.length === 3, 'all 3 nodes preserved after grouping')
+assert(grouped[1].node.node_id === 'node-alpha-0001' && !grouped[1].isChild, 'parent workstation appears as root')
+assert(grouped[2].node.node_id === 'node-wsl-child-0003' && grouped[2].isChild && grouped[2].parentAlias === 'Studio-A', 'WSL2 child grouped directly beneath parent')
+
+// Mutual parent cycle MUST NEVER drop nodes from the fleet list.
+const cycleA: MeshNodeView = {
+  ...wslChildNode,
+  node_id: 'node-cycle-a',
+  latest_snapshot: {
+    ...wslChildNode.latest_snapshot!,
+    node_id: 'node-cycle-a',
+    host: { ...wslChildNode.latest_snapshot!.host, parent_node_id: 'node-cycle-b' },
+  },
+}
+const cycleB: MeshNodeView = {
+  ...wslChildNode,
+  node_id: 'node-cycle-b',
+  latest_snapshot: {
+    ...wslChildNode.latest_snapshot!,
+    node_id: 'node-cycle-b',
+    host: { ...wslChildNode.latest_snapshot!.host, parent_node_id: 'node-cycle-a' },
+  },
+}
+const cycleGrouped = groupMeshNodesByParent([cycleA, cycleB])
+assert(cycleGrouped.length === 2, 'mutual parent cycle preserves all nodes')
 assert(
   validateSupplyProfile({ ...disabledPublish, priority_weight: 0 }, 'en') !== null,
   'priority weight 0 rejected',

@@ -46,6 +46,7 @@
     filterMeshNodes,
     formatOptionalMetric,
     formatRemoteCommandKind,
+    groupMeshNodesByParent,
     meshHealthLabels,
     parseCapabilityTags,
     presenceLabels,
@@ -112,6 +113,7 @@
   let lastEnrollReceipt = $state<NodeEnrollmentReceipt | null>(null)
 
   const filteredNodes = $derived(filterMeshNodes(fleet?.nodes ?? [], presenceFilter, search))
+  const groupedNodes = $derived(groupMeshNodesByParent(filteredNodes))
   const activeNode = $derived(
     selectedNode?.node_id === selectedNodeId
       ? selectedNode
@@ -733,10 +735,11 @@
       </div>
     </header>
     <div class="rows">
-      {#each filteredNodes as item (item.node_id)}
-        <div class="row" class:chosen={item.node_id === activeNode?.node_id}>
+      {#each groupedNodes as entry (entry.node.node_id)}
+        {@const item = entry.node}
+        <div class="row" class:chosen={item.node_id === activeNode?.node_id} style={entry.isChild ? 'margin-left: 1.5rem; border-left: 2px solid var(--border, #444); padding-left: 0.5rem;' : ''}>
           <button class="runner-item" aria-pressed={item.node_id === activeNode?.node_id} onclick={() => selectNode(item.node_id)}>
-            <span class="runner-icon" aria-hidden="true">◈</span>
+            <span class="runner-icon" aria-hidden="true">{entry.isChild ? '↳' : '◈'}</span>
             <span class="row-text">
               <strong>
                 {item.display_alias ?? item.node_id}
@@ -744,7 +747,10 @@
                   <span class="status" data-state="UNKNOWN">{environmentBadgeLabel(item.latest_snapshot.host.environment, item.latest_snapshot.host.os, locale)}</span>
                 {/if}
               </strong>
-              <small><code>{item.node_id}</code> · {item.latest_snapshot?.agent_version ?? '—'}</small>
+              <small>
+                <code>{item.node_id}</code> · {item.latest_snapshot?.agent_version ?? '—'}
+                {#if entry.isChild && entry.parentAlias} · {isEn ? `child of ${entry.parentAlias}` : `隶属 ${entry.parentAlias}`}{/if}
+              </small>
               <small>
                 <span class="status" data-state={item.presence}>{presenceLabels[locale][item.presence]}</span>
                 {#if item.age_seconds !== null} · {item.age_seconds}s{/if}
@@ -787,8 +793,8 @@
           <div><dt>{isEn ? 'Hub Last Receipt' : 'Hub 最近接收'}</dt><dd>{formatTs(activeNode.received_at_unix_ms)}{activeNode.age_seconds !== null ? ` (${activeNode.age_seconds}s)` : ''}</dd></div>
           <div><dt>{isEn ? 'Session Epoch / Seq' : '会话纪元 / 序号'}</dt><dd>epoch {activeNode.current_session_epoch} · seq {activeNode.last_sequence}</dd></div>
           {#if snap}
-            <div><dt>{isEn ? 'Agent & Host' : 'Agent 与宿主'}</dt><dd>{snap.agent_version} · {environmentBadgeLabel(snap.host.environment, snap.host.os, locale)} ({snap.host.os}/{snap.host.arch}) · {snap.host.logical_cpu_count} CPUs</dd></div>
-            <div><dt>{isEn ? 'Host Telemetry' : '宿主资源观测'}</dt><dd>CPU {formatOptionalMetric(snap.host.cpu_utilization_percent, '%', locale)}{snap.host.load_avg_1m_x100 != null ? ` · Load ${(snap.host.load_avg_1m_x100 / 100).toFixed(2)}` : ''} · Mem {formatOptionalMetric(snap.host.memory_available_mib, 'MiB', locale)} / {formatOptionalMetric(snap.host.memory_total_mib, 'MiB', locale)}</dd></div>
+            <div><dt>{isEn ? 'Agent & Host' : 'Agent 与宿主'}</dt><dd>{snap.agent_version} · {environmentBadgeLabel(snap.host.environment, snap.host.os, locale)} ({snap.host.os}/{snap.host.arch}) · {snap.host.logical_cpu_count} CPUs{#if snap.host.parent_node_id} · {isEn ? 'Parent' : '父宿主'} <code>{snap.host.parent_node_id}</code>{/if}</dd></div>
+            <div><dt>{isEn ? 'Host Telemetry' : '宿主资源观测'}</dt><dd>CPU {formatOptionalMetric(snap.host.cpu_utilization_percent, '%', locale)}{snap.host.non_runner_cpu_percent != null ? ` (${isEn ? 'non-CI' : '非 CI'} ${snap.host.non_runner_cpu_percent}%)` : ''}{snap.host.gpu_utilization_percent != null ? ` · GPU ${snap.host.gpu_utilization_percent}%` : ''}{snap.host.load_avg_1m_x100 != null ? ` · Load ${(snap.host.load_avg_1m_x100 / 100).toFixed(2)}` : ''} · Mem {formatOptionalMetric(snap.host.memory_available_mib, 'MiB', locale)} / {formatOptionalMetric(snap.host.memory_total_mib, 'MiB', locale)}</dd></div>
             <div><dt>{isEn ? 'Health / Mode' : '健康 / 模式'}</dt><dd>{meshHealthLabels[locale][snap.health]} · {snap.policy.user_mode} ({snap.activity.effective_activity}) · {snap.activity.power_context}</dd></div>
             <div><dt>{isEn ? 'Desired vs Achieved Admission' : '目标准入 vs 实际达成'}</dt><dd>{snap.policy.allow_new_work ? (isEn ? 'ALLOW' : '允许新任务') : (isEn ? 'WITHDRAW' : '撤回准入')} · {snap.policy.desired_node_state} / {snap.policy.achieved_node_state ?? (isEn ? 'UNKNOWN' : '未知')} (<code>{snap.policy.reason_code}</code>)</dd></div>
             <div><dt>{isEn ? 'Resource Capabilities' : '资源控制能力'}</dt><dd>{snap.host.os === 'linux' ? `cgroup v2 CPU ${snap.resource_capabilities.cgroup_v2_cpu_max ?? 'UNKNOWN'} · Delegation ${snap.resource_capabilities.cgroup_v2_delegation ?? 'UNKNOWN'}` : `CPU ${snap.resource_capabilities.job_object_cpu_rate} · EcoQoS ${snap.resource_capabilities.eco_qos}`} · {snap.policy.resource_control_enabled ? snap.policy.active_resource_profile : (isEn ? 'Observe Only' : '仅观察')}</dd></div>

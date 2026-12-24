@@ -1362,6 +1362,7 @@ mod tests {
             probes: Vec::new(),
             system_preferences: crate::SystemPreferences::default(),
             workstation_evidence: None,
+            wsl_host_hint_override: None,
         };
 
         let snapshot = reconciler.reconcile(&decision, &observation).unwrap();
@@ -1395,6 +1396,7 @@ mod tests {
             probes: Vec::new(),
             system_preferences: crate::SystemPreferences::default(),
             workstation_evidence: None,
+            wsl_host_hint_override: None,
         };
 
         let snapshot = reconciler.reconcile(&decision, &observation).unwrap();

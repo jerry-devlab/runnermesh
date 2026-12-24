@@ -6,7 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Non-sensitive runtime host CPU & memory telemetry summary.
+/// Non-sensitive runtime host CPU, memory, and read-only GPU telemetry summary.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct HostMetricsSample {
     #[serde(default)]
@@ -18,6 +18,12 @@ pub struct HostMetricsSample {
     /// Linux 1-minute load average scaled by 100 (e.g. `1.42` -> `142`); `None` on Windows.
     #[serde(default)]
     pub load_avg_1m_x100: Option<u32>,
+    /// Attribution-aware non-Runner host CPU% (`0..=100`, populated only when attribution is complete).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub non_runner_cpu_percent: Option<u8>,
+    /// Read-only GPU engine utilization (`0..=100`, observational only; ZERO GPU hard caps).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_utilization_percent: Option<u8>,
 }
 
 /// Computes whole-host CPU utilization percentage (`0..=100`) from two consecutive
@@ -52,12 +58,23 @@ pub fn compute_cpu_utilization_percent(
 #[derive(Debug, Default)]
 pub struct HostMetricsSampler {
     prev_system_times: Option<(u64, u64, u64)>,
+    last_total_cpu_delta: Option<u64>,
+    prev_runner_proc_ticks: std::collections::BTreeMap<u32, u64>,
+    gpu_sampler: crate::GpuProbeSampler,
+    last_gpu_sample: Option<crate::GpuSample>,
     last_sample: HostMetricsSample,
 }
 
 impl HostMetricsSampler {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            prev_system_times: None,
+            last_total_cpu_delta: None,
+            prev_runner_proc_ticks: std::collections::BTreeMap::new(),
+            gpu_sampler: crate::GpuProbeSampler::new(),
+            last_gpu_sample: None,
+            last_sample: HostMetricsSample::default(),
+        }
     }
 
     /// Returns the most recently observed sample without triggering an OS syscall.
@@ -65,25 +82,167 @@ impl HostMetricsSampler {
         self.last_sample
     }
 
-    /// Samples host memory and (from the second tick onward) delta CPU utilization.
+    /// Returns the most recently observed read-only GPU sample.
+    pub fn last_gpu_sample(&self) -> crate::GpuSample {
+        self.last_gpu_sample
+            .clone()
+            .unwrap_or_else(|| crate::GpuSample::unavailable("gpu-probe-uninitialized"))
+    }
+
+    /// Samples host memory, delta CPU utilization, and read-only GPU utilization.
     pub fn sample(&mut self) -> HostMetricsSample {
         let (memory_total_mib, memory_available_mib) = read_host_memory_mib();
+        let mut total_delta = None;
         let cpu_utilization_percent = read_host_system_times().and_then(|cur| {
             let pct = self.prev_system_times.and_then(|(pi, pk, pu)| {
+                let d_kernel = cur.1.checked_sub(pk)?;
+                let d_user = cur.2.checked_sub(pu)?;
+                let total = d_kernel.checked_add(d_user)?;
+                if total > 0 {
+                    total_delta = Some(total);
+                }
                 compute_cpu_utilization_percent(pi, pk, pu, cur.0, cur.1, cur.2)
             });
             self.prev_system_times = Some(cur);
             pct
         });
+        self.last_total_cpu_delta = total_delta;
         let load_avg_1m_x100 = read_host_load_avg_1m_x100();
+        let gpu_sample = self.gpu_sampler.sample();
+        let gpu_utilization_percent = gpu_sample.utilization_percent;
+        self.last_gpu_sample = Some(gpu_sample);
         self.last_sample = HostMetricsSample {
             cpu_utilization_percent,
             memory_total_mib,
             memory_available_mib,
             load_avg_1m_x100,
+            non_runner_cpu_percent: None,
+            gpu_utilization_percent,
         };
         self.last_sample
     }
+
+    /// Samples delta CPU% (`0..=100`) consumed by owned Runner Worker PIDs and updates
+    /// `last_sample.non_runner_cpu_percent` ONLY when every PID is provably readable AND has
+    /// a monotonic prior baseline sample (`cur_ticks >= prev_ticks`).
+    ///
+    /// On unprimed warmup ticks, counter wrap/PID reuse, or missing host delta, still seeds
+    /// `prev_runner_proc_ticks` and returns `(None, false)` rather than fabricating `0%` runner CPU.
+    pub fn sample_runner_cpu_attribution(
+        &mut self,
+        owned_worker_pids: &[u32],
+        all_runners_attributable: bool,
+    ) -> (Option<u8>, bool) {
+        if !all_runners_attributable {
+            self.prev_runner_proc_ticks.clear();
+            self.last_sample.non_runner_cpu_percent = None;
+            return (None, false);
+        }
+        if owned_worker_pids.is_empty() {
+            self.prev_runner_proc_ticks.clear();
+            self.last_sample.non_runner_cpu_percent = self.last_sample.cpu_utilization_percent;
+            return (Some(0), true);
+        }
+        let mut next_map = std::collections::BTreeMap::new();
+        let mut runner_delta: u128 = 0;
+        let mut all_ok = true;
+        let mut all_primed = true;
+        for &pid in owned_worker_pids {
+            if let Some(cur_ticks) = read_process_cpu_ticks(pid) {
+                match self.prev_runner_proc_ticks.get(&pid) {
+                    Some(&prev_ticks) if cur_ticks >= prev_ticks => {
+                        runner_delta =
+                            runner_delta.saturating_add(u128::from(cur_ticks - prev_ticks));
+                    }
+                    _ => {
+                        // First tick for this PID or PID-reuse/counter wrap: cannot attribute delta yet.
+                        all_primed = false;
+                    }
+                }
+                next_map.insert(pid, cur_ticks);
+            } else {
+                all_ok = false;
+            }
+        }
+        self.prev_runner_proc_ticks = next_map;
+        let Some(host_total_delta) = self.last_total_cpu_delta.filter(|&d| d > 0) else {
+            self.last_sample.non_runner_cpu_percent = None;
+            return (None, false);
+        };
+        if !all_ok || !all_primed {
+            self.last_sample.non_runner_cpu_percent = None;
+            return (None, false);
+        }
+        let denom = u128::from(host_total_delta);
+        let runner_pct = ((runner_delta * 100 + denom / 2) / denom).min(100) as u8;
+        self.last_sample.non_runner_cpu_percent = self
+            .last_sample
+            .cpu_utilization_percent
+            .map(|h| h.saturating_sub(runner_pct));
+        (Some(runner_pct), true)
+    }
+
+    /// Updates `last_sample.non_runner_cpu_percent` and `gpu_utilization_percent` from external
+    /// normalized `PressureEvidence` (used by synthetic tests and platform observers).
+    pub fn apply_pressure_evidence(&mut self, pressure: &crate::PressureEvidence) {
+        if pressure.attributed {
+            self.last_sample.non_runner_cpu_percent = pressure.non_runner_cpu_percent;
+        }
+        if pressure.gpu_utilization_percent.is_some() {
+            self.last_sample.gpu_utilization_percent = pressure.gpu_utilization_percent;
+        }
+    }
+}
+
+#[cfg(windows)]
+fn read_process_cpu_ticks(pid: u32) -> Option<u64> {
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, FILETIME},
+        System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+    };
+
+    fn ft_to_u64(ft: FILETIME) -> u64 {
+        ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
+    }
+
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return None;
+    }
+    let mut create = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let mut exit = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let mut kernel = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let mut user = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let ok = unsafe { GetProcessTimes(handle, &mut create, &mut exit, &mut kernel, &mut user) };
+    unsafe { CloseHandle(handle) };
+    if ok == 0 {
+        return None;
+    }
+    ft_to_u64(kernel).checked_add(ft_to_u64(user))
+}
+
+#[cfg(not(windows))]
+fn read_process_cpu_ticks(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rparen = stat.rfind(')')?;
+    let rest = stat.get(rparen + 2..)?;
+    let fields: Vec<&str> = rest.split_whitespace().collect();
+    // After ') ': index 11 = utime, index 12 = stime (matching `/proc/stat` jiffies).
+    let utime: u64 = fields.get(11)?.parse().ok()?;
+    let stime: u64 = fields.get(12)?.parse().ok()?;
+    utime.checked_add(stime)
 }
 
 #[cfg(windows)]

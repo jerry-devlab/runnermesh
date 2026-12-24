@@ -918,6 +918,7 @@ fn start_agent_sandbox(
         config.multi_runner_backend,
     )?;
     core.bind_owner_authorization_ledger(&state_root);
+    core.bind_host_activity_hint(&state_root);
     if inventory_cache {
         core.bind_inventory_cache(&state_root);
     }
@@ -1068,6 +1069,7 @@ fn run_agent_internal(
         .map_err(AgentRunError::Startup)?;
     core.bind_inventory_cache(&runtime_state_root);
     core.bind_owner_authorization_ledger(&runtime_state_root);
+    core.bind_host_activity_hint(&runtime_state_root);
     if let Some(binding) = runtime_binding {
         core.migrate_v01_binding_if_needed(binding, None)
             .map_err(|error| {
@@ -2246,6 +2248,7 @@ impl AgentObserver for RuntimeObserver {
             workstation_evidence: Some(crate::WorkstationEvidenceSource::collect(
                 &mut self.workstation,
             )),
+            wsl_host_hint_override: None,
         })
     }
 }
@@ -2516,6 +2519,8 @@ mod tests {
             policy_revision: 1,
             host_metrics: None,
             host_environment: None,
+            parent_node_id: None,
+            wsl_bridge_status: None,
         };
         assert!(is_exit_after_drain_ready(&make(
             AdmissionLifecycleState::Drained,

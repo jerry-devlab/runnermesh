@@ -87,6 +87,13 @@ export type BatteryPolicyConfig = {
   allow_manual_force_ci_override: boolean
 }
 
+export type PressurePolicyConfig = {
+  enabled: boolean
+  non_runner_cpu_protect_percent: number
+  gpu_protect_percent: number | null
+  pressure_exit_cooldown_seconds: number
+}
+
 export type AutoPolicyConfig = {
   enhanced_enabled: boolean
   protect_debounce_seconds: number
@@ -97,6 +104,7 @@ export type AutoPolicyConfig = {
   battery_policy: BatteryPolicyConfig
   high_performance_maps_to: HighPerformanceTarget
   app_rules: AppRule[]
+  pressure_policy?: PressurePolicyConfig
 }
 
 export type AutoPolicyStatus = {
@@ -110,6 +118,9 @@ export type AutoPolicyStatus = {
   cooldown_remaining_seconds: number | null
   debounce_remaining_seconds: number | null
   reason_code: string | null
+  non_runner_cpu_percent?: number | null
+  gpu_utilization_percent?: number | null
+  pressure_attributed?: boolean | null
 }
 
 export type PolicyDecisionEvent = {
@@ -335,6 +346,9 @@ export type MeshNodeSnapshotUpload = {
     memory_available_mib: number | null
     environment?: string | null
     load_avg_1m_x100?: number | null
+    parent_node_id?: string | null
+    gpu_utilization_percent?: number | null
+    non_runner_cpu_percent?: number | null
   }
   activity: {
     engine_mode: string

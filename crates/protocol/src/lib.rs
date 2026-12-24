@@ -136,6 +136,15 @@ pub struct MeshHostSummary {
     /// 1-minute Linux load average scaled by 100 (e.g. `1.42` -> `142`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub load_avg_1m_x100: Option<u32>,
+    /// Optional opaque parent node ID for WSL2 child nodes sharing a physical Windows host (v0.6-B).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_node_id: Option<String>,
+    /// Optional read-only GPU engine utilization percentage (`0..=100`, observational only; v0.6-B).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_utilization_percent: Option<u8>,
+    /// Optional attribution-aware non-Runner host CPU utilization percentage (`0..=100`, v0.6-B).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub non_runner_cpu_percent: Option<u8>,
 }
 
 /// Normalized workstation activity, power, and session freshness summary.
@@ -1244,6 +1253,9 @@ impl MeshNodeSnapshotUpload {
     pub fn has_v06_extensions(&self) -> bool {
         self.host.environment.is_some()
             || self.host.load_avg_1m_x100.is_some()
+            || self.host.parent_node_id.is_some()
+            || self.host.gpu_utilization_percent.is_some()
+            || self.host.non_runner_cpu_percent.is_some()
             || self.resource_capabilities.cgroup_v2_cpu_max.is_some()
             || self
                 .resource_capabilities
@@ -1259,6 +1271,9 @@ impl MeshNodeSnapshotUpload {
         let mut copy = self.clone();
         copy.host.environment = None;
         copy.host.load_avg_1m_x100 = None;
+        copy.host.parent_node_id = None;
+        copy.host.gpu_utilization_percent = None;
+        copy.host.non_runner_cpu_percent = None;
         copy.resource_capabilities.cgroup_v2_cpu_max = None;
         copy.resource_capabilities.cgroup_v2_memory_current = None;
         copy.resource_capabilities.cgroup_v2_memory_high = None;
@@ -1298,6 +1313,18 @@ impl MeshNodeSnapshotUpload {
             }
         }
         if self.host.load_avg_1m_x100.is_some_and(|v| v > 1_000_000) {
+            return Err("mesh-host-field-invalid");
+        }
+        if let Some(parent_id) = self.host.parent_node_id.as_deref() {
+            validate_node_id(parent_id).map_err(|_| "mesh-host-field-invalid")?;
+            if parent_id == self.node_id {
+                return Err("mesh-host-field-invalid");
+            }
+        }
+        if self.host.gpu_utilization_percent.is_some_and(|p| p > 100) {
+            return Err("mesh-host-field-invalid");
+        }
+        if self.host.non_runner_cpu_percent.is_some_and(|p| p > 100) {
             return Err("mesh-host-field-invalid");
         }
         validate_short_token(
@@ -1759,5 +1786,35 @@ mod tests {
         let strict_caps: StrictV05Caps = serde_json::from_str(&compat_caps_json).unwrap();
         assert_eq!(strict_host.os, "linux");
         assert!(!strict_caps.requires_elevation);
+
+        // 4. v0.6-B shared-host & perception extensions validate bounds and interoperate.
+        let mut v06b = v06.clone();
+        v06b.agent_version = "0.6.0-rc.2".to_owned();
+        v06b.host.environment = Some("linux-wsl2".to_owned());
+        v06b.host.parent_node_id = Some("node-0600000000000099".to_owned());
+        v06b.host.gpu_utilization_percent = Some(37);
+        v06b.host.non_runner_cpu_percent = Some(14);
+        assert!(v06b.validate().is_ok());
+        assert!(v06b.has_v06_extensions());
+        let stripped = v06b.without_v06_extensions();
+        assert!(!stripped.has_v06_extensions());
+        let _: StrictV05Host =
+            serde_json::from_str(&serde_json::to_string(&stripped.host).unwrap()).unwrap();
+
+        let mut self_parent = v06b.clone();
+        self_parent.host.parent_node_id = Some(self_parent.node_id.clone());
+        assert_eq!(self_parent.validate(), Err("mesh-host-field-invalid"));
+
+        let mut bad_parent = v06b.clone();
+        bad_parent.host.parent_node_id = Some("../bad/path".to_owned());
+        assert_eq!(bad_parent.validate(), Err("mesh-host-field-invalid"));
+
+        let mut bad_gpu = v06b.clone();
+        bad_gpu.host.gpu_utilization_percent = Some(101);
+        assert_eq!(bad_gpu.validate(), Err("mesh-host-field-invalid"));
+
+        let mut bad_non_runner = v06b;
+        bad_non_runner.host.non_runner_cpu_percent = Some(105);
+        assert_eq!(bad_non_runner.validate(), Err("mesh-host-field-invalid"));
     }
 }

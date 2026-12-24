@@ -44,6 +44,9 @@ pub const MIN_EVIDENCE_STALE_SECONDS: u64 = 5;
 pub const MAX_EVIDENCE_STALE_SECONDS: u64 = 300;
 pub const MIN_LOW_BATTERY_PERCENT: u8 = 5;
 pub const MAX_LOW_BATTERY_PERCENT: u8 = 95;
+pub const MIN_PRESSURE_THRESHOLD_PERCENT: u8 = 30;
+pub const MAX_PRESSURE_THRESHOLD_PERCENT: u8 = 98;
+pub const MAX_PRESSURE_COOLDOWN_SECONDS: u64 = 600;
 
 /// Active Auto evaluation engine mode.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -137,6 +140,65 @@ impl BatteryPolicyConfig {
     }
 }
 
+/// Opt-in P1 attribution-aware CPU & read-only GPU pressure policy configuration (v0.6-B G03).
+///
+/// Defaults to `enabled = false` so existing configurations preserve 100% legacy behavior on migration.
+/// Strictly observational GPU trigger ONLY (ZERO GPU hard caps or driver hooks).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PressurePolicyConfig {
+    /// Explicit opt-in switch for attributed non-Runner CPU & read-only GPU protection (default `false`).
+    #[serde(default)]
+    pub enabled: bool,
+    /// Attributed non-Runner host CPU% threshold (`30..=98`, default `80`).
+    #[serde(default = "default_non_runner_cpu_protect_percent")]
+    pub non_runner_cpu_protect_percent: u8,
+    /// Optional read-only GPU utilization% threshold (`30..=98`, default `None` / disabled).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_protect_percent: Option<u8>,
+    /// Cooldown after external CPU/GPU pressure clears before returning to Idle (`0..=600`s, default `30`s).
+    #[serde(default = "default_pressure_exit_cooldown_seconds")]
+    pub pressure_exit_cooldown_seconds: u64,
+}
+
+const fn default_non_runner_cpu_protect_percent() -> u8 {
+    80
+}
+
+const fn default_pressure_exit_cooldown_seconds() -> u64 {
+    30
+}
+
+impl Default for PressurePolicyConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            non_runner_cpu_protect_percent: default_non_runner_cpu_protect_percent(),
+            gpu_protect_percent: None,
+            pressure_exit_cooldown_seconds: default_pressure_exit_cooldown_seconds(),
+        }
+    }
+}
+
+impl PressurePolicyConfig {
+    pub fn validate(&self) -> Result<(), ReasonCode> {
+        if !(MIN_PRESSURE_THRESHOLD_PERCENT..=MAX_PRESSURE_THRESHOLD_PERCENT)
+            .contains(&self.non_runner_cpu_protect_percent)
+        {
+            return Err(static_reason("auto-policy-pressure-cpu-out-of-range"));
+        }
+        if let Some(gpu) = self.gpu_protect_percent {
+            if !(MIN_PRESSURE_THRESHOLD_PERCENT..=MAX_PRESSURE_THRESHOLD_PERCENT).contains(&gpu) {
+                return Err(static_reason("auto-policy-pressure-gpu-out-of-range"));
+            }
+        }
+        if self.pressure_exit_cooldown_seconds > MAX_PRESSURE_COOLDOWN_SECONDS {
+            return Err(static_reason("auto-policy-pressure-cooldown-out-of-range"));
+        }
+        Ok(())
+    }
+}
+
 /// Persistent user configuration for v0.3 Intelligent Auto Policy.
 ///
 /// Backward-compatible via `#[serde(default)]` on `AgentConfig`: fresh installs and
@@ -163,6 +225,9 @@ pub struct AutoPolicyConfig {
     pub high_performance_maps_to: HighPerformanceTarget,
     /// User-configured exact non-Steam executable matching rules.
     pub app_rules: Vec<AppRule>,
+    /// Opt-in P1 attribution-aware CPU & read-only GPU pressure policy (default disabled).
+    #[serde(default)]
+    pub pressure_policy: PressurePolicyConfig,
 }
 
 impl Default for AutoPolicyConfig {
@@ -177,6 +242,7 @@ impl Default for AutoPolicyConfig {
             battery_policy: BatteryPolicyConfig::default(),
             high_performance_maps_to: HighPerformanceTarget::Gaming,
             app_rules: Vec::new(),
+            pressure_policy: PressurePolicyConfig::default(),
         }
     }
 }
@@ -210,6 +276,7 @@ impl AutoPolicyConfig {
         }
         self.battery_policy.validate()?;
         validate_app_rules(&self.app_rules)?;
+        self.pressure_policy.validate()?;
         Ok(())
     }
 }
@@ -227,6 +294,15 @@ pub struct AutoPolicyStatus {
     pub cooldown_remaining_seconds: Option<u64>,
     pub debounce_remaining_seconds: Option<u64>,
     pub reason_code: Option<ReasonCode>,
+    /// Attributed non-Runner host CPU% (`0..=100`, present only when attribution is complete).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub non_runner_cpu_percent: Option<u8>,
+    /// Read-only GPU engine utilization% (`0..=100`, observational only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_utilization_percent: Option<u8>,
+    /// Whether Runner CPU/memory attribution was provably complete on the latest sample.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pressure_attributed: Option<bool>,
 }
 
 /// One bounded, redacted policy transition entry (never stores window titles,
@@ -307,6 +383,7 @@ pub struct IntelligentAutoEngine {
     last_activity: Option<EffectiveActivityContext>,
     pending_protect_since_ms: Option<u64>,
     last_gaming_active_at_ms: Option<u64>,
+    last_pressure_active_at_ms: Option<u64>,
     last_transition_key: Option<PolicyTransitionKey>,
     history: VecDeque<PolicyDecisionEvent>,
 }
@@ -365,12 +442,15 @@ impl IntelligentAutoEngine {
                     cooldown_remaining_seconds: None,
                     debounce_remaining_seconds: None,
                     reason_code: Some(admission.reason_code.clone()),
+                    non_runner_cpu_percent: evidence.pressure.non_runner_cpu_percent,
+                    gpu_utilization_percent: evidence.pressure.gpu_utilization_percent,
+                    pressure_attributed: Some(evidence.pressure.attributed),
                 },
                 admission,
                 resource_target,
             }
         } else {
-            self.evaluate_enhanced(
+            let mut enhanced = self.evaluate_enhanced(
                 auto_cfg,
                 res_cfg,
                 user_mode,
@@ -381,7 +461,11 @@ impl IntelligentAutoEngine {
                 session_context,
                 evidence_fresh,
                 now_ms,
-            )
+            );
+            enhanced.status.non_runner_cpu_percent = evidence.pressure.non_runner_cpu_percent;
+            enhanced.status.gpu_utilization_percent = evidence.pressure.gpu_utilization_percent;
+            enhanced.status.pressure_attributed = Some(evidence.pressure.attributed);
+            enhanced
         };
 
         self.record_transition_if_changed(user_mode, &eval, wall_unix_ms);
@@ -692,6 +776,29 @@ impl IntelligentAutoEngine {
             && evidence.steam.app_active == Some(true);
         let steam_unknown = evidence.steam.validity == ObservationValidity::Unknown;
 
+        // P1 opt-in attribution-aware external CPU & read-only GPU pressure signals:
+        // Own CI Worker load is subtracted before comparison when `pressure.attributed == true`,
+        // preventing self-inflicted oscillation.
+        let attributed_cpu_pressure = auto_cfg.pressure_policy.enabled
+            && evidence.pressure.validity == ObservationValidity::Valid
+            && evidence.pressure.attributed
+            && evidence
+                .pressure
+                .non_runner_cpu_percent
+                .is_some_and(|pct| pct >= auto_cfg.pressure_policy.non_runner_cpu_protect_percent);
+        let readonly_gpu_pressure = auto_cfg.pressure_policy.enabled
+            && evidence.pressure.gpu_validity == ObservationValidity::Valid
+            && auto_cfg
+                .pressure_policy
+                .gpu_protect_percent
+                .is_some_and(|thr| {
+                    evidence
+                        .pressure
+                        .gpu_utilization_percent
+                        .is_some_and(|pct| pct >= thr)
+                });
+        let external_pressure_active = attributed_cpu_pressure || readonly_gpu_pressure;
+
         let (raw_activity, raw_reason, matched_rule_id) = if steam_active {
             (
                 EffectiveActivityContext::Gaming,
@@ -709,6 +816,18 @@ impl IntelligentAutoEngine {
                 EffectiveActivityContext::HighPerformance,
                 "auto-app-rule-high-performance",
                 rule_match.matched_rule_id.clone(),
+            )
+        } else if readonly_gpu_pressure {
+            (
+                EffectiveActivityContext::HighPerformance,
+                "auto-gpu-pressure",
+                None,
+            )
+        } else if attributed_cpu_pressure {
+            (
+                EffectiveActivityContext::HighPerformance,
+                "auto-non-runner-cpu-pressure",
+                None,
             )
         } else if rule_match.matched_category == Some(AppRuleCategory::Productive) {
             (
@@ -751,9 +870,12 @@ impl IntelligentAutoEngine {
             }
         };
 
-        // 4c. Track gaming timestamp for cooldown.
+        // 4c. Track gaming & external pressure timestamps for anti-oscillation cooldown.
         if raw_activity == EffectiveActivityContext::Gaming {
             self.last_gaming_active_at_ms = Some(now_ms);
+        }
+        if external_pressure_active {
+            self.last_pressure_active_at_ms = Some(now_ms);
         }
 
         // 4d. Fast protection debounce ONLY when leaving verified Idle due to ordinary active signals
@@ -783,13 +905,32 @@ impl IntelligentAutoEngine {
             raw_activity
         };
 
-        // 4e. Game-exit cooldown prevents flapping from Gaming directly back into Idle admission.
+        // 4e. Game-exit & pressure-exit cooldown prevent flapping back into Idle admission.
         let cooldown_ms = auto_cfg.game_exit_cooldown_seconds.saturating_mul(1_000);
         let cooldown_remaining_seconds = if raw_activity != EffectiveActivityContext::Gaming {
             self.last_gaming_active_at_ms.and_then(|last_game_ms| {
                 let elapsed = now_ms.saturating_sub(last_game_ms);
                 if elapsed < cooldown_ms {
                     Some(cooldown_ms.saturating_sub(elapsed).div_ceil(1_000))
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+        let pressure_cooldown_ms = auto_cfg
+            .pressure_policy
+            .pressure_exit_cooldown_seconds
+            .saturating_mul(1_000);
+        let pressure_cooldown_remaining = if !external_pressure_active
+            && auto_cfg.pressure_policy.enabled
+            && pressure_cooldown_ms > 0
+        {
+            self.last_pressure_active_at_ms.and_then(|last_p_ms| {
+                let elapsed = now_ms.saturating_sub(last_p_ms);
+                if elapsed < pressure_cooldown_ms {
+                    Some(pressure_cooldown_ms.saturating_sub(elapsed).div_ceil(1_000))
                 } else {
                     None
                 }
@@ -854,6 +995,30 @@ impl IntelligentAutoEngine {
                 cooldown_remaining_seconds,
                 None,
                 "auto-game-exit-cooldown",
+            );
+        }
+
+        if pressure_cooldown_remaining.is_some()
+            && effective_activity == EffectiveActivityContext::Idle
+        {
+            self.last_activity = Some(EffectiveActivityContext::HighPerformance);
+            let hp_profile = match auto_cfg.high_performance_maps_to {
+                HighPerformanceTarget::Gaming => ResourcePolicyProfileKey::Gaming,
+                HighPerformanceTarget::Work => ResourcePolicyProfileKey::Work,
+            };
+            return make_eval(
+                denied(NodeState::Drained, "auto-pressure-exit-cooldown", true),
+                profile_target(res_cfg, hp_profile, "resource-auto-pressure-exit-cooldown"),
+                AutoEngineMode::EnhancedAuto,
+                EffectiveActivityContext::HighPerformance,
+                power_context,
+                evidence.power.battery_percent,
+                session_context,
+                evidence_fresh,
+                None,
+                pressure_cooldown_remaining,
+                None,
+                "auto-pressure-exit-cooldown",
             );
         }
 
@@ -1375,6 +1540,9 @@ fn make_eval(
             cooldown_remaining_seconds,
             debounce_remaining_seconds,
             reason_code: Some(static_reason(reason)),
+            non_runner_cpu_percent: None,
+            gpu_utilization_percent: None,
+            pressure_attributed: None,
         },
     }
 }

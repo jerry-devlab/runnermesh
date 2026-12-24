@@ -389,3 +389,59 @@ export function classifyMeshError(raw: string, locale: UiLocale = 'zh'): { kind:
   }
   return { kind: 'other', message: raw }
 }
+
+export type GroupedMeshNode = {
+  node: MeshNodeView
+  isChild: boolean
+  parentAlias: string | null
+}
+
+/**
+ * Groups WSL2 child nodes visually directly beneath their parent workstation card
+ * whenever the parent exists in the current filtered list, while preserving independent
+ * node selection and controls (v0.6-B G02).
+ */
+export function groupMeshNodesByParent(nodes: MeshNodeView[]): GroupedMeshNode[] {
+  const byId = new Map<string, MeshNodeView>()
+  for (const n of nodes) byId.set(n.node_id, n)
+
+  const childrenByParent = new Map<string, MeshNodeView[]>()
+  const roots: MeshNodeView[] = []
+
+  for (const n of nodes) {
+    const parentId = n.latest_snapshot?.host.parent_node_id ?? null
+    if (parentId && parentId !== n.node_id && byId.has(parentId)) {
+      const list = childrenByParent.get(parentId) ?? []
+      list.push(n)
+      childrenByParent.set(parentId, list)
+    } else {
+      roots.push(n)
+    }
+  }
+
+  const ordered: GroupedMeshNode[] = []
+  const visited = new Set<string>()
+  for (const root of roots) {
+    if (visited.has(root.node_id)) continue
+    visited.add(root.node_id)
+    ordered.push({ node: root, isChild: false, parentAlias: null })
+    const children = childrenByParent.get(root.node_id) ?? []
+    for (const child of children) {
+      if (visited.has(child.node_id)) continue
+      visited.add(child.node_id)
+      ordered.push({
+        node: child,
+        isChild: true,
+        parentAlias: root.display_alias ?? root.node_id,
+      })
+    }
+  }
+  // Never drop nodes participating in mutual parent cycles or depth >= 2 chains.
+  for (const n of nodes) {
+    if (!visited.has(n.node_id)) {
+      visited.add(n.node_id)
+      ordered.push({ node: n, isChild: false, parentAlias: null })
+    }
+  }
+  return ordered
+}

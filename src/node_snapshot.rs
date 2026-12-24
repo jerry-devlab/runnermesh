@@ -42,6 +42,12 @@ pub struct NodeHostSummary {
     pub environment: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub load_avg_1m_x100: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_utilization_percent: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub non_runner_cpu_percent: Option<u8>,
 }
 
 /// Normalized workstation activity, power, and session freshness summary.
@@ -125,6 +131,15 @@ impl NodeSnapshot {
             memory_available_mib: snapshot.host_metrics.and_then(|m| m.memory_available_mib),
             environment: snapshot.host_environment.clone(),
             load_avg_1m_x100: snapshot.host_metrics.and_then(|m| m.load_avg_1m_x100),
+            parent_node_id: snapshot.parent_node_id.clone(),
+            gpu_utilization_percent: snapshot
+                .host_metrics
+                .and_then(|m| m.gpu_utilization_percent)
+                .or(snapshot.auto_policy_status.gpu_utilization_percent),
+            non_runner_cpu_percent: snapshot
+                .host_metrics
+                .and_then(|m| m.non_runner_cpu_percent)
+                .or(snapshot.auto_policy_status.non_runner_cpu_percent),
         };
 
         let activity = NodeActivitySummary {
@@ -266,6 +281,15 @@ pub fn build_mesh_snapshot_upload(
         memory_available_mib: snapshot.host_metrics.and_then(|m| m.memory_available_mib),
         environment: snapshot.host_environment.clone(),
         load_avg_1m_x100: snapshot.host_metrics.and_then(|m| m.load_avg_1m_x100),
+        parent_node_id: snapshot.parent_node_id.clone().filter(|pid| pid != node_id),
+        gpu_utilization_percent: snapshot
+            .host_metrics
+            .and_then(|m| m.gpu_utilization_percent)
+            .or(snapshot.auto_policy_status.gpu_utilization_percent),
+        non_runner_cpu_percent: snapshot
+            .host_metrics
+            .and_then(|m| m.non_runner_cpu_percent)
+            .or(snapshot.auto_policy_status.non_runner_cpu_percent),
     };
 
     let activity = MeshActivitySummary {
@@ -492,6 +516,9 @@ mod tests {
                 cooldown_remaining_seconds: None,
                 debounce_remaining_seconds: None,
                 reason_code: Some(ReasonCode::new("auto-battery-protection").unwrap()),
+                non_runner_cpu_percent: None,
+                gpu_utilization_percent: None,
+                pressure_attributed: None,
             },
             policy_history: Vec::new(),
             admission_sync_statuses: Vec::new(),
@@ -500,6 +527,8 @@ mod tests {
             policy_revision: 1,
             host_metrics: None,
             host_environment: Some("windows-workstation".to_owned()),
+            parent_node_id: None,
+            wsl_bridge_status: None,
         };
 
         let record = RunnerRecord {

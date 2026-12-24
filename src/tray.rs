@@ -1299,6 +1299,8 @@ mod tests {
             policy_revision: 1,
             host_metrics: None,
             host_environment: None,
+            parent_node_id: None,
+            wsl_bridge_status: None,
         }
     }
 

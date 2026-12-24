@@ -484,6 +484,12 @@ pub struct AgentSnapshot {
     /// Normalized host environment (`windows-workstation`, `linux-server`, `linux-wsl2`, `linux-workstation`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_environment: Option<String>,
+    /// Optional opaque parent node ID propagated from a fresh Windows <-> WSL2 host activity hint (v0.6-B).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_node_id: Option<String>,
+    /// Optional sanitized WSL2 read-only host bridge status (v0.6-B).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wsl_bridge_status: Option<crate::WslHostBridgeStatus>,
 }
 
 /// A machine-readable doctor check result.
@@ -946,6 +952,8 @@ mod tests {
             policy_revision: 1,
             host_metrics: None,
             host_environment: None,
+            parent_node_id: None,
+            wsl_bridge_status: None,
         }
     }
 
