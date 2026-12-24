@@ -6,7 +6,15 @@
 //! - Non-blocking and fail-safe: returns `ObservationValidity::Unavailable` cleanly when GPU
 //!   performance counters or DRM sysfs nodes are absent (e.g. headless VMs, CI runners, WSL2).
 
+use std::time::{Duration, Instant};
+
 use crate::{ObservationValidity, ReasonCode};
+
+/// Minimum interval between live OS GPU counter queries so rapid command-driven
+/// reconciles (mode switches, Zen toggles, IPC bursts) never stall on Windows PDH
+/// `\GPU Engine(*)` enumeration (~50-100ms per collect) while normal 2-5s Agent
+/// ticks always receive fresh samples.
+const MIN_GPU_SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Sanitized read-only GPU utilization observation sample.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -64,6 +72,8 @@ pub fn aggregate_gpu_engine_samples(values: &[f64]) -> Option<u8> {
 pub struct GpuProbeSampler {
     #[cfg(windows)]
     pdh: Option<windows_pdh::PdhGpuQuery>,
+    last_sampled_at: Option<Instant>,
+    last_sample: Option<GpuSample>,
 }
 
 impl Default for GpuProbeSampler {
@@ -78,16 +88,35 @@ impl GpuProbeSampler {
         {
             Self {
                 pdh: windows_pdh::PdhGpuQuery::open(),
+                last_sampled_at: None,
+                last_sample: None,
             }
         }
         #[cfg(not(windows))]
         {
-            Self {}
+            Self {
+                last_sampled_at: None,
+                last_sample: None,
+            }
         }
     }
 
     /// Samples current read-only GPU utilization (`0..=100`) without blocking or requiring elevation.
+    /// Caches the most recent sample for `MIN_GPU_SAMPLE_INTERVAL` to avoid stalling rapid
+    /// command-triggered reconciles on Windows PDH wildcard GPU counter enumeration.
     pub fn sample(&mut self) -> GpuSample {
+        if let (Some(ts), Some(cached)) = (self.last_sampled_at, self.last_sample.as_ref()) {
+            if ts.elapsed() < MIN_GPU_SAMPLE_INTERVAL {
+                return cached.clone();
+            }
+        }
+        let sample = self.sample_uncached();
+        self.last_sampled_at = Some(Instant::now());
+        self.last_sample = Some(sample.clone());
+        sample
+    }
+
+    fn sample_uncached(&mut self) -> GpuSample {
         #[cfg(windows)]
         {
             match self.pdh.as_mut() {

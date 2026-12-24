@@ -206,6 +206,9 @@ fn run_doctor(args: &[String], as_json: bool) -> Result<(), String> {
             report.active_credentials,
             report.history_rows
         );
+        for hint in &report.remediation_hints {
+            println!("hint: {hint}");
+        }
     }
     if !report.ok {
         return Err("hub doctor check failed".to_owned());

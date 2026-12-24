@@ -1788,6 +1788,9 @@ fn render_doctor_text_with(report: &DoctorReport, diagnostic: bool) -> String {
         if let Some(reason_code) = &check.reason_code {
             output.push_str(&format!(" ({reason_code})"));
         }
+        if let Some(hint) = &check.remediation_hint {
+            output.push_str(&format!("\n  hint: {hint}"));
+        }
     }
     output
 }
@@ -1996,6 +1999,7 @@ mod tests {
                 id: ReasonCode::new("agent-health").unwrap(),
                 status: DoctorStatus::Pass,
                 reason_code: None,
+                remediation_hint: None,
             }],
         };
         let doctor_transport = FakeTransport::with_response(AgentResponse::Doctor(report.clone()));
@@ -2319,6 +2323,7 @@ mod tests {
                 id: ReasonCode::new("agent-health").unwrap(),
                 status: DoctorStatus::Pass,
                 reason_code: Some(ReasonCode::new("host-observed").unwrap()),
+                remediation_hint: None,
             }],
         };
         let doctor_text = render_doctor_text(&doctor);
@@ -2428,6 +2433,7 @@ mod tests {
                 id: ReasonCode::new("agent-health").unwrap(),
                 status: DoctorStatus::Pass,
                 reason_code: Some(ReasonCode::new("host-observed").unwrap()),
+                remediation_hint: None,
             }],
         };
         let diag_doc = render_doctor_diagnostic_text(&doctor);

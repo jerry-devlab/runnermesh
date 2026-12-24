@@ -1,0 +1,51 @@
+# Changelog
+
+All notable milestones of RunnerMesh are documented here. Qualification states explicitly distinguish `SOURCE_CI_PASS` (source, CI, and isolated verification) from Owner-authorized live workstation/Hub verification.
+
+---
+
+## `1.0.0-rc.1` — v1.0 GA Readiness & Contract Freeze (`SOURCE_CI_PASS`, pending Owner live gate & `v1.0.0` Tag)
+
+- **Public v1.0 LTS Contract Freeze (`docs/v1.0-contracts.md`)**: Froze CLI subcommands/flags/exit codes, Local IPC (`IPC_PROTOCOL_VERSION = 2`, legacy read-only `1`), Mesh Protocol v1 (`MESH_PROTOCOL_SCHEMA_VERSION = 1`), persistent config migration (`0.2.0-rc.7` → `1.0`), and Hub SQLite migration (`v1 → v4`).
+- **Golden Compatibility & Migration Test Suites**: Added `tests/v10_contract_freeze.rs` and `hub/tests/v10_migration_matrix.rs` verifying lossless migration across all historical config and SQLite schema versions plus verified online backup/restore roundtrips.
+- **Actionable `doctor` Diagnostics**: Extended `DoctorCheck` (`remediation_hint`) and `HubDoctorReport` (`remediation_hints`) so every `WARN`/`FAIL`/`UNKNOWN` check emits both a stable reason code and concrete privacy-safe remediation guidance across Windows, Linux, and Hub.
+- **Reproducible Overhead & Enforcement Benchmark Harness**: Added `tests/v10_overhead_and_enforcement.rs` and `docs/v1.0-benchmarks.md` measuring idle Agent tick overhead, local IPC/command responsiveness under slow simulated GitHub REST I/O, and platform resource-control capabilities.
+- **Complete Bilingual Documentation**: Added `docs/v1.0-operator-guide.md`, `CHANGELOG.md`, and synchronized `README.md` / `README.zh-CN.md` with an honest platform support matrix.
+- **Full 5-Artifact Hosted Matrix**: Windows x64 Desktop paired bundle, Linux x64 & ARM64 Headless Hub, and Linux x64 & ARM64 Headless Node bundles built and provenance-verified from exact `main`.
+
+## `0.7.0-rc.1` — Demand Elasticity, Quiet Hours, Hub `/metrics`, Guided Updates & Linux ARM64 (`SOURCE_CI_PASS`)
+
+- **Demand-Aware Warm-Target Elasticity**: Added opt-in `CoordinationPolicy` bounds (`min_warm_admitted_runners..max_warm_admitted_runners`, scale-up/down cooldown hysteresis), authenticated `POST /api/v1/coordination/demand-signal` (`manager-control` scope, zero GitHub PATs or workflow payloads on Hub), transactional SQLite `v3 -> v4` migration, automatic Hub-clock TTL expiry, and Desktop Mesh controls.
+- **Quiet Hours / Off-Peak Schedule Weights**: Added `QuietHoursRule` (days of week, overnight wrap-around, UTC or fixed offset, weight multiplier, optional conservative Work profile) across local `AutoPolicyConfig`, Hub `CoordinationPolicy`, and Desktop Auto Policy editor + dry-run preview while preserving `HardSafety > Zen > Manual > Auto`.
+- **Authenticated Redacted Hub Prometheus `/metrics`**: Added `GET /api/v1/metrics` (`viewer-read` / `manager-control` Bearer auth required, strictly allowlisted labels, zero PII/secrets).
+- **Opt-In Release-Channel Update Checker**: Added read-only `src/update_check.rs` (default disabled, strict HTTPS off-loopback, zero redirects/credentials, strict SemVer 2.0.0 + 64-hex SHA-256 + archive safety validation), `runnermesh update check` CLI, and Desktop Settings guided upgrade card invoking `runnermesh-package.exe verify / install / activate`.
+- **Linux ARM64 (`aarch64`) Cross-Builds**: Added `runnermesh-hub-*-linux-arm64.tar.gz` and `runnermesh-node-*-linux-arm64.tar.gz` CI builds with ELF AArch64 and zero-OpenSSL verification.
+
+## `0.6.0-rc.2` — Windows ↔ WSL2 Host Bridge & P1 Attribution/GPU Perception (`SOURCE_CI_PASS`)
+
+- **Windows ↔ WSL2 Read-Only Activity Bridge**: Added atomic zero-secret TTL `host-activity-hint.json` writer on Windows and opt-in fail-closed read-only consumer in WSL2 (`src/host_bridge.rs`, `src/linux_wsl_bridge.rs`).
+- **Hub Shared-Physical-Host Coordination**: Added `parent_node_id`, `gpu_utilization_percent`, and `non_runner_cpu_percent` additive protocol fields; Hub skips/pauses admitted-idle WSL2 children on busy/offline/Zen parent hosts and Desktop groups parent-child nodes.
+- **P1 Attribution-Aware Pressure & Read-Only GPU Observation**: Subtracted owned Runner Worker CPU/memory load on Windows & Linux to prevent self-CI oscillation; added read-only Windows PDH and Linux DRM GPU utilization sampling (strictly zero GPU hard caps) plus optional Linux workstation power/session probes.
+
+## `0.6.0-rc.1` — Headless Linux Node & Desktop Supply Profile UI (`SOURCE_CI_PASS`)
+
+- **Pure-Rust `rustls` Unix HTTPS**: Powered both `MeshHttpClient` and `GithubRestAdmissionBackend` on Unix with zero OpenSSL ABI linkage.
+- **Headless Linux Node Agent (`runnermesh-agent` + `runnermesh`)**: Added `0700`/`0600` + systemd `LoadCredential` credential vault, Unix Domain Socket IPC with `SO_PEERCRED`, `flock` single-instance lock, `/proc` runner observer, delegated `cgroup v2` (`cpu.max`, `memory.current`, optional `memory.high`, `nice`; strictly zero `memory.max`), `linux-server` co-location guard, and `runnermesh-node-*-linux-x64.tar.gz` packaging.
+- **Desktop Mesh Supply Profile Editor**: Added bilingual `priority_weight`, `max_admitted_runners`, `battery_contribution_allowed`, `capability_tags`, and OS/environment badge UI.
+
+## `0.5.0-rc.1` — Dynamic Capacity Coordination (Accepted on `main`; single-host + Hub live-upgraded)
+
+- Added opt-in `MeshNodeSupplyProfile`, deterministic Hub fleet coordinator (`hub/src/coordinator.rs`), SQLite `v2 -> v3` migration, `/api/v1/coordination/{status,policy,evaluate}` API, monotonic TTL `CoordinationHint` leases honoring `HardSafety > Zen > Manual > Auto`, and Desktop/CLI coordination controls.
+
+## `0.4.0-rc.1` – `0.4.0-rc.4` — Headless Mesh Observation, Bounded Remote Control & GA Hardening (Accepted on `main`; single-workstation + Hub live-verified)
+
+- Introduced monorepo portable `crates/protocol/` and standalone headless Linux `runnermesh-hub` (Axum + SQLite WAL, zero Web UI), separated hashed `rmb_`/`rmn_`/`rmv_`/`rmm_` auth scopes, native Windows OS secure credential prompt onboarding, bounded allowlisted remote commands with optimistic revision & redacted receipts, online SQLite `backup` & read-only `status`, transient IPC retry, and host CPU/memory telemetry.
+
+## `0.3.0-rc.1` — Intelligent Local Policy (Accepted on `main`)
+
+- Added opt-in Enhanced Auto (`IntelligentAutoEngine`), read-only workstation signals (idle, same-user foreground basename, Steam `RunningAppID`, exact non-Steam app rules, AC/battery, session lock/resume freshness), Desktop Auto Policy & dry-run simulator, non-blocking background GitHub admission sync, and sanitized `NodeSnapshot` v1 DTO.
+
+## `0.2.0-rc.2` – `0.2.0-rc.7` — Local Runner Manager, Paired Windows Desktop & Native Windows Resource Control (Accepted on `main`; `v0.2.0-rc.2` published pre-release)
+
+- Consolidated single-track `main` preserving all v0.1 safety contracts (`runnermesh-admit`, two-phase withdrawal, non-destructive Worker preservation, immutable versioned installs).
+- Added multi-runner discovery/registry/enrollment, paired Svelte + Tauri Windows Desktop with unified single-tray ownership, and Windows Job Object CPU hard caps, process priority, EcoQoS, and soft working-set memory monitoring.

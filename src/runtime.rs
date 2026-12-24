@@ -498,6 +498,71 @@ pub struct DoctorCheck {
     pub id: ReasonCode,
     pub status: DoctorStatus,
     pub reason_code: Option<ReasonCode>,
+    /// Concrete, privacy-safe operator remediation guidance for non-PASS checks (v1.0 additive).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remediation_hint: Option<String>,
+}
+
+/// Returns a deterministic, privacy-safe remediation hint for any non-PASS `DoctorCheck`.
+/// Contains zero hostnames, filesystem paths, tokens, or secret material.
+pub fn doctor_remediation_hint(
+    check_id: &str,
+    status: DoctorStatus,
+    reason_code: Option<&str>,
+) -> Option<String> {
+    if status == DoctorStatus::Pass {
+        return None;
+    }
+    let hint = match (check_id, reason_code) {
+        ("agent-health", Some("agent-starting")) => {
+            "Agent is still initializing probes; wait a few seconds and re-run `runnermesh doctor`."
+        }
+        ("agent-health", _) => {
+            "Inspect `runnermesh status --json` and verify workstation probes, runner connectivity, and local logs."
+        }
+        ("runner-registry", _) => {
+            "Re-verify enrolled runners with `runnermesh runners list --json` and remove corrupted entries with `runnermesh runners forget <key>`."
+        }
+        ("host-observation", _) => {
+            "Verify standard-user session access and probe configuration; enable required probes via `runnermesh probe list`."
+        }
+        ("runner-observation", _) | ("runner-observer", _) => {
+            "Run `runnermesh runners discover` to detect official GitHub Actions runners and enroll desired instances."
+        }
+        ("work-root-safety", _) => {
+            "Ensure each official GitHub Actions runner uses its own dedicated work directory owned by the active execution identity; never share an active work root across identities."
+        }
+        ("supervisor-adapter", _) => {
+            "Confirm an official GitHub Actions runner installation is enrolled and owned by the current user session."
+        }
+        ("admission-control", _)
+        | ("admission-local-binding", _)
+        | ("runner-admission-control", _) => {
+            "Attach a scoped GitHub credential reference via `runnermesh runners configure-admission <key> --managed-admission on --credential-key <key-name>` (never paste a raw PAT)."
+        }
+        ("resource-control", _) => {
+            "On Linux, delegate CPU/memory cgroup v2 (`Delegate=cpu memory`) in systemd without setting `MemoryMax`; on Windows, ensure runners run in the same user session."
+        }
+        ("mesh-connector", _) => {
+            "Verify the Hub HTTPS endpoint with `runnermesh mesh health --hub-url <url>` and re-enroll if the node session was revoked or superseded."
+        }
+        ("wsl-host-bridge", _) => {
+            "Confirm Windows RunnerMesh Agent is running and writing fresh TTL hints, or disable `wsl_host_bridge.enabled` if running standalone."
+        }
+        _ => match status {
+            DoctorStatus::Fail => {
+                "Inspect `runnermesh status --diagnostic` and resolve the reported reason code before enabling production admission."
+            }
+            DoctorStatus::Warn => {
+                "Review the reported reason code in `docs/v1.0-operator-guide.md`; safe read-only fallback remains active."
+            }
+            DoctorStatus::Unknown => {
+                "Observation evidence is incomplete; verify service/session permissions and re-run `runnermesh doctor`."
+            }
+            DoctorStatus::Pass => unreachable!(),
+        },
+    };
+    Some(hint.to_owned())
 }
 
 /// Outcome vocabulary for one doctor check.
@@ -885,6 +950,7 @@ mod tests {
                 id: ReasonCode::new("agent-state").unwrap(),
                 status: DoctorStatus::Pass,
                 reason_code: None,
+                remediation_hint: None,
             }],
         };
         let response = AgentResponse::Doctor(report);

@@ -330,11 +330,12 @@ pub use runners_admission_config::{
     WindowsAdmissionIdentityProbe, WindowsLocalRunnerMetadataProbe,
 };
 pub use runtime::{
-    AdmissionDecision, AgentCommand, AgentHealth, AgentResponse, AgentSnapshot, BuildProvenance,
-    DoctorCheck, DoctorReport, DoctorStatus, EffectiveLocale, EffectiveTheme,
-    EffectiveUiPreferences, HardSafetyState, LanguagePreference, LinkKind, LinkSnapshot, LinkState,
-    OwnerAuthorizationReport, ProbeHealth, ProbeId, ProbeRuntimeState, ProbeSnapshot, ReasonCode,
-    RunnerPhase, SystemPreferences, ThemePreference, UiPreferences, ZenOverride,
+    doctor_remediation_hint, AdmissionDecision, AgentCommand, AgentHealth, AgentResponse,
+    AgentSnapshot, BuildProvenance, DoctorCheck, DoctorReport, DoctorStatus, EffectiveLocale,
+    EffectiveTheme, EffectiveUiPreferences, HardSafetyState, LanguagePreference, LinkKind,
+    LinkSnapshot, LinkState, OwnerAuthorizationReport, ProbeHealth, ProbeId, ProbeRuntimeState,
+    ProbeSnapshot, ReasonCode, RunnerPhase, SystemPreferences, ThemePreference, UiPreferences,
+    ZenOverride,
 };
 #[cfg(windows)]
 pub use runtime_binding::current_windows_identity_reference;
