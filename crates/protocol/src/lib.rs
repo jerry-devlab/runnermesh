@@ -41,6 +41,28 @@ pub const MIN_COMMAND_TTL_SECS: u64 = 15;
 pub const MAX_COMMAND_TTL_SECS: u64 = 3_600;
 pub const DEFAULT_COMMAND_TTL_SECS: u64 = 120;
 
+/// Bounded v0.5 dynamic capacity coordination constants.
+pub const MAX_CAPABILITY_TAGS: usize = 8;
+pub const MAX_CAPABILITY_TAG_LEN: usize = 32;
+pub const MAX_NODE_ADMITTED_RUNNERS_BUDGET: u8 = 16;
+pub const MIN_NODE_PRIORITY_WEIGHT: u16 = 1;
+pub const MAX_NODE_PRIORITY_WEIGHT: u16 = 1_000;
+pub const DEFAULT_NODE_PRIORITY_WEIGHT: u16 = 100;
+pub const MAX_TARGET_WARM_RUNNERS: u32 = 64;
+pub const MIN_COORDINATION_COOLDOWN_SECS: u64 = 30;
+pub const MAX_COORDINATION_COOLDOWN_SECS: u64 = 3_600;
+pub const DEFAULT_COORDINATION_COOLDOWN_SECS: u64 = 120;
+pub const MIN_COORDINATION_LEASE_TTL_SECS: u64 = 60;
+pub const MAX_COORDINATION_LEASE_TTL_SECS: u64 = 900;
+pub const DEFAULT_COORDINATION_LEASE_TTL_SECS: u64 = 180;
+pub const MIN_COORDINATION_MAX_COMMANDS_PER_HOUR: u32 = 1;
+pub const MAX_COORDINATION_MAX_COMMANDS_PER_HOUR: u32 = 120;
+pub const DEFAULT_COORDINATION_MAX_COMMANDS_PER_HOUR: u32 = 24;
+pub const MIN_COORDINATION_MAX_HOST_CPU_PERCENT: u8 = 20;
+pub const MAX_COORDINATION_MAX_HOST_CPU_PERCENT: u8 = 95;
+pub const DEFAULT_COORDINATION_MAX_HOST_CPU_PERCENT: u8 = 80;
+pub const MAX_COORDINATION_DECISIONS_LIMIT: usize = 100;
+
 /// Default timing & retention policy constants (seconds / hours).
 pub const DEFAULT_HEARTBEAT_INTERVAL_SECS: u64 = 30;
 pub const MIN_HEARTBEAT_INTERVAL_SECS: u64 = 5;
@@ -220,6 +242,306 @@ pub struct MeshNodeSnapshotUpload {
     pub policy: MeshPolicySummary,
     pub resource_capabilities: MeshResourceCapabilitiesSummary,
     pub runners: Vec<MeshRunnerSummary>,
+    /// Optional v0.5 supply & capability declaration (defaults to `None` / non-participating for v0.4 nodes).
+    #[serde(default)]
+    pub supply_profile: Option<MeshNodeSupplyProfile>,
+}
+
+/// Truthful node-side readback of an active v0.5 coordination lease.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MeshCoordinationLeaseView {
+    pub admit_preferred: bool,
+    pub remaining_secs: u64,
+    pub reason_code: String,
+}
+
+/// Privacy-safe v0.5 supply, contribution budget, and capability declaration published by an opted-in node.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MeshNodeSupplyProfile {
+    /// Explicit local opt-in to participate in Hub dynamic capacity coordination (default `false`).
+    #[serde(default)]
+    pub coordination_enabled: bool,
+    /// Per-node contribution cap for concurrently admitted runners (`0..=16`).
+    #[serde(default = "default_max_admitted_runners")]
+    pub max_admitted_runners: u8,
+    /// Whether the coordinator may select this node while running on battery power (default `false`).
+    #[serde(default)]
+    pub battery_contribution_allowed: bool,
+    /// Relative selection preference weight (`1..=1000`, higher preferred when filling warm capacity).
+    #[serde(default = "default_priority_weight")]
+    pub priority_weight: u16,
+    /// Bounded user-declared capability tags (lowercase `[a-z0-9][a-z0-9_-]{0,31}`, zero paths/secrets).
+    #[serde(default)]
+    pub capability_tags: Vec<String>,
+    /// Active monotonic coordination lease currently enforced locally (if any).
+    #[serde(default)]
+    pub active_coordination_lease: Option<MeshCoordinationLeaseView>,
+}
+
+const fn default_max_admitted_runners() -> u8 {
+    1
+}
+
+const fn default_priority_weight() -> u16 {
+    DEFAULT_NODE_PRIORITY_WEIGHT
+}
+
+impl Default for MeshNodeSupplyProfile {
+    fn default() -> Self {
+        Self {
+            coordination_enabled: false,
+            max_admitted_runners: 1,
+            battery_contribution_allowed: false,
+            priority_weight: DEFAULT_NODE_PRIORITY_WEIGHT,
+            capability_tags: Vec::new(),
+            active_coordination_lease: None,
+        }
+    }
+}
+
+impl MeshNodeSupplyProfile {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.max_admitted_runners > MAX_NODE_ADMITTED_RUNNERS_BUDGET {
+            return Err("mesh-supply-budget-invalid");
+        }
+        if !(MIN_NODE_PRIORITY_WEIGHT..=MAX_NODE_PRIORITY_WEIGHT).contains(&self.priority_weight) {
+            return Err("mesh-supply-weight-invalid");
+        }
+        validate_capability_tags(&self.capability_tags)?;
+        if let Some(lease) = &self.active_coordination_lease {
+            if lease.remaining_secs > MAX_COORDINATION_LEASE_TTL_SECS {
+                return Err("mesh-coordination-lease-invalid");
+            }
+            validate_short_token(
+                &lease.reason_code,
+                MAX_REASON_CODE_LEN,
+                "mesh-reason-code-invalid",
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// Validates bounded lowercase capability tags (`^[a-z0-9][a-z0-9_-]{0,31}$`).
+pub fn validate_capability_tags(tags: &[String]) -> Result<(), &'static str> {
+    if tags.len() > MAX_CAPABILITY_TAGS {
+        return Err("mesh-capability-tags-too-many");
+    }
+    let mut seen = BTreeSet::new();
+    for tag in tags {
+        if tag.is_empty() || tag.len() > MAX_CAPABILITY_TAG_LEN || looks_like_secret(tag) {
+            return Err("mesh-capability-tag-invalid");
+        }
+        let bytes = tag.as_bytes();
+        if !bytes[0].is_ascii_lowercase() && !bytes[0].is_ascii_digit() {
+            return Err("mesh-capability-tag-invalid");
+        }
+        if !bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+        {
+            return Err("mesh-capability-tag-invalid");
+        }
+        if !seen.insert(tag.as_str()) {
+            return Err("mesh-capability-tag-duplicate");
+        }
+    }
+    Ok(())
+}
+
+/// Fleet-wide v0.5 dynamic capacity coordination policy persisted on the Hub (default disabled).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CoordinationPolicy {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_target_warm_runners")]
+    pub target_warm_admitted_runners: u32,
+    #[serde(default = "default_coord_cooldown_secs")]
+    pub min_switch_cooldown_secs: u64,
+    #[serde(default = "default_coord_lease_ttl_secs")]
+    pub lease_ttl_secs: u64,
+    #[serde(default = "default_coord_max_per_hour")]
+    pub max_commands_per_hour: u32,
+    #[serde(default = "default_true")]
+    pub prefer_ac_power: bool,
+    #[serde(default = "default_coord_max_cpu")]
+    pub max_host_cpu_percent: u8,
+    #[serde(default)]
+    pub required_capability_tags: Vec<String>,
+}
+
+const fn default_target_warm_runners() -> u32 {
+    1
+}
+const fn default_coord_cooldown_secs() -> u64 {
+    DEFAULT_COORDINATION_COOLDOWN_SECS
+}
+const fn default_coord_lease_ttl_secs() -> u64 {
+    DEFAULT_COORDINATION_LEASE_TTL_SECS
+}
+const fn default_coord_max_per_hour() -> u32 {
+    DEFAULT_COORDINATION_MAX_COMMANDS_PER_HOUR
+}
+const fn default_true() -> bool {
+    true
+}
+const fn default_coord_max_cpu() -> u8 {
+    DEFAULT_COORDINATION_MAX_HOST_CPU_PERCENT
+}
+
+impl Default for CoordinationPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            target_warm_admitted_runners: default_target_warm_runners(),
+            min_switch_cooldown_secs: DEFAULT_COORDINATION_COOLDOWN_SECS,
+            lease_ttl_secs: DEFAULT_COORDINATION_LEASE_TTL_SECS,
+            max_commands_per_hour: DEFAULT_COORDINATION_MAX_COMMANDS_PER_HOUR,
+            prefer_ac_power: true,
+            max_host_cpu_percent: DEFAULT_COORDINATION_MAX_HOST_CPU_PERCENT,
+            required_capability_tags: Vec::new(),
+        }
+    }
+}
+
+impl CoordinationPolicy {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.target_warm_admitted_runners > MAX_TARGET_WARM_RUNNERS {
+            return Err("coord-target-warm-out-of-range");
+        }
+        if !(MIN_COORDINATION_COOLDOWN_SECS..=MAX_COORDINATION_COOLDOWN_SECS)
+            .contains(&self.min_switch_cooldown_secs)
+        {
+            return Err("coord-cooldown-out-of-range");
+        }
+        if !(MIN_COORDINATION_LEASE_TTL_SECS..=MAX_COORDINATION_LEASE_TTL_SECS)
+            .contains(&self.lease_ttl_secs)
+        {
+            return Err("coord-lease-ttl-out-of-range");
+        }
+        if !(MIN_COORDINATION_MAX_COMMANDS_PER_HOUR..=MAX_COORDINATION_MAX_COMMANDS_PER_HOUR)
+            .contains(&self.max_commands_per_hour)
+        {
+            return Err("coord-max-commands-out-of-range");
+        }
+        if !(MIN_COORDINATION_MAX_HOST_CPU_PERCENT..=MAX_COORDINATION_MAX_HOST_CPU_PERCENT)
+            .contains(&self.max_host_cpu_percent)
+        {
+            return Err("coord-max-cpu-out-of-range");
+        }
+        validate_capability_tags(&self.required_capability_tags)?;
+        Ok(())
+    }
+}
+
+/// Request body for `PUT /api/v1/coordination/policy` (`manager-control` scope ONLY).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateCoordinationPolicyRequest {
+    pub schema_version: u32,
+    pub policy: CoordinationPolicy,
+}
+
+impl UpdateCoordinationPolicyRequest {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.schema_version != MESH_PROTOCOL_SCHEMA_VERSION {
+            return Err("mesh-schema-version-unsupported");
+        }
+        self.policy.validate()
+    }
+}
+
+/// Request body for `POST /api/v1/coordination/evaluate` (`manager-control` scope ONLY).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct EvaluateCoordinationRequest {
+    pub schema_version: u32,
+    #[serde(default = "default_true")]
+    pub dry_run: bool,
+}
+
+impl EvaluateCoordinationRequest {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.schema_version != MESH_PROTOCOL_SCHEMA_VERSION {
+            return Err("mesh-schema-version-unsupported");
+        }
+        Ok(())
+    }
+}
+
+/// One planned bounded coordination hint emitted by the pure evaluator.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct CoordinationActionPlan {
+    pub target_node_id: String,
+    pub admit_preferred: bool,
+    pub lease_ttl_secs: u64,
+    #[serde(default)]
+    pub expected_policy_revision: Option<u64>,
+    pub reason_code: String,
+}
+
+/// Explicit machine reason explaining why a registered node was skipped during evaluation.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct CoordinationNodeSkip {
+    pub node_id: String,
+    pub reason_code: String,
+}
+
+/// Deterministic output of evaluating fleet capacity against `CoordinationPolicy`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct CoordinationEvaluationSummary {
+    pub evaluated_at_unix_ms: u64,
+    pub policy_enabled: bool,
+    pub dry_run: bool,
+    pub target_warm_admitted_runners: u32,
+    pub eligible_nodes: usize,
+    pub admitted_idle_runners: usize,
+    pub busy_runners: usize,
+    pub warm_gap: i64,
+    pub commands_emitted_last_hour: u32,
+    pub rate_limited: bool,
+    pub summary_reason: String,
+    pub planned_actions: Vec<CoordinationActionPlan>,
+    pub skipped_nodes: Vec<CoordinationNodeSkip>,
+}
+
+/// Persisted redacted audit row for one coordination evaluation/reconciliation tick.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct CoordinationDecisionRecord {
+    pub decision_id: String,
+    pub evaluated_at_unix_ms: u64,
+    pub actor_token_id: String,
+    pub dry_run: bool,
+    pub target_warm_admitted_runners: u32,
+    pub eligible_nodes: usize,
+    pub admitted_idle_runners: usize,
+    pub busy_runners: usize,
+    pub planned_count: usize,
+    pub emitted_count: usize,
+    pub rate_limited: bool,
+    pub summary_reason: String,
+}
+
+/// Response body for `GET /api/v1/coordination/status` (`viewer-read` or `manager-control`).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct CoordinationStatusResponse {
+    pub schema_version: u32,
+    pub server_time_unix_ms: u64,
+    pub policy: CoordinationPolicy,
+    pub evaluation: CoordinationEvaluationSummary,
+    pub recent_decisions: Vec<CoordinationDecisionRecord>,
+}
+
+/// Response body for `POST /api/v1/coordination/evaluate`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct EvaluateCoordinationResponse {
+    pub schema_version: u32,
+    pub server_time_unix_ms: u64,
+    pub evaluation: CoordinationEvaluationSummary,
+    pub emitted_command_ids: Vec<String>,
 }
 
 /// Request body for `POST /api/v1/nodes/register` authenticated with a one-time bootstrap credential.
@@ -400,11 +722,26 @@ impl MeshCommandStatus {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "action", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum MeshRemoteCommandKind {
-    SetMode { mode: String },
-    SetZen { enabled: bool },
-    SetResourceControl { enabled: bool },
-    SuspendAdmission { reason_code: String },
+    SetMode {
+        mode: String,
+    },
+    SetZen {
+        enabled: bool,
+    },
+    SetResourceControl {
+        enabled: bool,
+    },
+    SuspendAdmission {
+        reason_code: String,
+    },
     RequestNaturalDrain,
+    /// Bounded v0.5 supply-side coordination hint with monotonic local TTL lease.
+    /// Never overrides local HardSafety, Zen, manual mode, or local Auto protection.
+    CoordinationHint {
+        admit_preferred: bool,
+        lease_ttl_secs: u64,
+        reason_code: String,
+    },
 }
 
 impl MeshRemoteCommandKind {
@@ -424,6 +761,18 @@ impl MeshRemoteCommandKind {
                 Ok(())
             }
             Self::SuspendAdmission { reason_code } => {
+                validate_short_token(reason_code, MAX_REASON_CODE_LEN, "mesh-reason-code-invalid")
+            }
+            Self::CoordinationHint {
+                lease_ttl_secs,
+                reason_code,
+                ..
+            } => {
+                if !(MIN_COORDINATION_LEASE_TTL_SECS..=MAX_COORDINATION_LEASE_TTL_SECS)
+                    .contains(lease_ttl_secs)
+                {
+                    return Err("coord-lease-ttl-out-of-range");
+                }
                 validate_short_token(reason_code, MAX_REASON_CODE_LEN, "mesh-reason-code-invalid")
             }
         }
@@ -958,6 +1307,9 @@ impl MeshNodeSnapshotUpload {
             48,
             "mesh-capability-field-invalid",
         )?;
+        if let Some(supply) = &self.supply_profile {
+            supply.validate()?;
+        }
         if self.runners.len() > MAX_RUNNERS_PER_NODE {
             return Err("mesh-too-many-runners");
         }
@@ -1108,6 +1460,7 @@ mod tests {
             },
             resource_capabilities: MeshResourceCapabilitiesSummary::default(),
             runners: vec![runner],
+            supply_profile: None,
         };
         assert!(snap.validate().is_ok());
 

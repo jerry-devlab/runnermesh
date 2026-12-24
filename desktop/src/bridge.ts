@@ -151,6 +151,11 @@ export type MeshConnectorConfig = {
   heartbeat_interval_secs: number
   allow_insecure_loopback: boolean
   remote_control_enabled?: boolean
+  coordination_enabled?: boolean
+  max_admitted_runners?: number
+  battery_contribution_allowed?: boolean
+  priority_weight?: number
+  capability_tags?: string[]
 }
 
 export type MeshConnectorState =
@@ -191,6 +196,77 @@ export type MeshRemoteCommandKind =
   | { action: 'set-resource-control'; enabled: boolean }
   | { action: 'suspend-admission'; reason_code: string }
   | { action: 'request-natural-drain' }
+  | { action: 'coordination-hint'; admit_preferred: boolean; lease_ttl_secs: number; reason_code: string }
+
+export type CoordinationPolicy = {
+  enabled: boolean
+  target_warm_admitted_runners: number
+  min_switch_cooldown_secs: number
+  lease_ttl_secs: number
+  max_commands_per_hour: number
+  prefer_ac_power: boolean
+  max_host_cpu_percent: number
+  required_capability_tags: string[]
+}
+
+export type CoordinationActionPlan = {
+  target_node_id: string
+  admit_preferred: boolean
+  lease_ttl_secs: number
+  expected_policy_revision: number | null
+  reason_code: string
+}
+
+export type CoordinationNodeSkip = {
+  node_id: string
+  reason_code: string
+}
+
+export type CoordinationEvaluationSummary = {
+  evaluated_at_unix_ms: number
+  policy_enabled: boolean
+  dry_run: boolean
+  target_warm_admitted_runners: number
+  eligible_nodes: number
+  admitted_idle_runners: number
+  busy_runners: number
+  warm_gap: number
+  commands_emitted_last_hour: number
+  rate_limited: boolean
+  summary_reason: string
+  planned_actions: CoordinationActionPlan[]
+  skipped_nodes: CoordinationNodeSkip[]
+}
+
+export type CoordinationDecisionRecord = {
+  decision_id: string
+  evaluated_at_unix_ms: number
+  actor_token_id: string
+  dry_run: boolean
+  target_warm_admitted_runners: number
+  eligible_nodes: number
+  admitted_idle_runners: number
+  busy_runners: number
+  planned_count: number
+  emitted_count: number
+  rate_limited: boolean
+  summary_reason: string
+}
+
+export type CoordinationStatusResponse = {
+  schema_version: number
+  server_time_unix_ms: number
+  policy: CoordinationPolicy
+  evaluation: CoordinationEvaluationSummary
+  recent_decisions: CoordinationDecisionRecord[]
+}
+
+export type EvaluateCoordinationResponse = {
+  schema_version: number
+  server_time_unix_ms: number
+  evaluation: CoordinationEvaluationSummary
+  emitted_command_ids: string[]
+}
 
 export type MeshRemoteCommandRecord = {
   command_id: string
@@ -726,4 +802,30 @@ export const meshSendRemoteCommand = (
     ttlSecs,
     expectedPolicyRevision,
     idempotencyKey,
+  })
+export const meshCoordinationStatus = (hubUrl: string, credentialKey: string, allowInsecureLoopback: boolean, limit = 20) =>
+  invoke<CoordinationStatusResponse>('mesh_coordination_status', { hubUrl, credentialKey, allowInsecureLoopback, limit })
+export const meshUpdateCoordinationPolicy = (
+  hubUrl: string,
+  managerCredentialKey: string,
+  allowInsecureLoopback: boolean,
+  policy: CoordinationPolicy,
+) =>
+  invoke<CoordinationPolicy>('mesh_update_coordination_policy', {
+    hubUrl,
+    managerCredentialKey,
+    allowInsecureLoopback,
+    policy,
+  })
+export const meshEvaluateCoordination = (
+  hubUrl: string,
+  managerCredentialKey: string,
+  allowInsecureLoopback: boolean,
+  dryRun = true,
+) =>
+  invoke<EvaluateCoordinationResponse>('mesh_evaluate_coordination', {
+    hubUrl,
+    managerCredentialKey,
+    allowInsecureLoopback,
+    dryRun,
   })

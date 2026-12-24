@@ -116,6 +116,10 @@ export function formatRemoteCommandKind(kind: MeshRemoteCommandKind, locale: UiL
       return locale === 'en' ? `Suspend Admission (${kind.reason_code})` : `暂停接单（${kind.reason_code}）`
     case 'request-natural-drain':
       return locale === 'en' ? 'Request Natural Drain' : '请求自然排空'
+    case 'coordination-hint':
+      return locale === 'en'
+        ? `Coordination Hint (${kind.admit_preferred ? 'Resume Admit' : 'Pause Surplus'}, ${kind.lease_ttl_secs}s)`
+        : `容量协调建议（${kind.admit_preferred ? '恢复接单' : '暂停冗余接单'}，租约 ${kind.lease_ttl_secs} 秒）`
   }
 }
 

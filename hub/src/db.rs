@@ -2,6 +2,7 @@
 //! for `runnermesh-hub`.
 
 use std::{
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
     sync::Mutex,
@@ -10,23 +11,27 @@ use std::{
 
 use runnermesh_protocol::{
     compute_presence, history_point_from_snapshot, summarize_fleet, validate_command_id,
-    validate_display_alias, validate_node_id, CommandReceiptRequest, CreateRemoteCommandRequest,
-    MeshCommandStatus, MeshHistoryPoint, MeshNodeHistoryResponse, MeshNodeSnapshotUpload,
-    MeshNodeView, MeshNodesListResponse, MeshRemoteCommandKind, MeshRemoteCommandRecord,
-    NodeCommandsListResponse, NodeRegisterRequest, NodeRegisterResponse, PendingCommandsResponse,
-    SnapshotAcceptedResponse, DEFAULT_HEARTBEAT_INTERVAL_SECS, DEFAULT_HISTORY_RETENTION_HOURS,
-    DEFAULT_HISTORY_SAMPLE_INTERVAL_SECS, DEFAULT_MAX_HISTORY_PER_NODE, DEFAULT_OFFLINE_AFTER_SECS,
-    DEFAULT_STALE_AFTER_SECS, MAX_COMMANDS_HISTORY_LIMIT, MAX_HISTORY_LIMIT, MAX_NODES_PAGE_LIMIT,
-    MAX_PENDING_COMMANDS_PER_NODE, MESH_PROTOCOL_SCHEMA_VERSION,
+    validate_display_alias, validate_node_id, CommandReceiptRequest, CoordinationDecisionRecord,
+    CoordinationPolicy, CoordinationStatusResponse, CreateRemoteCommandRequest,
+    EvaluateCoordinationResponse, MeshCommandStatus, MeshHistoryPoint, MeshNodeHistoryResponse,
+    MeshNodeSnapshotUpload, MeshNodeView, MeshNodesListResponse, MeshRemoteCommandKind,
+    MeshRemoteCommandRecord, NodeCommandsListResponse, NodeRegisterRequest, NodeRegisterResponse,
+    PendingCommandsResponse, SnapshotAcceptedResponse, DEFAULT_HEARTBEAT_INTERVAL_SECS,
+    DEFAULT_HISTORY_RETENTION_HOURS, DEFAULT_HISTORY_SAMPLE_INTERVAL_SECS,
+    DEFAULT_MAX_HISTORY_PER_NODE, DEFAULT_OFFLINE_AFTER_SECS, DEFAULT_STALE_AFTER_SECS,
+    MAX_COMMANDS_HISTORY_LIMIT, MAX_COORDINATION_DECISIONS_LIMIT, MAX_HISTORY_LIMIT,
+    MAX_NODES_PAGE_LIMIT, MAX_PENDING_COMMANDS_PER_NODE, MESH_PROTOCOL_SCHEMA_VERSION,
 };
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
-pub const HUB_DB_SCHEMA_VERSION: u32 = 2;
+pub const HUB_DB_SCHEMA_VERSION: u32 = 3;
 pub const DEFAULT_MAX_NODES: usize = 128;
 pub const MAX_COMMANDS_RETAINED_PER_NODE: usize = 500;
+pub const MAX_COORDINATION_DECISIONS_RETAINED: usize = 500;
+pub const HUB_COORDINATOR_ACTOR_ID: &str = "hub-coordinator";
 
 type BootstrapRow = (
     String,
@@ -1558,14 +1563,27 @@ impl HubStore {
         if revoked_at.is_some() {
             return Err(HubStoreError::Conflict("hub-node-revoked"));
         }
-        let consented = latest_json
+        let parsed_snap = latest_json
             .as_deref()
-            .and_then(|raw| serde_json::from_str::<MeshNodeSnapshotUpload>(raw).ok())
+            .and_then(|raw| serde_json::from_str::<MeshNodeSnapshotUpload>(raw).ok());
+        let consented = parsed_snap
+            .as_ref()
             .is_some_and(|snap| snap.policy.remote_control_enabled);
         if !consented {
             return Err(HubStoreError::Forbidden(
                 "hub-node-remote-control-not-consented",
             ));
+        }
+        if matches!(req.kind, MeshRemoteCommandKind::CoordinationHint { .. }) {
+            let coord_opted_in = parsed_snap
+                .as_ref()
+                .and_then(|snap| snap.supply_profile.as_ref())
+                .is_some_and(|s| s.coordination_enabled);
+            if !coord_opted_in {
+                return Err(HubStoreError::Forbidden(
+                    "hub-node-coordination-not-consented",
+                ));
+            }
         }
 
         expire_overdue_commands(&tx, node_id, now_ms)?;
@@ -1863,6 +1881,444 @@ impl HubStore {
             total: total.max(0) as usize,
         })
     }
+
+    /// Reads the persisted v0.5 coordination policy, computes a pure read-only live evaluation
+    /// preview, and returns recent redacted decision records (`viewer-read` or `manager-control`).
+    pub fn get_coordination_status(
+        &self,
+        principal: &AuthenticatedPrincipal,
+        limit: usize,
+        now_ms: u64,
+    ) -> Result<CoordinationStatusResponse, HubStoreError> {
+        if !principal.scope.can_read_fleet() {
+            return Err(HubStoreError::Forbidden("hub-viewer-read-scope-required"));
+        }
+        let bounded = limit.clamp(1, MAX_COORDINATION_DECISIONS_LIMIT);
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let policy = load_coordination_policy(&conn)?;
+        let (nodes, last_switch, inflight, inflight_hints, hourly_count) =
+            load_coordination_inputs(&conn, &self.bounds, now_ms)?;
+        let evaluation = crate::coordinator::evaluate_fleet_coordination(
+            now_ms,
+            &policy,
+            true,
+            &nodes,
+            &last_switch,
+            &inflight,
+            &inflight_hints,
+            hourly_count,
+        );
+        let recent_decisions = query_recent_coordination_decisions(&conn, bounded)?;
+        Ok(CoordinationStatusResponse {
+            schema_version: MESH_PROTOCOL_SCHEMA_VERSION,
+            server_time_unix_ms: now_ms,
+            policy,
+            evaluation,
+            recent_decisions,
+        })
+    }
+
+    /// Validates and persists the fleet-wide v0.5 coordination policy (`manager-control` ONLY).
+    pub fn update_coordination_policy(
+        &self,
+        principal: &AuthenticatedPrincipal,
+        policy: &CoordinationPolicy,
+        now_ms: u64,
+    ) -> Result<CoordinationPolicy, HubStoreError> {
+        if principal.scope != CredentialScope::ManagerControl {
+            return Err(HubStoreError::Forbidden(
+                "hub-manager-control-scope-required",
+            ));
+        }
+        policy.validate().map_err(HubStoreError::BadRequest)?;
+        let policy_json =
+            serde_json::to_string(policy).map_err(|e| HubStoreError::Internal(e.to_string()))?;
+        let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+        tx.execute(
+            "INSERT INTO coordination_policy (id, policy_json, updated_at_ms)
+             VALUES (1, ?1, ?2)
+             ON CONFLICT(id) DO UPDATE SET policy_json = excluded.policy_json, updated_at_ms = excluded.updated_at_ms",
+            params![policy_json, now_ms as i64],
+        )
+        .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+        tx.commit()
+            .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+        Ok(policy.clone())
+    }
+
+    /// Evaluates fleet coordination (`manager-control` ONLY).
+    /// When `dry_run == true`, performs zero database writes and emits zero commands.
+    /// When `dry_run == false` and `policy.enabled == true`, atomically queues bounded
+    /// `CoordinationHint` commands and appends a redacted audit decision row.
+    pub fn evaluate_coordination(
+        &self,
+        principal: &AuthenticatedPrincipal,
+        dry_run: bool,
+        now_ms: u64,
+    ) -> Result<EvaluateCoordinationResponse, HubStoreError> {
+        if principal.scope != CredentialScope::ManagerControl {
+            return Err(HubStoreError::Forbidden(
+                "hub-manager-control-scope-required",
+            ));
+        }
+        self.evaluate_coordination_inner(&principal.token_id, dry_run, now_ms)
+    }
+
+    /// Periodic background Hub reconciliation tick (no-op when `policy.enabled == false`).
+    pub fn reconcile_coordination_tick(&self, now_ms: u64) -> Result<usize, HubStoreError> {
+        let resp = self.evaluate_coordination_inner(HUB_COORDINATOR_ACTOR_ID, false, now_ms)?;
+        Ok(resp.emitted_command_ids.len())
+    }
+
+    fn evaluate_coordination_inner(
+        &self,
+        actor_token_id: &str,
+        dry_run: bool,
+        now_ms: u64,
+    ) -> Result<EvaluateCoordinationResponse, HubStoreError> {
+        let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        if dry_run {
+            let policy = load_coordination_policy(&conn)?;
+            let (nodes, last_switch, inflight, inflight_hints, hourly_count) =
+                load_coordination_inputs(&conn, &self.bounds, now_ms)?;
+            let evaluation = crate::coordinator::evaluate_fleet_coordination(
+                now_ms,
+                &policy,
+                true,
+                &nodes,
+                &last_switch,
+                &inflight,
+                &inflight_hints,
+                hourly_count,
+            );
+            return Ok(EvaluateCoordinationResponse {
+                schema_version: MESH_PROTOCOL_SCHEMA_VERSION,
+                server_time_unix_ms: now_ms,
+                evaluation,
+                emitted_command_ids: Vec::new(),
+            });
+        }
+
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+
+        // Expire overdue pending commands across all nodes before evaluating in-flight status.
+        tx.execute(
+            "UPDATE remote_commands
+             SET status = 'EXPIRED',
+                 completed_at_ms = COALESCE(completed_at_ms, ?1),
+                 result_reason_code = COALESCE(result_reason_code, 'command-expired-before-delivery')
+             WHERE status = 'PENDING' AND expires_at_ms <= ?1",
+            params![now_ms as i64],
+        )
+        .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+
+        let policy = load_coordination_policy(&tx)?;
+        let (nodes, last_switch, inflight, inflight_hints, hourly_count) =
+            load_coordination_inputs(&tx, &self.bounds, now_ms)?;
+        let evaluation = crate::coordinator::evaluate_fleet_coordination(
+            now_ms,
+            &policy,
+            false,
+            &nodes,
+            &last_switch,
+            &inflight,
+            &inflight_hints,
+            hourly_count,
+        );
+
+        let mut emitted_command_ids = Vec::new();
+        if policy.enabled && !evaluation.planned_actions.is_empty() {
+            for plan in &evaluation.planned_actions {
+                let pending_count: i64 = tx
+                    .query_row(
+                        "SELECT COUNT(*) FROM remote_commands WHERE node_id = ?1 AND status = 'PENDING'",
+                        params![plan.target_node_id],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+                if pending_count as usize >= MAX_PENDING_COMMANDS_PER_NODE {
+                    continue;
+                }
+                let kind = MeshRemoteCommandKind::CoordinationHint {
+                    admit_preferred: plan.admit_preferred,
+                    lease_ttl_secs: plan.lease_ttl_secs,
+                    reason_code: plan.reason_code.clone(),
+                };
+                if kind.validate().is_err() {
+                    continue;
+                }
+                let kind_json = serde_json::to_string(&kind)
+                    .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+                let command_id = format!("cmd-{}", random_hex(12)?);
+                let expires_at_ms =
+                    now_ms.saturating_add(plan.lease_ttl_secs.saturating_mul(1_000));
+                let expected_rev_i64 = plan
+                    .expected_policy_revision
+                    .map(|v| i64::try_from(v).unwrap_or(i64::MAX));
+                tx.execute(
+                    "INSERT INTO remote_commands (
+                         command_id, node_id, issued_by_token_id, idempotency_key, kind_json,
+                         expected_policy_revision, status, issued_at_ms, expires_at_ms
+                     ) VALUES (?1, ?2, ?3, NULL, ?4, ?5, 'PENDING', ?6, ?7)",
+                    params![
+                        command_id,
+                        plan.target_node_id,
+                        actor_token_id,
+                        kind_json,
+                        expected_rev_i64,
+                        now_ms as i64,
+                        expires_at_ms as i64,
+                    ],
+                )
+                .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+                tx.execute(
+                    "DELETE FROM remote_commands
+                     WHERE node_id = ?1 AND status != 'PENDING'
+                       AND command_id NOT IN (
+                           SELECT command_id FROM remote_commands
+                           WHERE node_id = ?1
+                           ORDER BY issued_at_ms DESC LIMIT ?2
+                       )",
+                    params![plan.target_node_id, MAX_COMMANDS_RETAINED_PER_NODE as i64],
+                )
+                .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+                emitted_command_ids.push(command_id);
+            }
+
+            if !emitted_command_ids.is_empty() || evaluation.rate_limited {
+                let decision_id = format!("dec-{}", random_hex(10)?);
+                tx.execute(
+                    "INSERT INTO coordination_decisions (
+                         decision_id, evaluated_at_ms, actor_token_id, dry_run, target_warm,
+                         eligible_nodes, admitted_idle, busy_runners, planned_count,
+                         emitted_count, rate_limited, summary_reason
+                     ) VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                    params![
+                        decision_id,
+                        now_ms as i64,
+                        actor_token_id,
+                        i64::from(evaluation.target_warm_admitted_runners),
+                        evaluation.eligible_nodes as i64,
+                        evaluation.admitted_idle_runners as i64,
+                        evaluation.busy_runners as i64,
+                        evaluation.planned_actions.len() as i64,
+                        emitted_command_ids.len() as i64,
+                        i64::from(evaluation.rate_limited),
+                        evaluation.summary_reason,
+                    ],
+                )
+                .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+                tx.execute(
+                    "DELETE FROM coordination_decisions
+                     WHERE decision_id NOT IN (
+                         SELECT decision_id FROM coordination_decisions
+                         ORDER BY evaluated_at_ms DESC LIMIT ?1
+                     )",
+                    params![MAX_COORDINATION_DECISIONS_RETAINED as i64],
+                )
+                .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+            }
+        }
+
+        tx.commit()
+            .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+
+        Ok(EvaluateCoordinationResponse {
+            schema_version: MESH_PROTOCOL_SCHEMA_VERSION,
+            server_time_unix_ms: now_ms,
+            evaluation,
+            emitted_command_ids,
+        })
+    }
+}
+
+fn load_coordination_policy(conn: &Connection) -> Result<CoordinationPolicy, HubStoreError> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT policy_json FROM coordination_policy WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+    match raw {
+        Some(json) => serde_json::from_str(&json)
+            .map_err(|e| HubStoreError::Internal(format!("corrupt coordination_policy: {e}"))),
+        None => Ok(CoordinationPolicy::default()),
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn load_coordination_inputs(
+    conn: &Connection,
+    bounds: &HubPolicyBounds,
+    now_ms: u64,
+) -> Result<
+    (
+        Vec<MeshNodeView>,
+        BTreeMap<String, u64>,
+        BTreeSet<String>,
+        BTreeMap<String, bool>,
+        u32,
+    ),
+    HubStoreError,
+> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT node_id, display_alias, last_registered_at_ms, current_session_epoch,
+                    last_sequence, last_received_at_ms, latest_snapshot_json, revoked_at_ms
+             FROM nodes ORDER BY node_id ASC",
+        )
+        .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, Option<i64>>(5)?,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, Option<i64>>(7)?,
+            ))
+        })
+        .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+
+    let mut nodes = Vec::new();
+    for row in rows {
+        let (node_id, alias, reg_ms, epoch, seq, recv_ms, snap_json, rev_ms) =
+            row.map_err(|e| HubStoreError::Internal(e.to_string()))?;
+        let recv_u64 = recv_ms.map(|v| v.max(0) as u64);
+        let (presence, age_seconds) = compute_presence(
+            recv_u64,
+            now_ms,
+            bounds.stale_after_secs,
+            bounds.offline_after_secs,
+        );
+        let latest_snapshot = snap_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<MeshNodeSnapshotUpload>(s).ok());
+        nodes.push(MeshNodeView {
+            node_id,
+            display_alias: alias,
+            presence,
+            revoked: rev_ms.is_some(),
+            registered_at_unix_ms: reg_ms.max(0) as u64,
+            current_session_epoch: epoch.max(0) as u64,
+            last_sequence: seq.max(0) as u64,
+            received_at_unix_ms: recv_u64,
+            age_seconds,
+            latest_snapshot,
+        });
+    }
+
+    let one_hour_ago = now_ms.saturating_sub(3_600_000) as i64;
+    let hourly_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM remote_commands
+             WHERE kind_json LIKE '%\"coordination-hint\"%' AND issued_at_ms >= ?1",
+            params![one_hour_ago],
+            |r| r.get(0),
+        )
+        .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+
+    let mut last_switch = BTreeMap::new();
+    {
+        let mut s = conn
+            .prepare(
+                "SELECT node_id, MAX(issued_at_ms) FROM remote_commands
+                 WHERE kind_json LIKE '%\"coordination-hint\"%'
+                 GROUP BY node_id",
+            )
+            .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+        let mapped = s
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+            .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+        for item in mapped {
+            let (nid, ts) = item.map_err(|e| HubStoreError::Internal(e.to_string()))?;
+            last_switch.insert(nid, ts.max(0) as u64);
+        }
+    }
+
+    let mut inflight = BTreeSet::new();
+    let mut inflight_hints = BTreeMap::new();
+    {
+        let mut s = conn
+            .prepare(
+                "SELECT node_id, kind_json FROM remote_commands
+                 WHERE status = 'PENDING' AND expires_at_ms > ?1
+                 ORDER BY issued_at_ms ASC",
+            )
+            .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+        let mapped = s
+            .query_map(params![now_ms as i64], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+        for item in mapped {
+            let (nid, kind_json) = item.map_err(|e| HubStoreError::Internal(e.to_string()))?;
+            if let Ok(MeshRemoteCommandKind::CoordinationHint {
+                admit_preferred, ..
+            }) = serde_json::from_str::<MeshRemoteCommandKind>(&kind_json)
+            {
+                inflight_hints.insert(nid.clone(), admit_preferred);
+            }
+            inflight.insert(nid);
+        }
+    }
+
+    Ok((
+        nodes,
+        last_switch,
+        inflight,
+        inflight_hints,
+        hourly_count.max(0) as u32,
+    ))
+}
+
+fn query_recent_coordination_decisions(
+    conn: &Connection,
+    limit: usize,
+) -> Result<Vec<CoordinationDecisionRecord>, HubStoreError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT decision_id, evaluated_at_ms, actor_token_id, dry_run, target_warm,
+                    eligible_nodes, admitted_idle, busy_runners, planned_count,
+                    emitted_count, rate_limited, summary_reason
+             FROM coordination_decisions
+             ORDER BY evaluated_at_ms DESC
+             LIMIT ?1",
+        )
+        .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+    let rows = stmt
+        .query_map(params![limit as i64], |r| {
+            Ok(CoordinationDecisionRecord {
+                decision_id: r.get(0)?,
+                evaluated_at_unix_ms: r.get::<_, i64>(1)?.max(0) as u64,
+                actor_token_id: r.get(2)?,
+                dry_run: r.get::<_, i64>(3)? != 0,
+                target_warm_admitted_runners: r.get::<_, i64>(4)?.max(0) as u32,
+                eligible_nodes: r.get::<_, i64>(5)?.max(0) as usize,
+                admitted_idle_runners: r.get::<_, i64>(6)?.max(0) as usize,
+                busy_runners: r.get::<_, i64>(7)?.max(0) as usize,
+                planned_count: r.get::<_, i64>(8)?.max(0) as usize,
+                emitted_count: r.get::<_, i64>(9)?.max(0) as usize,
+                rate_limited: r.get::<_, i64>(10)? != 0,
+                summary_reason: r.get(11)?,
+            })
+        })
+        .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.map_err(|e| HubStoreError::Internal(e.to_string()))?);
+    }
+    Ok(out)
 }
 
 fn expire_overdue_commands(
@@ -2128,11 +2584,58 @@ fn migrate(conn: &mut Connection) -> Result<(), HubStoreError> {
         .map_err(|e| HubStoreError::Internal(format!("sqlite migration v2 failed: {e}")))?;
         tx.execute(
             "INSERT OR IGNORE INTO schema_migrations (version, applied_at_ms) VALUES (?1, ?2)",
-            params![HUB_DB_SCHEMA_VERSION as i64, now_unix_ms() as i64],
+            params![2_i64, now_unix_ms() as i64],
         )
         .map_err(|e| HubStoreError::Internal(format!("record migration v2 failed: {e}")))?;
         tx.commit().map_err(|e| {
             HubStoreError::Internal(format!("sqlite migration v2 commit failed: {e}"))
+        })?;
+    }
+
+    if current_ver < 3 {
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| {
+                HubStoreError::Internal(format!("sqlite migration v3 begin failed: {e}"))
+            })?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS coordination_policy (
+                 id INTEGER PRIMARY KEY CHECK (id = 1),
+                 policy_json TEXT NOT NULL,
+                 updated_at_ms INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS coordination_decisions (
+                 decision_id TEXT PRIMARY KEY,
+                 evaluated_at_ms INTEGER NOT NULL,
+                 actor_token_id TEXT NOT NULL,
+                 dry_run INTEGER NOT NULL,
+                 target_warm INTEGER NOT NULL,
+                 eligible_nodes INTEGER NOT NULL,
+                 admitted_idle INTEGER NOT NULL,
+                 busy_runners INTEGER NOT NULL,
+                 planned_count INTEGER NOT NULL,
+                 emitted_count INTEGER NOT NULL,
+                 rate_limited INTEGER NOT NULL,
+                 summary_reason TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_coord_decisions_time
+                 ON coordination_decisions (evaluated_at_ms DESC);",
+        )
+        .map_err(|e| HubStoreError::Internal(format!("sqlite migration v3 failed: {e}")))?;
+        let default_json = serde_json::to_string(&CoordinationPolicy::default())
+            .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+        tx.execute(
+            "INSERT OR IGNORE INTO coordination_policy (id, policy_json, updated_at_ms) VALUES (1, ?1, ?2)",
+            params![default_json, now_unix_ms() as i64],
+        )
+        .map_err(|e| HubStoreError::Internal(format!("seed coordination_policy failed: {e}")))?;
+        tx.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at_ms) VALUES (?1, ?2)",
+            params![HUB_DB_SCHEMA_VERSION as i64, now_unix_ms() as i64],
+        )
+        .map_err(|e| HubStoreError::Internal(format!("record migration v3 failed: {e}")))?;
+        tx.commit().map_err(|e| {
+            HubStoreError::Internal(format!("sqlite migration v3 commit failed: {e}"))
         })?;
     } else {
         conn.execute(

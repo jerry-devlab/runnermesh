@@ -79,6 +79,18 @@ pub enum MeshCliSubcommand {
     RemoteControl {
         enabled: bool,
     },
+    CoordinationToggle {
+        enabled: bool,
+    },
+    CoordinationStatus {
+        limit: usize,
+    },
+    CoordinationEvaluate {
+        dry_run: bool,
+    },
+    CoordinationSetPolicy {
+        policy: runnermesh_protocol::CoordinationPolicy,
+    },
     SendCommand {
         node_id: String,
         kind: runnermesh_protocol::MeshRemoteCommandKind,
@@ -190,6 +202,12 @@ fn parse_mesh_cli(arguments: &[String]) -> Result<CliCommand, CliError> {
     let mut ttl_secs: u64 = runnermesh_protocol::DEFAULT_COMMAND_TTL_SECS;
     let mut expected_policy_revision: Option<u64> = None;
     let mut idempotency_key: Option<String> = None;
+    let mut coord_enabled: Option<bool> = None;
+    let mut coord_target_warm: Option<u32> = None;
+    let mut coord_cooldown: Option<u64> = None;
+    let mut coord_lease_ttl: Option<u64> = None;
+    let mut coord_max_per_hour: Option<u32> = None;
+    let mut coord_max_cpu: Option<u8> = None;
     let mut positional: Vec<&str> = Vec::new();
 
     let mut i = 1;
@@ -271,6 +289,65 @@ fn parse_mesh_cli(arguments: &[String]) -> Result<CliCommand, CliError> {
                 idempotency_key = Some(arguments.get(i + 1).ok_or(CliError::Usage)?.clone());
                 i += 2;
             }
+            "--enabled" => {
+                let raw = arguments.get(i + 1).ok_or(CliError::Usage)?;
+                coord_enabled = Some(match raw.as_str() {
+                    "true" | "on" => true,
+                    "false" | "off" => false,
+                    _ => return Err(CliError::Usage),
+                });
+                i += 2;
+            }
+            "--target" => {
+                coord_target_warm = Some(
+                    arguments
+                        .get(i + 1)
+                        .ok_or(CliError::Usage)?
+                        .parse::<u32>()
+                        .map_err(|_| CliError::Usage)?,
+                );
+                i += 2;
+            }
+            "--cooldown" => {
+                coord_cooldown = Some(
+                    arguments
+                        .get(i + 1)
+                        .ok_or(CliError::Usage)?
+                        .parse::<u64>()
+                        .map_err(|_| CliError::Usage)?,
+                );
+                i += 2;
+            }
+            "--lease-ttl" => {
+                coord_lease_ttl = Some(
+                    arguments
+                        .get(i + 1)
+                        .ok_or(CliError::Usage)?
+                        .parse::<u64>()
+                        .map_err(|_| CliError::Usage)?,
+                );
+                i += 2;
+            }
+            "--max-per-hour" => {
+                coord_max_per_hour = Some(
+                    arguments
+                        .get(i + 1)
+                        .ok_or(CliError::Usage)?
+                        .parse::<u32>()
+                        .map_err(|_| CliError::Usage)?,
+                );
+                i += 2;
+            }
+            "--max-cpu" => {
+                coord_max_cpu = Some(
+                    arguments
+                        .get(i + 1)
+                        .ok_or(CliError::Usage)?
+                        .parse::<u8>()
+                        .map_err(|_| CliError::Usage)?,
+                );
+                i += 2;
+            }
             // Reject any plaintext secret flags so raw tokens never appear in process argv or shell history.
             "--token" | "--bootstrap-token" | "--viewer-token" | "--manager-token" | "--secret" => {
                 return Err(CliError::Usage);
@@ -321,6 +398,33 @@ fn parse_mesh_cli(arguments: &[String]) -> Result<CliCommand, CliError> {
         ["disable"] => MeshCliSubcommand::Disable,
         ["remote-control", "enable"] => MeshCliSubcommand::RemoteControl { enabled: true },
         ["remote-control", "disable"] => MeshCliSubcommand::RemoteControl { enabled: false },
+        ["coordination", "enable"] => MeshCliSubcommand::CoordinationToggle { enabled: true },
+        ["coordination", "disable"] => MeshCliSubcommand::CoordinationToggle { enabled: false },
+        ["coordination", "status"] => MeshCliSubcommand::CoordinationStatus { limit },
+        ["coordination", "dry-run"] => MeshCliSubcommand::CoordinationEvaluate { dry_run: true },
+        ["coordination", "evaluate"] => MeshCliSubcommand::CoordinationEvaluate { dry_run: false },
+        ["coordination", "set-policy"] => {
+            let mut policy = runnermesh_protocol::CoordinationPolicy::default();
+            if let Some(v) = coord_enabled {
+                policy.enabled = v;
+            }
+            if let Some(v) = coord_target_warm {
+                policy.target_warm_admitted_runners = v;
+            }
+            if let Some(v) = coord_cooldown {
+                policy.min_switch_cooldown_secs = v;
+            }
+            if let Some(v) = coord_lease_ttl {
+                policy.lease_ttl_secs = v;
+            }
+            if let Some(v) = coord_max_per_hour {
+                policy.max_commands_per_hour = v;
+            }
+            if let Some(v) = coord_max_cpu {
+                policy.max_host_cpu_percent = v;
+            }
+            MeshCliSubcommand::CoordinationSetPolicy { policy }
+        }
         ["commands", id] => MeshCliSubcommand::ListCommands {
             node_id: (*id).to_owned(),
             limit,
@@ -966,6 +1070,28 @@ fn execute_mesh_cli(
                 updated.mesh_config.node_id.as_deref().unwrap_or("-")
             ));
         }
+        MeshCliSubcommand::CoordinationToggle { enabled } => {
+            let snap = request_snapshot(transport, AgentCommand::GetSnapshot)?;
+            let mut next = snap.mesh_config.clone();
+            next.coordination_enabled = enabled;
+            let updated =
+                request_snapshot(transport, AgentCommand::SetMeshConfig { config: next })?;
+            if json {
+                return render_json(&updated.mesh_status);
+            }
+            let note = if enabled {
+                "Local node v0.5 dynamic capacity coordination ENABLED (local HardSafety, Zen, manual mode, and Auto protection still prevail)."
+            } else {
+                "Local node v0.5 dynamic capacity coordination DISABLED (Hub coordination hints will be rejected locally)."
+            };
+            return Ok(format!(
+                "mesh_coordination_enabled={} remote_control_enabled={} mesh_enabled={} node_id={}\n{note}",
+                updated.mesh_config.coordination_enabled,
+                updated.mesh_config.remote_control_enabled,
+                updated.mesh_config.enabled,
+                updated.mesh_config.node_id.as_deref().unwrap_or("-")
+            ));
+        }
         MeshCliSubcommand::Enable | MeshCliSubcommand::Disable => {
             let enable = matches!(subcommand, MeshCliSubcommand::Enable);
             let snap = request_snapshot(transport, AgentCommand::GetSnapshot)?;
@@ -1136,6 +1262,65 @@ fn execute_mesh_cli(
                 Ok(lines.join("\n"))
             }
         }
+        MeshCliSubcommand::CoordinationStatus { limit } => {
+            let lease = resolve_mesh_cli_viewer_token(credential_key)
+                .or_else(|_| resolve_mesh_cli_manager_token(credential_key))?;
+            let status = client
+                .get_coordination_status(&lease, limit)
+                .map_err(CliError::Mesh)?;
+            if json {
+                render_json(&status)
+            } else {
+                Ok(format!(
+                    "coordination enabled={} target_warm={} eligible_nodes={} admitted_idle={} busy={} warm_gap={} planned={} reason={}",
+                    status.policy.enabled,
+                    status.policy.target_warm_admitted_runners,
+                    status.evaluation.eligible_nodes,
+                    status.evaluation.admitted_idle_runners,
+                    status.evaluation.busy_runners,
+                    status.evaluation.warm_gap,
+                    status.evaluation.planned_actions.len(),
+                    status.evaluation.summary_reason
+                ))
+            }
+        }
+        MeshCliSubcommand::CoordinationEvaluate { dry_run } => {
+            let lease = resolve_mesh_cli_manager_token(credential_key)?;
+            let resp = client
+                .evaluate_coordination(&lease, dry_run)
+                .map_err(CliError::Mesh)?;
+            if json {
+                render_json(&resp)
+            } else {
+                Ok(format!(
+                    "coordination dry_run={} warm_gap={} planned={} emitted={} reason={}",
+                    resp.evaluation.dry_run,
+                    resp.evaluation.warm_gap,
+                    resp.evaluation.planned_actions.len(),
+                    resp.emitted_command_ids.len(),
+                    resp.evaluation.summary_reason
+                ))
+            }
+        }
+        MeshCliSubcommand::CoordinationSetPolicy { policy } => {
+            let lease = resolve_mesh_cli_manager_token(credential_key)?;
+            let saved = client
+                .update_coordination_policy(&lease, &policy)
+                .map_err(CliError::Mesh)?;
+            if json {
+                render_json(&saved)
+            } else {
+                Ok(format!(
+                    "coordination_policy_saved enabled={} target_warm={} cooldown={}s lease_ttl={}s max_per_hour={} max_cpu={}%",
+                    saved.enabled,
+                    saved.target_warm_admitted_runners,
+                    saved.min_switch_cooldown_secs,
+                    saved.lease_ttl_secs,
+                    saved.max_commands_per_hour,
+                    saved.max_host_cpu_percent
+                ))
+            }
+        }
         MeshCliSubcommand::SendCommand {
             node_id,
             kind,
@@ -1200,6 +1385,7 @@ fn execute_mesh_cli(
         | MeshCliSubcommand::Enable
         | MeshCliSubcommand::Disable
         | MeshCliSubcommand::RemoteControl { .. }
+        | MeshCliSubcommand::CoordinationToggle { .. }
         | MeshCliSubcommand::DeleteCredential => unreachable!(),
     }
 }
@@ -2141,5 +2327,93 @@ mod tests {
             "rmm_0123456789abcdef0123456789abcdef0123456789abcdef",
         ]))
         .is_err());
+    }
+
+    #[test]
+    fn parser_supports_v05_mesh_coordination_commands() {
+        assert_eq!(
+            parse_cli(&arguments(["mesh", "coordination", "enable"])).unwrap(),
+            CliCommand::Mesh {
+                subcommand: super::MeshCliSubcommand::CoordinationToggle { enabled: true },
+                hub_url: None,
+                credential_key: None,
+                allow_insecure_loopback: false,
+                json: false,
+            }
+        );
+        assert_eq!(
+            parse_cli(&arguments(["mesh", "coordination", "disable"])).unwrap(),
+            CliCommand::Mesh {
+                subcommand: super::MeshCliSubcommand::CoordinationToggle { enabled: false },
+                hub_url: None,
+                credential_key: None,
+                allow_insecure_loopback: false,
+                json: false,
+            }
+        );
+        assert_eq!(
+            parse_cli(&arguments([
+                "mesh",
+                "coordination",
+                "status",
+                "--limit",
+                "15"
+            ]))
+            .unwrap(),
+            CliCommand::Mesh {
+                subcommand: super::MeshCliSubcommand::CoordinationStatus { limit: 15 },
+                hub_url: None,
+                credential_key: None,
+                allow_insecure_loopback: false,
+                json: false,
+            }
+        );
+        assert_eq!(
+            parse_cli(&arguments(["mesh", "coordination", "dry-run"])).unwrap(),
+            CliCommand::Mesh {
+                subcommand: super::MeshCliSubcommand::CoordinationEvaluate { dry_run: true },
+                hub_url: None,
+                credential_key: None,
+                allow_insecure_loopback: false,
+                json: false,
+            }
+        );
+        assert_eq!(
+            parse_cli(&arguments([
+                "mesh",
+                "coordination",
+                "set-policy",
+                "--enabled",
+                "true",
+                "--target",
+                "2",
+                "--cooldown",
+                "120",
+                "--lease-ttl",
+                "300",
+                "--max-per-hour",
+                "8",
+                "--max-cpu",
+                "80",
+            ]))
+            .unwrap(),
+            CliCommand::Mesh {
+                subcommand: super::MeshCliSubcommand::CoordinationSetPolicy {
+                    policy: runnermesh_protocol::CoordinationPolicy {
+                        enabled: true,
+                        target_warm_admitted_runners: 2,
+                        min_switch_cooldown_secs: 120,
+                        lease_ttl_secs: 300,
+                        max_commands_per_hour: 8,
+                        max_host_cpu_percent: 80,
+                        ..runnermesh_protocol::CoordinationPolicy::default()
+                    },
+                },
+                hub_url: None,
+                credential_key: None,
+                allow_insecure_loopback: false,
+                json: false,
+            }
+        );
     }
 }

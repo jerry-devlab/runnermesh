@@ -16,9 +16,11 @@ use runnermesh::{
     clear_viewer_config_file, default_viewer_config_path, load_viewer_config_file,
     looks_like_secret_token, prepare_node_identity,
     runnermesh_protocol::{
-        looks_like_secret, CreateRemoteCommandRequest, HubHealthResponse, MeshNodeHistoryResponse,
-        MeshNodeView, MeshNodesListResponse, MeshRemoteCommandKind, MeshRemoteCommandRecord,
-        NodeCommandsListResponse, DEFAULT_COMMAND_TTL_SECS, MESH_PROTOCOL_SCHEMA_VERSION,
+        looks_like_secret, CoordinationPolicy, CoordinationStatusResponse,
+        CreateRemoteCommandRequest, EvaluateCoordinationResponse, HubHealthResponse,
+        MeshNodeHistoryResponse, MeshNodeView, MeshNodesListResponse, MeshRemoteCommandKind,
+        MeshRemoteCommandRecord, NodeCommandsListResponse, DEFAULT_COMMAND_TTL_SECS,
+        MESH_PROTOCOL_SCHEMA_VERSION,
     },
     save_viewer_config_file, validate_owned_mesh_credential_key, AgentCommand, AgentResponse,
     MeshHttpClient, MeshViewerConfig, NodeEnrollmentReceipt, PreparedNodeIdentity,
@@ -546,6 +548,64 @@ pub async fn mesh_send_remote_command(
         let lease = resolve_manager_lease(&manager_credential_key)?;
         client
             .create_remote_command(&lease, &node_id, &req)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn mesh_coordination_status(
+    hub_url: String,
+    credential_key: String,
+    allow_insecure_loopback: bool,
+    limit: Option<usize>,
+) -> Result<CoordinationStatusResponse, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let client =
+            MeshHttpClient::new(&hub_url, allow_insecure_loopback).map_err(|e| e.to_string())?;
+        let lease = resolve_viewer_lease(&credential_key)?;
+        client
+            .get_coordination_status(&lease, limit.unwrap_or(20))
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn mesh_update_coordination_policy(
+    hub_url: String,
+    manager_credential_key: String,
+    allow_insecure_loopback: bool,
+    policy: CoordinationPolicy,
+) -> Result<CoordinationPolicy, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        policy.validate().map_err(|e| e.to_owned())?;
+        let client =
+            MeshHttpClient::new(&hub_url, allow_insecure_loopback).map_err(|e| e.to_string())?;
+        let lease = resolve_manager_lease(&manager_credential_key)?;
+        client
+            .update_coordination_policy(&lease, &policy)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn mesh_evaluate_coordination(
+    hub_url: String,
+    manager_credential_key: String,
+    allow_insecure_loopback: bool,
+    dry_run: bool,
+) -> Result<EvaluateCoordinationResponse, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let client =
+            MeshHttpClient::new(&hub_url, allow_insecure_loopback).map_err(|e| e.to_string())?;
+        let lease = resolve_manager_lease(&manager_credential_key)?;
+        client
+            .evaluate_coordination(&lease, dry_run)
             .map_err(|e| e.to_string())
     })
     .await

@@ -562,6 +562,7 @@ where
         heartbeat_interval_secs: heartbeat_secs,
         allow_insecure_loopback: req.allow_insecure_loopback,
         remote_control_enabled: false,
+        ..MeshConnectorConfig::default()
     };
 
     if let Err(reason) = persist_config(mesh_cfg) {

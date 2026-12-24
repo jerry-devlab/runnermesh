@@ -16,13 +16,15 @@ use axum::{
     extract::{DefaultBodyLimit, Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, post, put},
     Json, Router,
 };
 use runnermesh_protocol::{
-    CommandReceiptRequest, CreateRemoteCommandRequest, HubHealthResponse, HubVersionResponse,
-    MeshNodeSnapshotUpload, NodeRegisterRequest, MAX_COMMANDS_HISTORY_LIMIT, MAX_HISTORY_LIMIT,
-    MAX_NODES_PAGE_LIMIT, MAX_SNAPSHOT_PAYLOAD_BYTES, MESH_PROTOCOL_SCHEMA_VERSION,
+    CommandReceiptRequest, CreateRemoteCommandRequest, EvaluateCoordinationRequest,
+    HubHealthResponse, HubVersionResponse, MeshNodeSnapshotUpload, NodeRegisterRequest,
+    UpdateCoordinationPolicyRequest, MAX_COMMANDS_HISTORY_LIMIT, MAX_COORDINATION_DECISIONS_LIMIT,
+    MAX_HISTORY_LIMIT, MAX_NODES_PAGE_LIMIT, MAX_SNAPSHOT_PAYLOAD_BYTES,
+    MESH_PROTOCOL_SCHEMA_VERSION,
 };
 use serde::{Deserialize, Serialize};
 
@@ -179,6 +181,12 @@ pub fn build_router(state: Arc<HubAppState>) -> Router {
             get(get_pending_commands),
         )
         .route("/api/v1/nodes/{id}/receipts", post(post_command_receipt))
+        .route("/api/v1/coordination/status", get(get_coordination_status))
+        .route("/api/v1/coordination/policy", put(put_coordination_policy))
+        .route(
+            "/api/v1/coordination/evaluate",
+            post(post_evaluate_coordination),
+        )
         .layer(DefaultBodyLimit::max(MAX_SNAPSHOT_PAYLOAD_BYTES))
         .with_state(state)
 }
@@ -470,6 +478,65 @@ async fn post_command_receipt(
     Ok(Json(rec))
 }
 
+#[derive(Deserialize)]
+struct CoordinationStatusQuery {
+    limit: Option<usize>,
+}
+
+/// Returns current v0.5 coordination policy, live dry-run evaluation, and recent redacted decisions.
+async fn get_coordination_status(
+    State(state): State<Arc<HubAppState>>,
+    headers: HeaderMap,
+    Query(raw_q): Query<HashMap<String, String>>,
+    Query(q): Query<CoordinationStatusQuery>,
+) -> Result<Json<runnermesh_protocol::CoordinationStatusResponse>, ApiError> {
+    reject_query_secrets(&raw_q)?;
+    let token = extract_bearer(&headers)?;
+    let now = (state.clock)();
+    let principal = authenticate_with_rate_limit(&state, token, now)?;
+    let limit = q.limit.unwrap_or(20).min(MAX_COORDINATION_DECISIONS_LIMIT);
+    let resp = state
+        .store
+        .get_coordination_status(&principal, limit, now)?;
+    Ok(Json(resp))
+}
+
+/// Updates persisted fleet-wide v0.5 coordination policy (`manager-control` scope ONLY).
+async fn put_coordination_policy(
+    State(state): State<Arc<HubAppState>>,
+    headers: HeaderMap,
+    Query(raw_q): Query<HashMap<String, String>>,
+    Json(req): Json<UpdateCoordinationPolicyRequest>,
+) -> Result<Json<runnermesh_protocol::CoordinationPolicy>, ApiError> {
+    reject_query_secrets(&raw_q)?;
+    let token = extract_bearer(&headers)?;
+    let now = (state.clock)();
+    let principal = authenticate_with_rate_limit(&state, token, now)?;
+    req.validate().map_err(HubStoreError::BadRequest)?;
+    let saved = state
+        .store
+        .update_coordination_policy(&principal, &req.policy, now)?;
+    Ok(Json(saved))
+}
+
+/// Evaluates v0.5 coordination (`dry_run: true` simulates without writes; `dry_run: false` reconciles if enabled).
+async fn post_evaluate_coordination(
+    State(state): State<Arc<HubAppState>>,
+    headers: HeaderMap,
+    Query(raw_q): Query<HashMap<String, String>>,
+    Json(req): Json<EvaluateCoordinationRequest>,
+) -> Result<Json<runnermesh_protocol::EvaluateCoordinationResponse>, ApiError> {
+    reject_query_secrets(&raw_q)?;
+    let token = extract_bearer(&headers)?;
+    let now = (state.clock)();
+    let principal = authenticate_with_rate_limit(&state, token, now)?;
+    req.validate().map_err(HubStoreError::BadRequest)?;
+    let resp = state
+        .store
+        .evaluate_coordination(&principal, req.dry_run, now)?;
+    Ok(Json(resp))
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -565,6 +632,7 @@ mod tests {
                 memory_working_set_mib: Some(64),
                 reason_code: None,
             }],
+            supply_profile: None,
         }
     }
 

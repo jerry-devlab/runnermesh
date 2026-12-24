@@ -404,6 +404,16 @@ async fn run_serve(args: &[String]) -> Result<(), String> {
         }
     });
 
+    let coord_store = Arc::clone(&store);
+    let coord_task = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(15));
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            let _ = coord_store.reconcile_coordination_tick(now_unix_ms());
+        }
+    });
+
     let state = HubAppState::new(Arc::clone(&store));
     let router = build_router(state);
 
@@ -422,6 +432,8 @@ async fn run_serve(args: &[String]) -> Result<(), String> {
         .await
         .map_err(|e| format!("hub server error: {e}"));
 
+    coord_task.abort();
+    let _ = coord_task.await;
     sweep_task.abort();
     let _ = sweep_task.await;
     let _ = store.checkpoint_wal();

@@ -359,6 +359,15 @@ pub fn build_mesh_snapshot_upload(
         })
         .collect();
 
+    let supply_profile = Some(runnermesh_protocol::MeshNodeSupplyProfile {
+        coordination_enabled: snapshot.mesh_config.coordination_enabled,
+        max_admitted_runners: snapshot.mesh_config.max_admitted_runners,
+        battery_contribution_allowed: snapshot.mesh_config.battery_contribution_allowed,
+        priority_weight: snapshot.mesh_config.priority_weight,
+        capability_tags: snapshot.mesh_config.capability_tags.clone(),
+        active_coordination_lease: snapshot.mesh_status.active_coordination_lease.clone(),
+    });
+
     MeshNodeSnapshotUpload {
         schema_version: MESH_PROTOCOL_SCHEMA_VERSION,
         node_id: node_id.to_owned(),
@@ -378,6 +387,7 @@ pub fn build_mesh_snapshot_upload(
         policy,
         resource_capabilities,
         runners,
+        supply_profile,
     }
 }
 

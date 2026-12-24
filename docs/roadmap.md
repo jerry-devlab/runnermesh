@@ -98,12 +98,14 @@ See [v0.4-B Protocol & Safety Contract](mesh-v0.4b.md). **Status: Implemented, C
 - [x] `0.4.0-rc.4` GA hardening: bounded transient IPC connect retry & 5s CLI timeout, opt-in `--allow-observe-only-external-services` graceful upgrade exit (preserving strict default fail-closed semantics), read-only Win32/Linux host CPU/memory telemetry in `NodeSnapshot`/`MeshHostSummary`, and Desktop viewer/manager role badge.
 - [ ] Multi-device fleet enrollment and formal `v0.4.0` public Release (pending Owner authorization).
 
-## v0.5 — Dynamic capacity coordination (future design)
+## v0.5 — Dynamic capacity coordination (`0.5.0-rc.1` source candidate on `main`)
 
-- [ ] Versioned supply/capability declarations, eligible capacity, bounded budgets and policy-driven preferences based on actual v0.4 use.
-- [ ] Pure multi-node simulation, stale/partition and lease expiry, pressure and anti-flap controls before any authorized real coordination.
-- [ ] Demand/capability hints without hijacking GitHub routing; active-job preservation; node-level and global safety invariants.
-- [ ] Separate qualification, no task migration or D1 scope expansion without explicit decision.
+See [ADR 0009](adr/0009-v05-dynamic-capacity-coordination.md) and [v0.5 Coordination Protocol](mesh-v0.5.md). **Status: Implemented & CI/simulation/loopback-verified (`0.5.0-rc.1`); live multi-node coordination pilot remains UNPROVEN pending multi-device enrollment and separate Owner authorization.**
+
+- [x] Versioned `MeshNodeSupplyProfile` declarations (opt-in `coordination_enabled = false` default, per-node runner budget, battery contribution opt-in, priority weight, bounded capability tags, and local monotonic lease readback) backwards-compatible with v0.4 nodes.
+- [x] Pure deterministic `hub/src/coordinator.rs` evaluator with strict Hub-clock freshness exclusion (`STALE`/`OFFLINE`/`UNKNOWN`/revoked/Zen/manual/CPU-cap/battery/tags), active-worker preservation, per-node switch cooldown, global hourly command cap, and deterministic priority ranking.
+- [x] Transactional SQLite `v2 -> v3` migration (`coordination_policy` + bounded `coordination_decisions` audit log), Hub REST API (`GET /status`, `PUT /policy`, `POST /evaluate` dry-run/live), bounded background reconciliation tick (no-op when disabled), `CoordinationHint` TTL lease with strict local `HardSafety > Zen > manual > Auto` precedence, plus Desktop Mesh coordination controls & `runnermesh mesh coordination` CLI.
+- [ ] Live multi-node coordination pilot across multiple real workstations (requires separate Owner authorization).
 
 ## v0.6 — Machine qualification
 

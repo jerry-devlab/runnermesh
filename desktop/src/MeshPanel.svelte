@@ -1,7 +1,9 @@
 <script lang="ts">
   import { onMount } from 'svelte'
   import {
+    meshCoordinationStatus,
     meshDisconnectViewer,
+    meshEvaluateCoordination,
     meshHealth,
     meshNodeCommands,
     meshNodeDetail,
@@ -13,11 +15,13 @@
     meshPromptRegisterNode,
     meshSendRemoteCommand,
     meshTestConnection,
+    meshUpdateCoordinationPolicy,
     meshViewerConfig,
     saveMeshViewerConfig,
   } from './bridge'
   import type {
     Action,
+    CoordinationStatusResponse,
     HubHealthResponse,
     MeshConnectorConfig,
     MeshHistoryPoint,
@@ -88,6 +92,11 @@
   let remoteNotice = $state('')
   let remoteError = $state('')
   let detailError = $state('')
+  let coordStatus = $state<CoordinationStatusResponse | null>(null)
+  let coordBusy = $state(false)
+  let coordNotice = $state('')
+  let coordError = $state('')
+  let coordTargetWarm = $state(1)
 
   // Separate local Agent outbound publish configuration & guided enrollment state (opt-in, default disabled).
   let publishDraft = $state<MeshConnectorConfig | null>(null)
@@ -302,6 +311,19 @@
       0,
     )
     fleet = data
+    void meshCoordinationStatus(
+      viewerCfg.hub_url.trim(),
+      viewerCfg.credential_key.trim(),
+      viewerCfg.allow_insecure_loopback,
+      10,
+    )
+      .then((cs) => {
+        coordStatus = cs
+        coordTargetWarm = cs.policy.target_warm_admitted_runners
+      })
+      .catch(() => {
+        coordStatus = null
+      })
     const nextId = data.nodes.some((n) => n.node_id === selectedNodeId)
       ? selectedNodeId
       : data.nodes[0]?.node_id ?? ''
@@ -388,6 +410,70 @@
       remoteError = classifyMeshError(e instanceof Error ? e.message : String(e), locale).message
     } finally {
       remoteBusy = false
+    }
+  }
+
+  async function runCoordinationDryRun() {
+    const mgrKey = viewerCfg.manager_credential_key?.trim()
+    if (!mgrKey) {
+      coordError = isEn
+        ? 'Import a Manager token (rmm_) above to run coordination dry-run or policy updates.'
+        : '请先在上方导入管理令牌（rmm_）后再执行容量协调演练或策略变更。'
+      return
+    }
+    coordError = ''
+    coordNotice = ''
+    coordBusy = true
+    try {
+      const resp = await meshEvaluateCoordination(
+        viewerCfg.hub_url.trim(),
+        mgrKey,
+        viewerCfg.allow_insecure_loopback,
+        true,
+      )
+      coordNotice = isEn
+        ? `Dry-run (${resp.evaluation.summary_reason}): eligible=${resp.evaluation.eligible_nodes}, warm_gap=${resp.evaluation.warm_gap}, planned=${resp.evaluation.planned_actions.length} (0 commands emitted).`
+        : `演练结果（${resp.evaluation.summary_reason}）：可参与节点=${resp.evaluation.eligible_nodes}，缺口=${resp.evaluation.warm_gap}，计划动作=${resp.evaluation.planned_actions.length}（零实际下发）。`
+      if (coordStatus) {
+        coordStatus = { ...coordStatus, evaluation: resp.evaluation }
+      }
+    } catch (e) {
+      coordError = classifyMeshError(e instanceof Error ? e.message : String(e), locale).message
+    } finally {
+      coordBusy = false
+    }
+  }
+
+  async function saveCoordinationPolicy(enabled: boolean) {
+    const mgrKey = viewerCfg.manager_credential_key?.trim()
+    if (!mgrKey || !coordStatus) return
+    coordError = ''
+    coordNotice = ''
+    coordBusy = true
+    try {
+      const saved = await meshUpdateCoordinationPolicy(
+        viewerCfg.hub_url.trim(),
+        mgrKey,
+        viewerCfg.allow_insecure_loopback,
+        {
+          ...coordStatus.policy,
+          enabled,
+          target_warm_admitted_runners: Math.max(0, Math.min(64, coordTargetWarm)),
+        },
+      )
+      coordNotice = isEn
+        ? `Saved coordination policy (enabled=${saved.enabled}, target_warm=${saved.target_warm_admitted_runners}).`
+        : `已保存容量协调策略（启用=${saved.enabled ? '是' : '否'}，目标热备数=${saved.target_warm_admitted_runners}）。`
+      coordStatus = await meshCoordinationStatus(
+        viewerCfg.hub_url.trim(),
+        viewerCfg.credential_key.trim(),
+        viewerCfg.allow_insecure_loopback,
+        10,
+      )
+    } catch (e) {
+      coordError = classifyMeshError(e instanceof Error ? e.message : String(e), locale).message
+    } finally {
+      coordBusy = false
     }
   }
 
@@ -810,6 +896,68 @@
   </section>
 </div>
 
+<section class="card policy-section" aria-label={isEn ? 'Fleet Capacity Coordination (v0.5)' : '车队动态容量协调（v0.5）'}>
+  <header class="card-head">
+    <h2>
+      {isEn ? 'Dynamic Capacity Coordination (v0.5)' : '动态容量协调（v0.5）'}
+      {#if coordStatus}
+        <span class="status" data-state={coordStatus.policy.enabled ? 'ONLINE' : 'UNKNOWN'}>
+          {coordStatus.policy.enabled ? (isEn ? 'ACTIVE' : '已启用') : (isEn ? 'DISABLED (DEFAULT)' : '未启用（默认）')}
+        </span>
+      {/if}
+    </h2>
+    <div class="actions">
+      <button disabled={coordBusy || !viewerCfg.manager_credential_key?.trim() || !coordStatus} onclick={runCoordinationDryRun}>
+        {isEn ? 'Dry-Run Evaluate' : '只读演练评估'}
+      </button>
+      {#if coordStatus}
+        <button
+          class="primary"
+          disabled={coordBusy || !viewerCfg.manager_credential_key?.trim()}
+          onclick={() => saveCoordinationPolicy(!coordStatus?.policy.enabled)}
+        >
+          {coordStatus.policy.enabled ? (isEn ? 'Disable Coordination' : '关闭协调') : (isEn ? 'Enable Coordination' : '启用协调')}
+        </button>
+      {/if}
+    </div>
+  </header>
+  <div class="detail settings">
+    {#if coordStatus}
+      <div class="summary">
+        <span>{isEn ? 'Target Warm' : '目标热备'}: <strong>{coordStatus.policy.target_warm_admitted_runners}</strong></span>
+        <span>{isEn ? 'Eligible Nodes' : '可协调节点'}: <strong>{coordStatus.evaluation.eligible_nodes}</strong></span>
+        <span>{isEn ? 'Admitted Idle' : '已准入空闲'}: <strong>{coordStatus.evaluation.admitted_idle_runners}</strong></span>
+        <span>{isEn ? 'Busy' : '忙碌'}: <strong>{coordStatus.evaluation.busy_runners}</strong></span>
+        <span>{isEn ? 'Warm Gap' : '供给差值'}: <strong>{coordStatus.evaluation.warm_gap}</strong></span>
+        <span><code>{coordStatus.evaluation.summary_reason}</code></span>
+      </div>
+      <div class="sim-grid">
+        <label>
+          {isEn ? 'Target Warm Admitted Runners (0–64)' : '车队目标热备 Runner 数（0–64）'}
+          <input type="number" min="0" max="64" bind:value={coordTargetWarm} />
+        </label>
+        <label>
+          {isEn ? 'Cooldown / Lease TTL / Max/hr' : '防抖冷却 / 租约 TTL / 每小时上限'}
+          <input type="text" readonly value={`${coordStatus.policy.min_switch_cooldown_secs}s / ${coordStatus.policy.lease_ttl_secs}s / ${coordStatus.policy.max_commands_per_hour}/h`} />
+        </label>
+      </div>
+      <small class="muted">
+        {isEn
+          ? 'GitHub remains the sole job scheduler. Coordination emits bounded TTL supply hints only to opted-in ONLINE nodes; local HardSafety, Zen, manual mode, and Auto protection always win.'
+          : 'GitHub 仍是唯一任务调度器。协调器仅向主动开启授权的在线节点发送带 TTL 租约的供给建议；本机硬安全、禅模式、手动模式与本地自动保护始终优先。'}
+      </small>
+      {#if coordNotice}<p class="muted">{coordNotice}</p>{/if}
+      {#if coordError}<p class="notice" role="alert">{coordError}</p>{/if}
+    {:else}
+      <p class="muted">
+        {isEn
+          ? 'Connect to a v0.5 Hub above to inspect or dry-run fleet capacity coordination.'
+          : '在上方连接 v0.5 Hub 后即可查看或演练车队容量协调状态。'}
+      </p>
+    {/if}
+  </div>
+</section>
+
 <section class="card policy-section" aria-label={isEn ? 'Local Agent Outbound Mesh Publisher' : '本机 Agent 出站上报设置'}>
   <header class="card-head">
     <h2>{isEn ? 'Local Agent Outbound Mesh Publish (Opt-In)' : '本机 Agent 出站上报设置（默认关闭，独立凭据）'}</h2>
@@ -856,6 +1004,13 @@
         {isEn
           ? 'Allow bounded remote management commands from Hub managers (off by default; local HardSafety & Zen overrides always win)'
           : '允许 Hub 管理员下发有界远程管理命令（默认关闭；本机硬安全与禅模式始终优先）'}
+      </label>
+      <label class="check">
+        <input type="checkbox" checked={publishDraft.coordination_enabled ?? false} disabled={busy}
+          onchange={(e) => { if (publishDraft) { publishDraft.coordination_enabled = e.currentTarget.checked; markPublishDirty() } }} />
+        {isEn
+          ? 'Participate in v0.5 Hub dynamic capacity coordination hints (off by default; bounded TTL lease expires automatically on disconnect)'
+          : '参与 v0.5 Hub 动态容量协调（默认关闭；断网后有限租约自动过期，绝不绕过本机保护）'}
       </label>
       <div class="sim-grid">
         <label>

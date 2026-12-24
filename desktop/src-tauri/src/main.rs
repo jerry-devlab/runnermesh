@@ -517,7 +517,10 @@ fn main() {
             mesh::mesh_node_detail,
             mesh::mesh_node_history,
             mesh::mesh_node_commands,
-            mesh::mesh_send_remote_command
+            mesh::mesh_send_remote_command,
+            mesh::mesh_coordination_status,
+            mesh::mesh_update_coordination_policy,
+            mesh::mesh_evaluate_coordination
         ])
         .run(tauri::generate_context!())
         .expect("start RunnerMesh desktop");

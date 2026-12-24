@@ -1,0 +1,747 @@
+//! Pure deterministic v0.5 dynamic capacity coordination engine (`ADR 0009`).
+//!
+//! Architecture & safety invariants:
+//! - Pure function over Hub-computed fresh `ONLINE` nodes and persisted `CoordinationPolicy`.
+//! - Zero I/O, zero wall-clock calls, zero GitHub queue parsing, zero job migration.
+//! - Excludes `STALE`, `OFFLINE`, `UNKNOWN`, revoked, unconsented, unhealthy, Zen, manual-mode,
+//!   battery-disallowed, CPU-over-cap, capability-mismatched, cooldown, and in-flight nodes.
+//! - NEVER trims a node that currently has busy Workers.
+//! - Enforces per-node switch cooldown (`min_switch_cooldown_secs`) and global hourly rate cap.
+//! - Deterministic ranking: `(priority_weight DESC, ac_power DESC, cpu_headroom DESC, node_id ASC)`
+//!   for filling deficits; exact reverse when trimming surplus idle capacity.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use runnermesh_protocol::{
+    CoordinationActionPlan, CoordinationEvaluationSummary, CoordinationNodeSkip,
+    CoordinationPolicy, MeshHealthState, MeshNodeView, MeshPresenceState, MeshRunnerReachability,
+};
+
+#[derive(Clone, Debug)]
+struct CandidateNode {
+    node_id: String,
+    priority_weight: u16,
+    on_ac_power: bool,
+    cpu_headroom: u8,
+    policy_revision: u64,
+    currently_admitted_idle: usize,
+    currently_busy: usize,
+    currently_paused_by_coord: bool,
+    potential_runners: usize,
+}
+
+/// Evaluates current fleet supply against `policy` and produces bounded, deterministic
+/// `CoordinationActionPlan` hints without mutating any state.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_fleet_coordination(
+    now_unix_ms: u64,
+    policy: &CoordinationPolicy,
+    dry_run: bool,
+    nodes: &[MeshNodeView],
+    last_coord_command_ms_by_node: &BTreeMap<String, u64>,
+    in_flight_coord_nodes: &BTreeSet<String>,
+    in_flight_coord_hints: &BTreeMap<String, bool>,
+    commands_emitted_last_hour: u32,
+) -> CoordinationEvaluationSummary {
+    let mut skipped_nodes = Vec::new();
+    let mut candidates = Vec::new();
+    let mut total_admitted_idle: usize = 0;
+    let mut total_busy: usize = 0;
+
+    for node in nodes {
+        if node.revoked {
+            skipped_nodes.push(CoordinationNodeSkip {
+                node_id: node.node_id.clone(),
+                reason_code: "revoked".to_owned(),
+            });
+            continue;
+        }
+        if node.presence != MeshPresenceState::Online {
+            skipped_nodes.push(CoordinationNodeSkip {
+                node_id: node.node_id.clone(),
+                reason_code: "presence-not-online".to_owned(),
+            });
+            continue;
+        }
+        let Some(snap) = node.latest_snapshot.as_ref() else {
+            skipped_nodes.push(CoordinationNodeSkip {
+                node_id: node.node_id.clone(),
+                reason_code: "snapshot-missing".to_owned(),
+            });
+            continue;
+        };
+
+        // Count truthful fresh fleet admitted-idle & busy capacity across ALL fresh Online nodes.
+        let mut node_admitted_idle = 0usize;
+        let mut node_busy = 0usize;
+        let mut node_controllable_runners = 0usize;
+        for r in &snap.runners {
+            if r.worker_busy == Some(true) || r.reachability == MeshRunnerReachability::Busy {
+                node_busy += 1;
+            } else if r.reachability == MeshRunnerReachability::Listening
+                && r.worker_busy == Some(false)
+                && r.selector_present == Some(true)
+                && r.desired_enabled
+                && snap.policy.allow_new_work
+            {
+                node_admitted_idle += 1;
+            }
+            if r.desired_enabled && r.managed_admission {
+                node_controllable_runners += 1;
+            }
+        }
+        total_admitted_idle += node_admitted_idle;
+        total_busy += node_busy;
+
+        // Eligibility gates (strict triple opt-in + local sovereignty + freshness/health/budget).
+        if !snap.policy.remote_control_enabled {
+            skipped_nodes.push(CoordinationNodeSkip {
+                node_id: node.node_id.clone(),
+                reason_code: "remote-control-not-consented".to_owned(),
+            });
+            continue;
+        }
+        let Some(supply) = snap.supply_profile.as_ref() else {
+            skipped_nodes.push(CoordinationNodeSkip {
+                node_id: node.node_id.clone(),
+                reason_code: "coordination-not-opted-in".to_owned(),
+            });
+            continue;
+        };
+        if !supply.coordination_enabled {
+            skipped_nodes.push(CoordinationNodeSkip {
+                node_id: node.node_id.clone(),
+                reason_code: "coordination-not-opted-in".to_owned(),
+            });
+            continue;
+        }
+        if supply.max_admitted_runners == 0 || node_controllable_runners == 0 {
+            skipped_nodes.push(CoordinationNodeSkip {
+                node_id: node.node_id.clone(),
+                reason_code: "no-eligible-runners".to_owned(),
+            });
+            continue;
+        }
+        if snap.health != MeshHealthState::Healthy {
+            skipped_nodes.push(CoordinationNodeSkip {
+                node_id: node.node_id.clone(),
+                reason_code: "health-not-healthy".to_owned(),
+            });
+            continue;
+        }
+        if snap.policy.zen.eq_ignore_ascii_case("enabled") {
+            skipped_nodes.push(CoordinationNodeSkip {
+                node_id: node.node_id.clone(),
+                reason_code: "local-zen-active".to_owned(),
+            });
+            continue;
+        }
+        if !snap.policy.user_mode.eq_ignore_ascii_case("auto") {
+            skipped_nodes.push(CoordinationNodeSkip {
+                node_id: node.node_id.clone(),
+                reason_code: "manual-mode-active".to_owned(),
+            });
+            continue;
+        }
+        if !snap.activity.evidence_fresh {
+            skipped_nodes.push(CoordinationNodeSkip {
+                node_id: node.node_id.clone(),
+                reason_code: "local-evidence-stale".to_owned(),
+            });
+            continue;
+        }
+        let on_ac_power = snap.activity.power_context.eq_ignore_ascii_case("ac");
+        let on_battery = snap.activity.power_context.eq_ignore_ascii_case("battery");
+        if on_battery && !supply.battery_contribution_allowed {
+            skipped_nodes.push(CoordinationNodeSkip {
+                node_id: node.node_id.clone(),
+                reason_code: "battery-disallowed".to_owned(),
+            });
+            continue;
+        }
+        if let Some(cpu_pct) = snap.host.cpu_utilization_percent {
+            if cpu_pct > policy.max_host_cpu_percent {
+                skipped_nodes.push(CoordinationNodeSkip {
+                    node_id: node.node_id.clone(),
+                    reason_code: "cpu-pressure-above-cap".to_owned(),
+                });
+                continue;
+            }
+        }
+        if !policy
+            .required_capability_tags
+            .iter()
+            .all(|req| supply.capability_tags.iter().any(|t| t == req))
+        {
+            skipped_nodes.push(CoordinationNodeSkip {
+                node_id: node.node_id.clone(),
+                reason_code: "missing-capability-tag".to_owned(),
+            });
+            continue;
+        }
+        if in_flight_coord_nodes.contains(&node.node_id) {
+            skipped_nodes.push(CoordinationNodeSkip {
+                node_id: node.node_id.clone(),
+                reason_code: "pending-command-inflight".to_owned(),
+            });
+            continue;
+        }
+        if let Some(&last_ms) = last_coord_command_ms_by_node.get(&node.node_id) {
+            let cooldown_ms = policy.min_switch_cooldown_secs.saturating_mul(1_000);
+            if now_unix_ms.saturating_sub(last_ms) < cooldown_ms {
+                skipped_nodes.push(CoordinationNodeSkip {
+                    node_id: node.node_id.clone(),
+                    reason_code: "cooldown-active".to_owned(),
+                });
+                continue;
+            }
+        }
+
+        let currently_paused_by_coord = supply
+            .active_coordination_lease
+            .as_ref()
+            .is_some_and(|l| !l.admit_preferred && l.remaining_secs > 0)
+            || snap.policy.reason_code == "coordination-surplus-paused";
+        let cpu_headroom = snap
+            .host
+            .cpu_utilization_percent
+            .map(|p| 100u8.saturating_sub(p))
+            .unwrap_or(50);
+
+        candidates.push(CandidateNode {
+            node_id: node.node_id.clone(),
+            priority_weight: supply.priority_weight,
+            on_ac_power,
+            cpu_headroom,
+            policy_revision: snap.policy.policy_revision,
+            currently_admitted_idle: node_admitted_idle,
+            currently_busy: node_busy,
+            currently_paused_by_coord,
+            potential_runners: usize::from(supply.max_admitted_runners)
+                .min(node_controllable_runners)
+                .max(1),
+        });
+    }
+
+    let eligible_nodes = candidates.len();
+    // Account for in-flight pending CoordinationHint commands so repeated evaluations while a
+    // previous hint is in transit never overshoot and trim/fill additional nodes redundantly.
+    let in_flight_fills = in_flight_coord_hints
+        .values()
+        .filter(|&&admit| admit)
+        .count();
+    let in_flight_trims = in_flight_coord_hints
+        .values()
+        .filter(|&&admit| !admit)
+        .count();
+    let effective_admitted_idle = total_admitted_idle
+        .saturating_add(in_flight_fills)
+        .saturating_sub(in_flight_trims);
+    let warm_gap =
+        i64::from(policy.target_warm_admitted_runners) - (effective_admitted_idle as i64);
+    let remaining_budget = policy
+        .max_commands_per_hour
+        .saturating_sub(commands_emitted_last_hour);
+    let mut rate_limited = false;
+    let mut planned_actions = Vec::new();
+
+    if !policy.enabled && !dry_run {
+        return CoordinationEvaluationSummary {
+            evaluated_at_unix_ms: now_unix_ms,
+            policy_enabled: policy.enabled,
+            dry_run,
+            target_warm_admitted_runners: policy.target_warm_admitted_runners,
+            eligible_nodes,
+            admitted_idle_runners: total_admitted_idle,
+            busy_runners: total_busy,
+            warm_gap,
+            commands_emitted_last_hour,
+            rate_limited: false,
+            summary_reason: "coordination-policy-disabled".to_owned(),
+            planned_actions,
+            skipped_nodes,
+        };
+    }
+
+    if warm_gap > 0 {
+        // Deficit: release coordination pause on highest-priority paused candidates first.
+        let mut paused: Vec<CandidateNode> = candidates
+            .into_iter()
+            .filter(|c| c.currently_paused_by_coord && c.currently_busy == 0)
+            .collect();
+        paused.sort_by(|a, b| {
+            let ac_ord = if policy.prefer_ac_power {
+                b.on_ac_power.cmp(&a.on_ac_power)
+            } else {
+                std::cmp::Ordering::Equal
+            };
+            b.priority_weight
+                .cmp(&a.priority_weight)
+                .then(ac_ord)
+                .then_with(|| b.cpu_headroom.cmp(&a.cpu_headroom))
+                .then_with(|| a.node_id.cmp(&b.node_id))
+        });
+
+        let mut remaining_deficit = warm_gap as usize;
+        for cand in paused {
+            if remaining_deficit == 0 {
+                break;
+            }
+            if (planned_actions.len() as u32) >= remaining_budget {
+                rate_limited = true;
+                break;
+            }
+            planned_actions.push(CoordinationActionPlan {
+                target_node_id: cand.node_id,
+                admit_preferred: true,
+                lease_ttl_secs: policy.lease_ttl_secs,
+                expected_policy_revision: Some(cand.policy_revision),
+                reason_code: "coord-fill-warm-target".to_owned(),
+            });
+            remaining_deficit = remaining_deficit.saturating_sub(cand.potential_runners);
+        }
+    } else if warm_gap < 0 {
+        // Surplus: softly pause lowest-priority idle admitted nodes (NEVER trim nodes with busy workers).
+        let mut surplus: Vec<CandidateNode> = candidates
+            .into_iter()
+            .filter(|c| {
+                c.currently_admitted_idle > 0
+                    && c.currently_busy == 0
+                    && !c.currently_paused_by_coord
+            })
+            .collect();
+        surplus.sort_by(|a, b| {
+            let ac_ord = if policy.prefer_ac_power {
+                a.on_ac_power.cmp(&b.on_ac_power)
+            } else {
+                std::cmp::Ordering::Equal
+            };
+            a.priority_weight
+                .cmp(&b.priority_weight)
+                .then(ac_ord)
+                .then_with(|| a.cpu_headroom.cmp(&b.cpu_headroom))
+                .then_with(|| b.node_id.cmp(&a.node_id))
+        });
+
+        let mut excess = (-warm_gap) as usize;
+        for cand in surplus {
+            if excess == 0 {
+                break;
+            }
+            // Only trim if removing this node's idle runners does not push us below target.
+            if cand.currently_admitted_idle > excess {
+                continue;
+            }
+            if (planned_actions.len() as u32) >= remaining_budget {
+                rate_limited = true;
+                break;
+            }
+            planned_actions.push(CoordinationActionPlan {
+                target_node_id: cand.node_id,
+                admit_preferred: false,
+                lease_ttl_secs: policy.lease_ttl_secs,
+                expected_policy_revision: Some(cand.policy_revision),
+                reason_code: "coord-trim-surplus-warm".to_owned(),
+            });
+            excess = excess.saturating_sub(cand.currently_admitted_idle);
+        }
+    }
+
+    let summary_reason = if rate_limited && planned_actions.is_empty() {
+        "coord-rate-limited".to_owned()
+    } else if !planned_actions.is_empty() {
+        if warm_gap > 0 {
+            "coord-fill-warm-target".to_owned()
+        } else {
+            "coord-trim-surplus-warm".to_owned()
+        }
+    } else if warm_gap == 0 {
+        "coord-target-satisfied".to_owned()
+    } else if warm_gap > 0 {
+        "coord-deficit-no-paused-candidates".to_owned()
+    } else {
+        "coord-surplus-no-trimmable-candidates".to_owned()
+    };
+
+    CoordinationEvaluationSummary {
+        evaluated_at_unix_ms: now_unix_ms,
+        policy_enabled: policy.enabled,
+        dry_run,
+        target_warm_admitted_runners: policy.target_warm_admitted_runners,
+        eligible_nodes,
+        admitted_idle_runners: total_admitted_idle,
+        busy_runners: total_busy,
+        warm_gap,
+        commands_emitted_last_hour,
+        rate_limited,
+        summary_reason,
+        planned_actions,
+        skipped_nodes,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use runnermesh_protocol::{
+        MeshActivitySummary, MeshCoordinationLeaseView, MeshHostSummary, MeshNodeSnapshotUpload,
+        MeshNodeSupplyProfile, MeshPolicySummary, MeshResourceCapabilitiesSummary,
+        MeshRunnerSummary, MESH_PROTOCOL_SCHEMA_VERSION,
+    };
+
+    struct NodeFixture {
+        id: &'static str,
+        presence: MeshPresenceState,
+        revoked: bool,
+        health: MeshHealthState,
+        remote_consent: bool,
+        coord_enabled: bool,
+        user_mode: &'static str,
+        zen: &'static str,
+        power: &'static str,
+        battery_allowed: bool,
+        cpu_pct: Option<u8>,
+        weight: u16,
+        tags: Vec<&'static str>,
+        admitted_idle: bool,
+        busy: bool,
+        paused_by_coord: bool,
+        rev: u64,
+    }
+
+    impl Default for NodeFixture {
+        fn default() -> Self {
+            Self {
+                id: "node-aaaa000011112222",
+                presence: MeshPresenceState::Online,
+                revoked: false,
+                health: MeshHealthState::Healthy,
+                remote_consent: true,
+                coord_enabled: true,
+                user_mode: "auto",
+                zen: "disabled",
+                power: "AC",
+                battery_allowed: false,
+                cpu_pct: Some(15),
+                weight: 100,
+                tags: vec!["windows"],
+                admitted_idle: true,
+                busy: false,
+                paused_by_coord: false,
+                rev: 5,
+            }
+        }
+    }
+
+    fn build_node(f: NodeFixture) -> MeshNodeView {
+        let snap = MeshNodeSnapshotUpload {
+            schema_version: MESH_PROTOCOL_SCHEMA_VERSION,
+            node_id: f.id.to_owned(),
+            display_alias: Some(f.id.to_owned()),
+            session_epoch: 1,
+            sequence: 10,
+            agent_version: "0.5.0-rc.1".to_owned(),
+            agent_commit: "0000000000000000000000000000000000000000".to_owned(),
+            observed_at_unix_ms: 10_000,
+            health: f.health,
+            health_reason_code: None,
+            host: MeshHostSummary {
+                os: "windows".to_owned(),
+                arch: "x86_64".to_owned(),
+                logical_cpu_count: 8,
+                windows_build: Some(26100),
+                cpu_utilization_percent: f.cpu_pct,
+                memory_total_mib: Some(32768),
+                memory_available_mib: Some(20000),
+            },
+            activity: MeshActivitySummary {
+                engine_mode: "enhanced".to_owned(),
+                effective_activity: "IDLE".to_owned(),
+                power_context: f.power.to_owned(),
+                battery_percent: Some(85),
+                session_context: "UNLOCKED".to_owned(),
+                evidence_fresh: true,
+            },
+            policy: MeshPolicySummary {
+                user_mode: f.user_mode.to_owned(),
+                zen: f.zen.to_owned(),
+                desired_node_state: if f.paused_by_coord { "DRAINED" } else { "FULL" }.to_owned(),
+                achieved_node_state: None,
+                allow_new_work: !f.paused_by_coord,
+                active_resource_profile: "idle".to_owned(),
+                resource_control_enabled: false,
+                reason_code: if f.paused_by_coord {
+                    "coordination-surplus-paused"
+                } else {
+                    "auto-idle-permits"
+                }
+                .to_owned(),
+                policy_revision: f.rev,
+                remote_control_enabled: f.remote_consent,
+            },
+            resource_capabilities: MeshResourceCapabilitiesSummary::default(),
+            runners: vec![MeshRunnerSummary {
+                runner_key: "rn-0123456789abcdef01234567".to_owned(),
+                backend_kind: "user-session".to_owned(),
+                desired_enabled: true,
+                managed_admission: true,
+                reachability: if f.busy {
+                    MeshRunnerReachability::Busy
+                } else {
+                    MeshRunnerReachability::Listening
+                },
+                worker_busy: Some(f.busy),
+                admission_sync_state: "IN_SYNC".to_owned(),
+                selector_present: Some(f.admitted_idle && !f.paused_by_coord),
+                resource_target_profile: Some("idle".to_owned()),
+                resource_effective_state: Some("OBSERVE_ONLY".to_owned()),
+                effective_cpu_max_percent: None,
+                memory_working_set_mib: None,
+                reason_code: None,
+            }],
+            supply_profile: Some(MeshNodeSupplyProfile {
+                coordination_enabled: f.coord_enabled,
+                max_admitted_runners: 1,
+                battery_contribution_allowed: f.battery_allowed,
+                priority_weight: f.weight,
+                capability_tags: f.tags.into_iter().map(str::to_owned).collect(),
+                active_coordination_lease: if f.paused_by_coord {
+                    Some(MeshCoordinationLeaseView {
+                        admit_preferred: false,
+                        remaining_secs: 120,
+                        reason_code: "coord-trim-surplus-warm".to_owned(),
+                    })
+                } else {
+                    None
+                },
+            }),
+        };
+        MeshNodeView {
+            node_id: f.id.to_owned(),
+            display_alias: Some(f.id.to_owned()),
+            presence: f.presence,
+            revoked: f.revoked,
+            registered_at_unix_ms: 1_000,
+            current_session_epoch: 1,
+            last_sequence: 10,
+            received_at_unix_ms: Some(10_000),
+            age_seconds: Some(5),
+            latest_snapshot: Some(snap),
+        }
+    }
+
+    #[test]
+    fn surplus_trims_lowest_priority_battery_node_and_preserves_busy_workers() {
+        let policy = CoordinationPolicy {
+            enabled: true,
+            target_warm_admitted_runners: 1,
+            ..CoordinationPolicy::default()
+        };
+        let nodes = vec![
+            build_node(NodeFixture {
+                id: "node-high-ac-0001",
+                weight: 200,
+                power: "AC",
+                ..Default::default()
+            }),
+            build_node(NodeFixture {
+                id: "node-low-bat-0002",
+                weight: 50,
+                power: "BATTERY",
+                battery_allowed: true,
+                ..Default::default()
+            }),
+            build_node(NodeFixture {
+                id: "node-busy-0003",
+                weight: 10,
+                busy: true,
+                admitted_idle: false,
+                ..Default::default()
+            }),
+        ];
+        let eval = evaluate_fleet_coordination(
+            500_000,
+            &policy,
+            false,
+            &nodes,
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            0,
+        );
+        assert_eq!(eval.admitted_idle_runners, 2);
+        assert_eq!(eval.busy_runners, 1);
+        assert_eq!(eval.warm_gap, -1);
+        assert_eq!(eval.planned_actions.len(), 1);
+        assert_eq!(eval.planned_actions[0].target_node_id, "node-low-bat-0002");
+        assert!(!eval.planned_actions[0].admit_preferred);
+        assert_eq!(
+            eval.planned_actions[0].reason_code,
+            "coord-trim-surplus-warm"
+        );
+    }
+
+    #[test]
+    fn deficit_fills_highest_priority_paused_node_and_excludes_stale_zen_manual_and_cpu_cap() {
+        let policy = CoordinationPolicy {
+            enabled: true,
+            target_warm_admitted_runners: 1,
+            max_host_cpu_percent: 70,
+            required_capability_tags: vec!["windows".to_owned()],
+            ..CoordinationPolicy::default()
+        };
+        let nodes = vec![
+            build_node(NodeFixture {
+                id: "node-stale-0001",
+                presence: MeshPresenceState::Stale,
+                paused_by_coord: true,
+                weight: 900,
+                ..Default::default()
+            }),
+            build_node(NodeFixture {
+                id: "node-zen-0002",
+                zen: "enabled",
+                paused_by_coord: true,
+                weight: 800,
+                ..Default::default()
+            }),
+            build_node(NodeFixture {
+                id: "node-manual-0003",
+                user_mode: "work",
+                paused_by_coord: true,
+                weight: 700,
+                ..Default::default()
+            }),
+            build_node(NodeFixture {
+                id: "node-hotcpu-0004",
+                cpu_pct: Some(85),
+                paused_by_coord: true,
+                weight: 600,
+                ..Default::default()
+            }),
+            build_node(NodeFixture {
+                id: "node-notag-0005",
+                tags: vec!["linux"],
+                paused_by_coord: true,
+                weight: 500,
+                ..Default::default()
+            }),
+            build_node(NodeFixture {
+                id: "node-good-low-0006",
+                paused_by_coord: true,
+                weight: 100,
+                ..Default::default()
+            }),
+            build_node(NodeFixture {
+                id: "node-good-high-0007",
+                paused_by_coord: true,
+                weight: 300,
+                ..Default::default()
+            }),
+        ];
+        let eval = evaluate_fleet_coordination(
+            500_000,
+            &policy,
+            false,
+            &nodes,
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            0,
+        );
+        assert_eq!(eval.eligible_nodes, 2);
+        assert_eq!(eval.warm_gap, 1);
+        assert_eq!(eval.planned_actions.len(), 1);
+        assert_eq!(
+            eval.planned_actions[0].target_node_id,
+            "node-good-high-0007"
+        );
+        assert!(eval.planned_actions[0].admit_preferred);
+        assert_eq!(
+            eval.planned_actions[0].reason_code,
+            "coord-fill-warm-target"
+        );
+        assert!(eval
+            .skipped_nodes
+            .iter()
+            .any(|s| s.node_id == "node-stale-0001" && s.reason_code == "presence-not-online"));
+        assert!(eval
+            .skipped_nodes
+            .iter()
+            .any(|s| s.node_id == "node-zen-0002" && s.reason_code == "local-zen-active"));
+        assert!(eval
+            .skipped_nodes
+            .iter()
+            .any(|s| s.node_id == "node-manual-0003" && s.reason_code == "manual-mode-active"));
+        assert!(eval
+            .skipped_nodes
+            .iter()
+            .any(|s| s.node_id == "node-hotcpu-0004" && s.reason_code == "cpu-pressure-above-cap"));
+        assert!(eval
+            .skipped_nodes
+            .iter()
+            .any(|s| s.node_id == "node-notag-0005" && s.reason_code == "missing-capability-tag"));
+    }
+
+    #[test]
+    fn cooldown_inflight_and_hourly_rate_limit_prevent_flapping() {
+        let policy = CoordinationPolicy {
+            enabled: true,
+            target_warm_admitted_runners: 0,
+            min_switch_cooldown_secs: 120,
+            max_commands_per_hour: 1,
+            ..CoordinationPolicy::default()
+        };
+        let nodes = vec![
+            build_node(NodeFixture {
+                id: "node-cool-0001",
+                weight: 10,
+                ..Default::default()
+            }),
+            build_node(NodeFixture {
+                id: "node-inflight-0002",
+                weight: 20,
+                ..Default::default()
+            }),
+            build_node(NodeFixture {
+                id: "node-ready-0003",
+                weight: 30,
+                ..Default::default()
+            }),
+        ];
+        let mut last_switch = BTreeMap::new();
+        last_switch.insert("node-cool-0001".to_owned(), 450_000);
+        let mut inflight = BTreeSet::new();
+        inflight.insert("node-inflight-0002".to_owned());
+
+        // Under hourly cap = 1 with 1 already emitted -> rate-limited, 0 actions.
+        let limited = evaluate_fleet_coordination(
+            500_000,
+            &policy,
+            false,
+            &nodes,
+            &last_switch,
+            &inflight,
+            &BTreeMap::new(),
+            1,
+        );
+        assert!(limited.rate_limited);
+        assert!(limited.planned_actions.is_empty());
+        assert_eq!(limited.summary_reason, "coord-rate-limited");
+
+        // With budget available -> skips cooldown & inflight, selects only node-ready-0003.
+        let allowed = evaluate_fleet_coordination(
+            500_000,
+            &policy,
+            false,
+            &nodes,
+            &last_switch,
+            &inflight,
+            &BTreeMap::new(),
+            0,
+        );
+        assert!(!allowed.rate_limited);
+        assert_eq!(allowed.planned_actions.len(), 1);
+        assert_eq!(allowed.planned_actions[0].target_node_id, "node-ready-0003");
+    }
+}

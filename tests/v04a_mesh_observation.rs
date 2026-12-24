@@ -384,6 +384,7 @@ fn unreachable_hub_never_stalls_local_agent_or_drop_and_cli_rejects_raw_tokens()
         heartbeat_interval_secs: 5,
         allow_insecure_loopback: true,
         remote_control_enabled: false,
+        ..MeshConnectorConfig::default()
     };
 
     let resp = core
@@ -624,6 +625,7 @@ fn connector_preserves_monotonic_sequence_and_honors_heartbeat_on_steady_state()
         heartbeat_interval_secs: 60,
         allow_insecure_loopback: true,
         remote_control_enabled: false,
+        ..MeshConnectorConfig::default()
     };
     let tok: Arc<dyn runnermesh::MeshTokenSource> = Arc::new(SyntheticMeshTokenSource::new(
         format!("rmn_{}", "b".repeat(64)),
