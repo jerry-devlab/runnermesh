@@ -32,6 +32,12 @@ pub struct NodeHostSummary {
     pub arch: String,
     pub logical_cpu_count: u32,
     pub windows_build: Option<u32>,
+    #[serde(default)]
+    pub cpu_utilization_percent: Option<u8>,
+    #[serde(default)]
+    pub memory_total_mib: Option<u64>,
+    #[serde(default)]
+    pub memory_available_mib: Option<u64>,
 }
 
 /// Normalized workstation activity, power, and session freshness summary.
@@ -108,6 +114,11 @@ impl NodeSnapshot {
             } else {
                 None
             },
+            cpu_utilization_percent: snapshot
+                .host_metrics
+                .and_then(|m| m.cpu_utilization_percent),
+            memory_total_mib: snapshot.host_metrics.and_then(|m| m.memory_total_mib),
+            memory_available_mib: snapshot.host_metrics.and_then(|m| m.memory_available_mib),
         };
 
         let activity = NodeActivitySummary {
@@ -242,9 +253,11 @@ pub fn build_mesh_snapshot_upload(
         } else {
             None
         },
-        cpu_utilization_percent: None,
-        memory_total_mib: None,
-        memory_available_mib: None,
+        cpu_utilization_percent: snapshot
+            .host_metrics
+            .and_then(|m| m.cpu_utilization_percent),
+        memory_total_mib: snapshot.host_metrics.and_then(|m| m.memory_total_mib),
+        memory_available_mib: snapshot.host_metrics.and_then(|m| m.memory_available_mib),
     };
 
     let activity = MeshActivitySummary {
@@ -451,6 +464,7 @@ mod tests {
             mesh_config: crate::MeshConnectorConfig::default(),
             mesh_status: crate::MeshConnectorStatus::default(),
             policy_revision: 1,
+            host_metrics: None,
         };
 
         let record = RunnerRecord {

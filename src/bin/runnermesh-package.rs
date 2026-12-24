@@ -71,7 +71,12 @@ fn run(arguments: &[OsString]) -> Result<Value, String> {
             install_accepted_archive(archive, expected_hash, staging, install_root)
         }
         [command, install_root, version] if command == "activate" => {
-            activate_installed_version(install_root, version)
+            activate_installed_version(install_root, version, false)
+        }
+        [command, install_root, version, flag]
+            if command == "activate" && flag == "--allow-observe-only-external-services" =>
+        {
+            activate_installed_version(install_root, version, true)
         }
         [command, install_root] if command == "reconcile" => reconcile_installation(install_root),
         [command, install_root] if command == "verify-desktop" => {
@@ -120,7 +125,13 @@ fn run(arguments: &[OsString]) -> Result<Value, String> {
         }
         [command] if command == "stop-after-drain" => request_stop_after_drain(),
         [command, install_root] if command == "stop-after-drain" => {
-            request_stop_after_drain_for_installation(install_root)
+            request_stop_after_drain_for_installation(install_root, false)
+        }
+        [command, install_root, flag]
+            if command == "stop-after-drain"
+                && flag == "--allow-observe-only-external-services" =>
+        {
+            request_stop_after_drain_for_installation(install_root, true)
         }
         [command, install_root] if command == "uninstall" => uninstall(install_root),
         [command, output, version, commit, channel, cli, agent, manifest]
@@ -205,7 +216,11 @@ fn bind_runtime(
 }
 
 #[cfg(windows)]
-fn activate_installed_version(install_root: &OsStr, version: &OsStr) -> Result<Value, String> {
+fn activate_installed_version(
+    install_root: &OsStr,
+    version: &OsStr,
+    allow_observe_only_external_services: bool,
+) -> Result<Value, String> {
     let _ = accepted_operator_provenance()?;
     let root = PathBuf::from(install_root);
     if !root.is_absolute() {
@@ -219,13 +234,19 @@ fn activate_installed_version(install_root: &OsStr, version: &OsStr) -> Result<V
         &installation,
         &target_version,
         &backend,
-        observe_live_agent_safe_point,
+        |inst| {
+            observe_live_agent_safe_point_with_policy(inst, allow_observe_only_external_services)
+        },
         |inst, ver| verify_activation_postcondition(inst, ver, true),
     )
 }
 
 #[cfg(not(windows))]
-fn activate_installed_version(_install_root: &OsStr, _version: &OsStr) -> Result<Value, String> {
+fn activate_installed_version(
+    _install_root: &OsStr,
+    _version: &OsStr,
+    _allow_observe_only_external_services: bool,
+) -> Result<Value, String> {
     Err("current-user activation is supported only on Windows".to_owned())
 }
 
@@ -576,14 +597,25 @@ fn configure_desktop_tray_with_backend(
     }))
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(test)]
 fn classify_agent_safe_point(
     snapshot: &AgentSnapshot,
     runners: Option<&RunnerCommandReport>,
 ) -> SafePointObservation {
+    classify_agent_safe_point_with_policy(snapshot, runners, false)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn classify_agent_safe_point_with_policy(
+    snapshot: &AgentSnapshot,
+    runners: Option<&RunnerCommandReport>,
+    allow_observe_only_external_services: bool,
+) -> SafePointObservation {
     // Prefer honest aggregate admission_control when managed multi-runner (or
     // legacy) control is configured. Defer on busy/draining; fail closed on
-    // unknown/refused; proceed only when genuinely idle / drained / not configured.
+    // unknown/refused; proceed only when genuinely idle / drained / not configured
+    // (or when explicitly opted-in and every Unknown record is proven to be a
+    // disabled external `windows-service` with zero active Workers).
     use runnermesh::AdmissionLifecycleState::{
         Busy, DrainPending, Drained, Listening, NotConfigured, Refused, Unknown, WithdrawRequested,
         WithdrawalBlocked, Withdrawing,
@@ -595,32 +627,22 @@ fn classify_agent_safe_point(
     if snapshot.admission_control.active_bound_worker {
         return SafePointObservation::ActiveBoundWork;
     }
-    let aggregate_verified_drained = snapshot.admission_control.achieved_drained();
-    match snapshot.admission_control.lifecycle {
-        Busy | DrainPending | WithdrawRequested | Withdrawing => {
-            return SafePointObservation::ActiveBoundWork;
-        }
-        Unknown | Refused | WithdrawalBlocked => {
-            return SafePointObservation::Unknown;
-        }
-        Drained | Listening | NotConfigured => {}
-        _ => {}
+    if matches!(
+        snapshot.runner_phase,
+        RunnerPhase::Busy | RunnerPhase::DrainPending | RunnerPhase::Stopping
+    ) {
+        return SafePointObservation::ActiveBoundWork;
     }
-    match snapshot.runner_phase {
-        RunnerPhase::Busy | RunnerPhase::DrainPending | RunnerPhase::Stopping => {
-            return SafePointObservation::ActiveBoundWork;
-        }
-        // Registry-backed drained Agents keep legacy runner_phase Unknown; only
-        // achieved_drained() (selector/identity/ownership verified) may bypass.
-        RunnerPhase::Unknown if !aggregate_verified_drained => {
-            return SafePointObservation::Unknown;
-        }
-        RunnerPhase::Unknown
-        | RunnerPhase::Stopped
-        | RunnerPhase::Starting
-        | RunnerPhase::Listening => {}
+    if matches!(
+        snapshot.admission_control.lifecycle,
+        Busy | DrainPending | WithdrawRequested | Withdrawing
+    ) {
+        return SafePointObservation::ActiveBoundWork;
     }
+
+    let mut only_disabled_idle_external_services = false;
     if let Some(report) = runners {
+        let mut all_unknown_are_disabled_idle_external_services = !report.records.is_empty();
         for record in &report.records {
             if matches!(
                 record.presentation_status,
@@ -632,20 +654,55 @@ fn classify_agent_safe_point(
             {
                 return SafePointObservation::ActiveBoundWork;
             }
-            // Fail closed on ANY unknown runner (whether desired_enabled is true
-            // or false!) or unresolved listener/SCM observation so an active
-            // job can never be missed behind disabled intent.
-            if record.presentation_status == RunnerPresentationStatus::Unknown {
-                return SafePointObservation::Unknown;
-            }
-            if let Some(obs) = &record.observation {
-                if matches!(obs.listener_state, Some(DiscoveredLifecycle::Unknown))
-                    || matches!(obs.scm_state, Some(DiscoveredLifecycle::Unknown))
-                {
+            let obs_unknown = record.presentation_status == RunnerPresentationStatus::Unknown
+                || record.observation.as_ref().is_some_and(|obs| {
+                    matches!(obs.listener_state, Some(DiscoveredLifecycle::Unknown))
+                        || matches!(obs.scm_state, Some(DiscoveredLifecycle::Unknown))
+                });
+            if obs_unknown {
+                let verified_idle_disabled_external_service = allow_observe_only_external_services
+                    && record.backend_kind == "windows-service"
+                    && !record.desired_enabled
+                    && record
+                        .observation
+                        .as_ref()
+                        .is_some_and(|obs| !obs.worker_present);
+                if !verified_idle_disabled_external_service {
                     return SafePointObservation::Unknown;
                 }
             }
+            if record.desired_enabled || record.backend_kind != "windows-service" {
+                all_unknown_are_disabled_idle_external_services = false;
+            }
         }
+        only_disabled_idle_external_services =
+            allow_observe_only_external_services && all_unknown_are_disabled_idle_external_services;
+    }
+
+    let aggregate_verified_drained = snapshot.admission_control.achieved_drained();
+    match snapshot.admission_control.lifecycle {
+        Unknown | Refused | WithdrawalBlocked if !only_disabled_idle_external_services => {
+            return SafePointObservation::Unknown;
+        }
+        Unknown | Refused | WithdrawalBlocked | Drained | Listening | NotConfigured => {}
+        _ => {}
+    }
+    match snapshot.runner_phase {
+        // Registry-backed drained Agents keep legacy runner_phase Unknown; only
+        // achieved_drained() (or explicitly verified disabled external observe-only
+        // services with zero active Workers) may bypass.
+        RunnerPhase::Unknown
+            if !aggregate_verified_drained && !only_disabled_idle_external_services =>
+        {
+            return SafePointObservation::Unknown;
+        }
+        RunnerPhase::Unknown
+        | RunnerPhase::Stopped
+        | RunnerPhase::Starting
+        | RunnerPhase::Listening
+        | RunnerPhase::Busy
+        | RunnerPhase::DrainPending
+        | RunnerPhase::Stopping => {}
     }
     SafePointObservation::Idle
 }
@@ -698,6 +755,14 @@ fn call_verified_with_protocol_negotiation(
 fn observe_live_agent_safe_point(
     installation: &Installation,
 ) -> Result<SafePointObservation, String> {
+    observe_live_agent_safe_point_with_policy(installation, false)
+}
+
+#[cfg(windows)]
+fn observe_live_agent_safe_point_with_policy(
+    installation: &Installation,
+    allow_observe_only_external_services: bool,
+) -> Result<SafePointObservation, String> {
     let stable_agent = installation.stable_agent_entry();
     if let Some(early) = classify_stable_agent_presence(stable_agent.try_exists()) {
         return Ok(early);
@@ -743,17 +808,28 @@ fn observe_live_agent_safe_point(
                 },
                 _ => return Ok(SafePointObservation::Unknown),
             };
-            let observation = classify_agent_safe_point(&snapshot, runners_report.as_ref());
+            let observation = classify_agent_safe_point_with_policy(
+                &snapshot,
+                runners_report.as_ref(),
+                allow_observe_only_external_services,
+            );
             if observation != SafePointObservation::Idle {
                 return Ok(observation);
             }
-            // Send ExitAfterDrain on the SAME peer-authenticated connection and
+            // Send graceful exit on the SAME peer-authenticated connection and
             // wait strictly on its bound process handle (never force-killing).
+            let exit_cmd = if allow_observe_only_external_services {
+                AgentCommand::ExitForUpgrade {
+                    allow_observe_only_external_services: true,
+                }
+            } else {
+                AgentCommand::ExitAfterDrain
+            };
             let exit_resp = match call_verified_with_protocol_negotiation(
                 &mut conn,
                 &mut protocol,
                 3,
-                AgentCommand::ExitAfterDrain,
+                exit_cmd,
             ) {
                 Ok(resp) if resp.request_id == 3 => resp,
                 _ => return Ok(SafePointObservation::Unknown),
@@ -780,7 +856,10 @@ fn observe_live_agent_safe_point(
 }
 
 #[cfg(windows)]
-fn request_stop_after_drain_for_installation(install_root: &OsStr) -> Result<Value, String> {
+fn request_stop_after_drain_for_installation(
+    install_root: &OsStr,
+    allow_observe_only_external_services: bool,
+) -> Result<Value, String> {
     let _ = accepted_operator_provenance()?;
     let root = PathBuf::from(install_root);
     if !root.is_absolute() {
@@ -807,12 +886,15 @@ fn request_stop_after_drain_for_installation(install_root: &OsStr) -> Result<Val
     match client.connect_verified_installation_agent(&stable_agent) {
         Ok(Some(mut conn)) => {
             let mut protocol = IPC_PROTOCOL_VERSION;
-            let response = call_verified_with_protocol_negotiation(
-                &mut conn,
-                &mut protocol,
-                1,
-                AgentCommand::ExitAfterDrain,
-            )?;
+            let exit_cmd = if allow_observe_only_external_services {
+                AgentCommand::ExitForUpgrade {
+                    allow_observe_only_external_services: true,
+                }
+            } else {
+                AgentCommand::ExitAfterDrain
+            };
+            let response =
+                call_verified_with_protocol_negotiation(&mut conn, &mut protocol, 1, exit_cmd)?;
             if response.request_id != 1 {
                 return Err(
                     "Agent returned a mismatched stop-after-drain response identifier".to_owned(),
@@ -853,7 +935,10 @@ fn request_stop_after_drain_for_installation(install_root: &OsStr) -> Result<Val
 }
 
 #[cfg(not(windows))]
-fn request_stop_after_drain_for_installation(_install_root: &OsStr) -> Result<Value, String> {
+fn request_stop_after_drain_for_installation(
+    _install_root: &OsStr,
+    _allow_observe_only_external_services: bool,
+) -> Result<Value, String> {
     Err("installation-scoped stop-after-drain is supported only on Windows".to_owned())
 }
 
@@ -1332,6 +1417,7 @@ mod tests {
             mesh_config: runnermesh::MeshConnectorConfig::default(),
             mesh_status: runnermesh::MeshConnectorStatus::default(),
             policy_revision: 1,
+            host_metrics: None,
         };
 
         assert_eq!(
@@ -1486,6 +1572,106 @@ mod tests {
         );
         assert_eq!(
             super::classify_agent_safe_point(&unverified, None),
+            SafePointObservation::Unknown
+        );
+
+        // Explicit opt-in `--allow-observe-only-external-services`:
+        // 1) Disabled external windows-service with verified worker_present=false -> Idle
+        let mut ext_unknown_snap = make_snapshot(RunnerPhase::Unknown);
+        ext_unknown_snap.admission_control.lifecycle = runnermesh::AdmissionLifecycleState::Unknown;
+        let ext_idle_report = RunnerCommandReport {
+            schema_version: RUNNER_REGISTRY_SCHEMA_VERSION,
+            read_only: true,
+            prepare_only: false,
+            applied: false,
+            reason_code: None,
+            records: vec![RunnerRecordView {
+                local_runner_key: "svc-ext".to_owned(),
+                runner_id: 21,
+                expected_runner_name: "svc-runner".to_owned(),
+                desired_enabled: false,
+                enrollment_state: EnrollmentState::Enrolled,
+                managed_admission: true,
+                backend_kind: "windows-service".to_owned(),
+                presentation_status: RunnerPresentationStatus::Unknown,
+                memory_samples: Vec::new(),
+                resource_samples: Vec::new(),
+                item_applied: None,
+                item_reason_code: None,
+                observation: Some(RunnerObservationEvidence {
+                    scm_state: Some(runnermesh::DiscoveredLifecycle::Listening),
+                    listener_state: Some(runnermesh::DiscoveredLifecycle::Listening),
+                    worker_present: false,
+                    ownership_verified: false,
+                    selector_present: None,
+                    selector_observation_unknown: true,
+                    reason_code: None,
+                    observed_at_unix_ms: 1,
+                }),
+                credential_ref_key: None,
+            }],
+            discovered_keys: Vec::new(),
+            same_scope_collisions: 0,
+            resource_aggregate: None,
+            partial_failure: false,
+            discovered_candidates: Vec::new(),
+        };
+        // Default remains strictly fail-closed (Unknown).
+        assert_eq!(
+            super::classify_agent_safe_point(&ext_unknown_snap, Some(&ext_idle_report)),
+            SafePointObservation::Unknown
+        );
+        // Opt-in permits Idle ONLY when worker_present=false is explicitly observed.
+        assert_eq!(
+            super::classify_agent_safe_point_with_policy(
+                &ext_unknown_snap,
+                Some(&ext_idle_report),
+                true
+            ),
+            SafePointObservation::Idle
+        );
+        // Opt-in MUST STILL fail closed on worker_present=true (ActiveBoundWork).
+        let mut ext_busy = ext_idle_report.clone();
+        ext_busy.records[0]
+            .observation
+            .as_mut()
+            .unwrap()
+            .worker_present = true;
+        assert_eq!(
+            super::classify_agent_safe_point_with_policy(&ext_unknown_snap, Some(&ext_busy), true),
+            SafePointObservation::ActiveBoundWork
+        );
+        // Opt-in MUST STILL fail closed on observation=None (cannot prove worker_present=false).
+        let mut ext_no_obs = ext_idle_report.clone();
+        ext_no_obs.records[0].observation = None;
+        assert_eq!(
+            super::classify_agent_safe_point_with_policy(
+                &ext_unknown_snap,
+                Some(&ext_no_obs),
+                true
+            ),
+            SafePointObservation::Unknown
+        );
+        // Opt-in MUST STILL fail closed when desired_enabled=true.
+        let mut ext_enabled = ext_idle_report.clone();
+        ext_enabled.records[0].desired_enabled = true;
+        assert_eq!(
+            super::classify_agent_safe_point_with_policy(
+                &ext_unknown_snap,
+                Some(&ext_enabled),
+                true
+            ),
+            SafePointObservation::Unknown
+        );
+        // Opt-in MUST STILL fail closed for user-session Unknown runners.
+        let mut user_unknown = ext_idle_report;
+        user_unknown.records[0].backend_kind = "user-session".to_owned();
+        assert_eq!(
+            super::classify_agent_safe_point_with_policy(
+                &ext_unknown_snap,
+                Some(&user_unknown),
+                true
+            ),
             SafePointObservation::Unknown
         );
     }

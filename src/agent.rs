@@ -2176,6 +2176,7 @@ pub struct AgentCore<O, R, S> {
     zen_locally_enabled: bool,
     processed_remote_commands: VecDeque<(String, runnermesh_protocol::CommandReceiptRequest)>,
     last_remote_command_id: Option<String>,
+    host_metrics_sampler: crate::HostMetricsSampler,
 }
 
 impl<O, R, S> AgentCore<O, R, S>
@@ -2270,6 +2271,7 @@ where
             zen_locally_enabled: initial_zen_local,
             processed_remote_commands: VecDeque::new(),
             last_remote_command_id: None,
+            host_metrics_sampler: crate::HostMetricsSampler::new(),
         };
         core.reconfigure_mesh_connector();
         Ok(core)
@@ -3030,6 +3032,82 @@ where
         }
     }
 
+    /// Defense-in-depth server-side check for `ExitForUpgrade { allow_observe_only_external_services: true }`.
+    ///
+    /// Fails closed unless the Agent is healthy, zero active bound Workers exist, every enabled
+    /// runner is verified idle/drained, and any remaining `Unknown` record is strictly a disabled
+    /// external `windows-service` with verified `worker_present == false`.
+    pub fn can_exit_with_observe_only_external_services(
+        &mut self,
+        snapshot: &AgentSnapshot,
+    ) -> bool {
+        if snapshot.health != AgentHealth::Healthy || snapshot.admission_control.active_bound_worker
+        {
+            return false;
+        }
+        if matches!(
+            snapshot.admission_control.lifecycle,
+            AdmissionLifecycleState::Busy
+                | AdmissionLifecycleState::DrainPending
+                | AdmissionLifecycleState::WithdrawRequested
+                | AdmissionLifecycleState::Withdrawing
+        ) {
+            return false;
+        }
+        if matches!(
+            snapshot.runner_phase,
+            RunnerPhase::Busy | RunnerPhase::DrainPending | RunnerPhase::Stopping
+        ) {
+            return false;
+        }
+        if self.multi_runner_backend.is_none() {
+            return false;
+        }
+        let Ok(AgentResponse::Runners(report)) = self.handle_command(AgentCommand::RunnersStatus {
+            local_runner_key: None,
+        }) else {
+            return false;
+        };
+        let active_records: Vec<_> = report
+            .records
+            .iter()
+            .filter(|r| r.enrollment_state == crate::EnrollmentState::Enrolled)
+            .collect();
+        if active_records.is_empty() {
+            return false;
+        }
+        for record in active_records {
+            if matches!(
+                record.presentation_status,
+                RunnerPresentationStatus::Busy | RunnerPresentationStatus::Draining
+            ) || record
+                .observation
+                .as_ref()
+                .is_some_and(|obs| obs.worker_present)
+            {
+                return false;
+            }
+            let obs_unknown = record.presentation_status == RunnerPresentationStatus::Unknown
+                || record.observation.as_ref().is_some_and(|obs| {
+                    matches!(obs.listener_state, Some(DiscoveredLifecycle::Unknown))
+                        || matches!(obs.scm_state, Some(DiscoveredLifecycle::Unknown))
+                });
+            if obs_unknown {
+                let is_verified_idle_disabled_external_service = record.backend_kind
+                    == "windows-service"
+                    && !record.desired_enabled
+                    && record
+                        .observation
+                        .as_ref()
+                        .is_some_and(|obs| !obs.worker_present);
+                if !is_verified_idle_disabled_external_service {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     fn derive_multi_runner_admission_control(
         &self,
         desired: DesiredAdmissionState,
@@ -3605,6 +3683,7 @@ where
             mesh_config: self.config.mesh.clone(),
             mesh_status,
             policy_revision: self.policy_revision,
+            host_metrics: Some(self.host_metrics_sampler.last_sample()),
         }
     }
 
@@ -3654,6 +3733,7 @@ where
     /// Runs the complete G03 synthetic loop in its fixed architectural order.
     pub fn observe_decide_reconcile(&mut self) -> Result<AgentSnapshot, AgentCoreError> {
         let observation = self.observer.observe().map_err(AgentCoreError::Observer)?;
+        let _ = self.host_metrics_sampler.sample();
         let elapsed_ms = self.started_instant.elapsed().as_millis() as u64;
         let wall_unix_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -3872,7 +3952,8 @@ where
             | AgentCommand::OpenConfig
             | AgentCommand::OpenDataDirectory
             | AgentCommand::OpenLogs
-            | AgentCommand::ExitAfterDrain => Ok(AgentResponse::Rejected {
+            | AgentCommand::ExitAfterDrain
+            | AgentCommand::ExitForUpgrade { .. } => Ok(AgentResponse::Rejected {
                 reason_code: static_reason("not-implemented"),
             }),
             AgentCommand::RunnersLocations { local_runner_key } => {

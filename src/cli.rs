@@ -1920,6 +1920,7 @@ mod tests {
             mesh_config: crate::MeshConnectorConfig::default(),
             mesh_status: crate::MeshConnectorStatus::default(),
             policy_revision: 1,
+            host_metrics: None,
         }
     }
 

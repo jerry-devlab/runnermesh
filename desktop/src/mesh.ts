@@ -260,6 +260,22 @@ export function classifyMeshError(raw: string, locale: UiLocale = 'zh'): { kind:
         : `Token 角色不匹配（${raw}）。只读查看需 rmv_，远程管理需 rmm_，节点注册需一次性 rmb_ 令牌。`,
     }
   }
+  if (lower.includes('local-zen-precedence')) {
+    return {
+      kind: 'auth-revoked-or-expired',
+      message: locale === 'en'
+        ? `Rejected by local node Zen precedence (${raw}). Remote commands cannot disable or bypass an active local Zen override.`
+        : `已被节点本地禅模式优先级拒绝（${raw}）。远程命令不能关闭或绕过本机开启的禅模式。`,
+    }
+  }
+  if (lower.includes('policy-revision') || lower.includes('revision-mismatch')) {
+    return {
+      kind: 'other',
+      message: locale === 'en'
+        ? `Stale policy revision (${raw}). Refresh the node snapshot to observe the latest revision before retrying.`
+        : `策略版本号已过期（${raw}）。请先刷新节点快照获取最新版本号后再重试。`,
+    }
+  }
   if (lower.includes('hub-node-remote-control-not-consented') || lower.includes('remote-control-disabled-locally')) {
     return {
       kind: 'auth-revoked-or-expired',
