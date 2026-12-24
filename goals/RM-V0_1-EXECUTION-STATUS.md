@@ -7,7 +7,7 @@ records public repository state only. Do not place private host paths,
 usernames, runner IDs, private workflow IDs, credentials, or private topology
 here.
 
-Last roadmap reset: 2026-12-24 (`0.5.0-rc.1` accepted on `main` at `0a20cc6d5ce023906b9f59177cdac7803b1822fd`; [v0.6–v1.0 complete delivery plan](RM-V06-V10-DELIVERY-PLAN.md) proposed for Owner audit before `/goal` execution). The historical v0.1 sequence is retired. Use [active v0.6–v1.0 delivery plan](RM-V06-V10-DELIVERY-PLAN.md) for upcoming work; this ledger remains the durable privacy-safe status layer.
+Last roadmap reset: 2026-12-25 (`0.6.0-rc.1` Linux Headless Node Agent + Desktop Supply Profile UI source candidate under the accepted [v0.6–v1.0 complete delivery plan](RM-V06-V10-DELIVERY-PLAN.md)). The historical v0.1 sequence is retired. Use [active v0.6–v1.0 delivery plan](RM-V06-V10-DELIVERY-PLAN.md) for upcoming work; this ledger remains the durable privacy-safe status layer.
 
 ## State vocabulary
 
@@ -57,7 +57,7 @@ Evidence-scope flags are not top-level result dispositions:
 | RM-V04B-MESH-REMOTE-MANAGEMENT-001 (`0.4.0-rc.3`) | ACCEPTED | `181becb12878104fc054b0d7f6e091d19204863d` | #89 (PR CI `51154492982`; main CI `51157675863` PASS) | Bounded opt-in Mesh remote management (`rmm_` scope, local consent default `false`, outbound polling & receipts, allowlisted commands, TTL/idempotency/optimistic revision, `HardSafety > Zen > manual` precedence, SQLite `v1 -> v2`, Desktop/CLI controls, independent exact-head review PASS); hosted Node artifact `17589109361` / Hub artifact `17590346143`. Owner-reported managed Linux Hub upgrade (`0.4.0-rc.2 -> 0.4.0-rc.3`), single Windows workstation activation & Hub enrollment, and 6/6 live v0.4-B safety loop PASS; multi-device fleet enrollment remains pending | `0.4.0-rc.4` GA hardening and v0.5 capacity coordination |
 | RM-V04-GA-HARDENING-001 (`0.4.0-rc.4`) | ACCEPTED | `7ec1ef820f2c05fd7e64acc1a6be7b46e2588ed6` | #90 (PR CI `51478923027` PASS; main CI `51481733415` PASS; independent exact-head review PASS) | Bounded transient IPC connect retry & 5s CLI timeout, opt-in `--allow-observe-only-external-services` graceful upgrade safe-point (preserving strict default fail-closed invariants), read-only host CPU/memory telemetry (`HostMetricsSampler`), Desktop viewer/manager role badge, and privacy-safe public ledger sync; exact `main` Node artifact `17726586779` / Hub artifact `17725966055`; `SOURCE_PRODUCTION_MUTATION=false` | Superseded by `0.5.0-rc.1` |
 | RM-V05-MESH-CAPACITY-ORCHESTRATION-001 (`0.5.0-rc.1`) | ACCEPTED | `0a20cc6d5ce023906b9f59177cdac7803b1822fd` | #91 (PR CI `51488842874` PASS; main CI `51491547289` PASS; independent exact-head review PASS on `26db6ecd3b8976d061134895eaa47c1d88c14501`) | [ADR 0009](../docs/adr/0009-v05-dynamic-capacity-coordination.md) + [v0.5 Protocol](../docs/mesh-v0.5.md): opt-in `MeshNodeSupplyProfile`, pure deterministic `hub/src/coordinator.rs` evaluator, SQLite `v2 -> v3` migration, Hub `/api/v1/coordination/{status,policy,evaluate}` API, bounded `CoordinationHint` TTL lease with local precedence (incl. Auto Lite `WithdrawSelector`), Desktop & CLI coordination controls, exact `main` Node artifact `17731260221` / Hub artifact `17730180853`. Owner-reported single-workstation + managed Linux Hub live `0.5.0-rc.1` upgrade & HTTPS readback PASS; multi-device live coordination remains UNPROVEN | [v0.6–v1.0 delivery plan](RM-V06-V10-DELIVERY-PLAN.md) audit & `RM-V06A` kickoff |
-| RM-V06A-LINUX-HEADLESS-NODE-001 (`0.6.0-rc.1`) | TODO | planned | planning PR | [ADR 0010](../docs/adr/0010-linux-headless-node-and-wsl2-architecture.md) + [Goal checklist](RM-V06A-LINUX-HEADLESS-NODE-001.md): Desktop `supply_profile` editor UI + headless Linux Node Agent (`linux-server` Cloud CI + standalone `linux-wsl2`: `rustls`, UDS + `SO_PEERCRED`, protected file vault, `/proc` runner observer, `cgroup v2` + `nice`, cloud co-location guard, Linux x64 Node package) | Owner audit approval of v0.6–v1.0 plan & `/goal` start |
+| RM-V06A-LINUX-HEADLESS-NODE-001 (`0.6.0-rc.1`) | ACCEPTED | containing protected-main merge | containing implementation PR | [ADR 0010](../docs/adr/0010-linux-headless-node-and-wsl2-architecture.md) + [Goal checklist](RM-V06A-LINUX-HEADLESS-NODE-001.md): `SOURCE_CI_PASS` (`rustls` Unix TLS, `0700`/`0600` + `LoadCredential` vault, UDS + `SO_PEERCRED` IPC, headless Linux `runnermesh-agent` + `/proc` observer + `cgroup v2`/`nice` without `memory.max`, `linux-server` co-location guard, Desktop `supply_profile` editor UI, `runnermesh-node-0.6.0-rc.1-linux-x64.tar.gz`); `PRODUCTION_MUTATION=false`; real cloud Linux & live WSL2 deployment remain `LIVE_UNPROVEN` | `RM-V06B-WSL2-BRIDGE-AND-DEEP-PERCEPTION-001` (`0.6.0-rc.2`) |
 | RM-V06B-WSL2-BRIDGE-AND-DEEP-PERCEPTION-001 (`0.6.0-rc.2`) | TODO | planned | planning PR | [Goal checklist](RM-V06B-WSL2-BRIDGE-AND-DEEP-PERCEPTION-001.md): Windows ↔ WSL2 offline read-only `host-activity-hint.json` bridge, Hub `parent_node_id` shared-physical-host coordination & Desktop grouping, P1 attribution-aware CPU/memory pressure, read-only GPU observation, optional Linux workstation probes | Accepted `RM-V06A` on `main` |
 | RM-V07-DEMAND-ELASTICITY-AND-OPS-001 (`0.7.0-rc.1`) | TODO | planned | planning PR | [Goal checklist](RM-V07-DEMAND-ELASTICITY-AND-OPS-001.md): bounded demand-aware warm-target elasticity, Quiet Hours schedule weights, authenticated redacted Hub Prometheus `/metrics`, opt-in release-channel update checker & guided upgrade, Linux ARM64 cross-builds | Accepted `RM-V06B` on `main` |
 | RM-V10-GA-READINESS-AND-CONTRACT-FREEZE-001 (`1.0.0-rc.1` → `v1.0.0`) | TODO | planned | planning PR | [Goal checklist](RM-V10-GA-READINESS-AND-CONTRACT-FREEZE-001.md): v1 LTS contract freeze & backward-compatibility test suite, complete bilingual operator guides & `CHANGELOG.md`, reproducible overhead/enforcement benchmarks, end-to-end independent security audit, Owner-gated heterogeneous fleet live acceptance & `v1.0.0` Release | Accepted `RM-V07` on `main` (and Owner Gate for live cutover / Release) |
@@ -203,7 +203,7 @@ RC7_LIVE_GAMING_READBACK=UNPROVEN
 RC7_LIVE_ACTIVE_DISABLE_RESTORE=UNPROVEN
 GLOBAL_DRAIN_EXIT=NOT_MET_FAIL_CLOSED
 NEXT_TRAIN=RM-V06-V10-DELIVERY-PLAN
-NEXT_SOURCE_GOAL=RM-V06A-LINUX-HEADLESS-NODE-001
+NEXT_SOURCE_GOAL=RM-V06B-WSL2-BRIDGE-AND-DEEP-PERCEPTION-001
 V03_TARGET_CANDIDATE=0.3.0-rc.1
 V03_P0_SOURCE_STATE=ACCEPTED_PR84
 V03_MAIN=8548ea262a0f495987928ed24a2b149f20c56057
@@ -239,7 +239,10 @@ V05_NODE_ARTIFACT=17731260221
 V05_HUB_ARTIFACT=17730180853
 V05_SINGLE_HOST_HUB_LIVE_UPGRADE=OWNER_REPORTED_PASS
 V05_LIVE_MULTI_NODE_PILOT=UNPROVEN
-V06_V10_DELIVERY_PLAN=PROPOSED_FOR_OWNER_AUDIT
+V06_V10_DELIVERY_PLAN=ACCEPTED_PR92
+V06A_LINUX_HEADLESS_NODE_TARGET=0.6.0-rc.1
+V06A_SOURCE_STATUS=SOURCE_CI_PASS
+V06A_LIVE_LINUX_DEPLOYMENT=LIVE_UNPROVEN
 HEADSCALE=DEFERRED
 HUB_ARCHITECTURE=HEADLESS_MONOREPO_IMPLEMENTED
 D1_CROSS_CONTROLLER_HANDOFF=DEFERRED

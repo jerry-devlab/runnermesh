@@ -38,6 +38,10 @@ pub struct NodeHostSummary {
     pub memory_total_mib: Option<u64>,
     #[serde(default)]
     pub memory_available_mib: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_avg_1m_x100: Option<u32>,
 }
 
 /// Normalized workstation activity, power, and session freshness summary.
@@ -119,6 +123,8 @@ impl NodeSnapshot {
                 .and_then(|m| m.cpu_utilization_percent),
             memory_total_mib: snapshot.host_metrics.and_then(|m| m.memory_total_mib),
             memory_available_mib: snapshot.host_metrics.and_then(|m| m.memory_available_mib),
+            environment: snapshot.host_environment.clone(),
+            load_avg_1m_x100: snapshot.host_metrics.and_then(|m| m.load_avg_1m_x100),
         };
 
         let activity = NodeActivitySummary {
@@ -258,6 +264,8 @@ pub fn build_mesh_snapshot_upload(
             .and_then(|m| m.cpu_utilization_percent),
         memory_total_mib: snapshot.host_metrics.and_then(|m| m.memory_total_mib),
         memory_available_mib: snapshot.host_metrics.and_then(|m| m.memory_available_mib),
+        environment: snapshot.host_environment.clone(),
+        load_avg_1m_x100: snapshot.host_metrics.and_then(|m| m.load_avg_1m_x100),
     };
 
     let activity = MeshActivitySummary {
@@ -292,6 +300,22 @@ pub fn build_mesh_snapshot_upload(
         eco_qos: serialize_enum_token(&snapshot.resource_capabilities.eco_qos),
         memory_monitoring: serialize_enum_token(&snapshot.resource_capabilities.memory_monitoring),
         requires_elevation: snapshot.resource_capabilities.requires_elevation,
+        cgroup_v2_cpu_max: snapshot
+            .resource_capabilities
+            .cgroup_v2_cpu_max
+            .map(|c| serialize_enum_token(&c)),
+        cgroup_v2_memory_current: snapshot
+            .resource_capabilities
+            .cgroup_v2_memory_current
+            .map(|c| serialize_enum_token(&c)),
+        cgroup_v2_memory_high: snapshot
+            .resource_capabilities
+            .cgroup_v2_memory_high
+            .map(|c| serialize_enum_token(&c)),
+        cgroup_v2_delegation: snapshot
+            .resource_capabilities
+            .cgroup_v2_delegation
+            .map(|c| serialize_enum_token(&c)),
     };
 
     let runners = records
@@ -475,6 +499,7 @@ mod tests {
             mesh_status: crate::MeshConnectorStatus::default(),
             policy_revision: 1,
             host_metrics: None,
+            host_environment: Some("windows-workstation".to_owned()),
         };
 
         let record = RunnerRecord {

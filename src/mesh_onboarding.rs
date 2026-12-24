@@ -806,6 +806,55 @@ pub fn read_secret_from_console_or_stdin(
     res
 }
 
+/// Reads a secret in CLI mode on Unix: from piped stdin if `force_stdin` or non-TTY stdin,
+/// or via POSIX `termios` no-echo TTY prompt with RAII echo restoration.
+#[cfg(unix)]
+pub fn read_secret_from_console_or_stdin(
+    prompt: &str,
+    force_stdin: bool,
+) -> Result<CredentialLease, MeshOnboardingError> {
+    use std::io::Write;
+    use std::os::unix::io::AsRawFd;
+
+    let stdin = std::io::stdin();
+    let fd = stdin.as_raw_fd();
+    if force_stdin || unsafe { libc::isatty(fd) } == 0 {
+        return read_secret_from_reader(stdin.lock());
+    }
+
+    let mut old_termios: libc::termios = unsafe { std::mem::zeroed() };
+    if unsafe { libc::tcgetattr(fd, &mut old_termios) } != 0 {
+        return Err(MeshOnboardingError::Io("tty-no-echo-failed"));
+    }
+
+    struct TermiosGuard {
+        fd: libc::c_int,
+        old: libc::termios,
+    }
+    impl Drop for TermiosGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = libc::tcsetattr(self.fd, libc::TCSANOW, &self.old);
+            }
+        }
+    }
+
+    let _guard = TermiosGuard {
+        fd,
+        old: old_termios,
+    };
+    let mut no_echo = old_termios;
+    no_echo.c_lflag &= !libc::ECHO;
+    if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &no_echo) } != 0 {
+        return Err(MeshOnboardingError::Io("tty-no-echo-failed"));
+    }
+    let _ = write!(std::io::stderr(), "{prompt}");
+    let _ = std::io::stderr().flush();
+    let res = read_secret_from_reader(stdin.lock());
+    let _ = writeln!(std::io::stderr());
+    res
+}
+
 /// Prompts the user for a single Mesh token using the inbox Windows OS protected credential dialog
 /// (`CredUIPromptForWindowsCredentialsW`). Raw secret bytes stay strictly inside Rust memory,
 /// never touching the WebView DOM/JS renderer, IPC JSON, argv, environment, or logs, and all

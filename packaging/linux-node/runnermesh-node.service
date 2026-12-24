@@ -1,0 +1,48 @@
+[Unit]
+Description=RunnerMesh Headless Linux Node Agent (v0.6-A)
+Documentation=https://github.com/jerry-devlab/runnermesh
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=runnermesh-node
+Group=runnermesh-node
+Slice=runnermesh-runners.slice
+Delegate=cpu memory
+RuntimeDirectory=runnermesh-agent
+RuntimeDirectoryMode=0700
+StateDirectory=runnermesh-agent
+StateDirectoryMode=0700
+ConfigurationDirectory=runnermesh-agent
+ConfigurationDirectoryMode=0750
+WorkingDirectory=/var/lib/runnermesh-agent
+Environment=RUNNERMESH_CREDENTIAL_DIR=/var/lib/runnermesh-agent/credentials
+Environment=RUNNERMESH_AGENT_SOCKET=/run/runnermesh-agent/agent.sock
+ExecStart=/usr/local/bin/runnermesh-agent \
+  --config /etc/runnermesh-agent/agent.json \
+  --state-dir /var/lib/runnermesh-agent \
+  --socket /run/runnermesh-agent/agent.sock \
+  --node-profile linux-server
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=30
+
+# Optional systemd LoadCredential (zero plaintext secrets in config/env/argv):
+# LoadCredential=runnermesh-mesh-node:/etc/runnermesh-agent/secrets/mesh-node.token
+# LoadCredential=runnermesh-github-pat:/etc/runnermesh-agent/secrets/github.pat
+
+# Least-privilege hardening (keeps /proc & delegated cgroup v2 accessible to runnermesh-node)
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelModules=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

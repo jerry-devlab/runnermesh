@@ -8,7 +8,6 @@ mod async_admission;
 mod auto_policy;
 mod cli;
 mod credential;
-#[cfg(any(windows, test))]
 mod github_transport;
 mod h1_artifact;
 mod h1_live;
@@ -18,11 +17,17 @@ mod hux2_synthetic;
 mod hux_sandbox;
 mod installation;
 mod ipc;
+#[cfg(target_os = "linux")]
+pub mod linux_agent_runtime;
+pub mod linux_credential;
+pub mod linux_resource_control;
+pub mod linux_runner_observer;
 mod lrm_integration;
 mod mesh_client;
 mod mesh_connector;
 mod mesh_onboarding;
 mod model;
+pub mod node_profile;
 mod node_snapshot;
 mod observability;
 mod package;
@@ -54,6 +59,8 @@ mod scoped_admission_sim;
 mod service_control_contract;
 mod supervisor;
 mod tray;
+#[cfg(unix)]
+pub mod unix_tls;
 mod update;
 #[cfg(windows)]
 mod windows_github;
@@ -114,7 +121,7 @@ pub use credential::{
     CredentialProviderAdapter, CredentialStore, CredentialStoreError,
     WINDOWS_CREDENTIAL_MANAGER_PROVIDER,
 };
-#[cfg(windows)]
+#[cfg(any(windows, unix))]
 pub(crate) use github_transport::{
     GithubApiTransport, GithubWireClient, GithubWireError, GithubWireRequest, GithubWireResponse,
     GITHUB_API_HOST, GITHUB_API_USER_AGENT,
@@ -136,7 +143,10 @@ pub use host::{
     RecoveryDirective, RecoveryObservation, RecoveryReconstructor, RecoverySnapshot,
     RecoverySource, RecoveryTrigger, SessionState, WindowsHostSource,
 };
-pub use host_metrics::{compute_cpu_utilization_percent, HostMetricsSample, HostMetricsSampler};
+pub use host_metrics::{
+    compute_cpu_utilization_percent, parse_proc_loadavg_1m_x100, parse_proc_stat_cpu_line,
+    HostMetricsSample, HostMetricsSampler,
+};
 pub use hux2_synthetic::{
     run_hux2_synthetic_failure_matrix, run_hux2_synthetic_happy_path, Hux2SyntheticReceipt,
     SyntheticDisposition,
@@ -158,6 +168,11 @@ pub use ipc::{
 };
 #[cfg(windows)]
 pub use ipc::{AgentNativeTrayGuard, DesktopTrayOwnerGuard, VerifiedAgentConnection};
+pub use linux_credential::{
+    default_linux_credential_dir, validate_protected_credential_key, LinuxMeshCredentialStore,
+    LinuxProtectedFileCredentialProvider, ProtectedFileCredentialStore,
+    LINUX_PROTECTED_FILE_PROVIDER,
+};
 pub use lrm_integration::{
     run_lrm_synthetic_matrix, LrmOwnerPrepReceipt, LrmPrepDisposition, LrmSyntheticMatrixReport,
     LrmSyntheticMatrixRow, LRM_OWNER_PREP_SCHEMA_VERSION, LRM_SYNTHETIC_MATRIX_ID,
@@ -172,6 +187,8 @@ pub use mesh_connector::{
     BackgroundMeshConnector, InboundRemoteCommand, MeshConnectorConfig, MeshConnectorState,
     MeshConnectorStatus,
 };
+#[cfg(unix)]
+pub use mesh_onboarding::read_secret_from_console_or_stdin;
 pub use mesh_onboarding::{
     clear_viewer_config_file, default_viewer_config_path, enroll_node, import_manager_credential,
     import_viewer_credential, load_viewer_config_file, prepare_node_identity,
@@ -186,6 +203,11 @@ pub use mesh_onboarding::{
     prompt_windows_os_secret, read_secret_from_console_or_stdin, WindowsMeshCredentialStore,
 };
 pub use model::{NodeState, ParseUserModeError, UserMode};
+pub use node_profile::{
+    classify_linux_environment, detect_host_environment, DetectedHostEnvironment, NodeProfile,
+    ServerCoLocationGuard, ServerGuardConfig, ServerGuardDecision, ENV_LINUX_SERVER,
+    ENV_LINUX_WORKSTATION, ENV_LINUX_WSL2, ENV_WINDOWS_WORKSTATION,
+};
 pub use node_snapshot::{
     build_mesh_snapshot_upload, find_scoped_sync_status, NodeActivitySummary, NodeHostSummary,
     NodePolicySummary, NodeRunnerSummary, NodeSnapshot, NODE_SNAPSHOT_SCHEMA_VERSION,

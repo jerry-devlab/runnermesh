@@ -224,7 +224,26 @@ impl MeshHttpClient {
         let body = serde_json::to_vec(snapshot)
             .map_err(|_| MeshClientError::InvalidConfig("hub-encode-err"))?;
         let path = format!("/api/v1/nodes/{}/snapshot", snapshot.node_id);
-        let bytes = self.request("POST", &path, Some(node_bearer), Some(&body))?;
+        let bytes = match self.request("POST", &path, Some(node_bearer), Some(&body)) {
+            Ok(b) => b,
+            Err(MeshClientError::HttpStatus {
+                status: 400 | 422, ..
+            }) if snapshot.host.environment.is_some()
+                || snapshot.host.load_avg_1m_x100.is_some()
+                || snapshot.resource_capabilities.cgroup_v2_cpu_max.is_some()
+                || snapshot
+                    .resource_capabilities
+                    .cgroup_v2_delegation
+                    .is_some() =>
+            {
+                // Seamless rolling-upgrade fallback for strict 0.5.0-rc.1 Hubs.
+                let compat = snapshot.without_v06_extensions();
+                let compat_body = serde_json::to_vec(&compat)
+                    .map_err(|_| MeshClientError::InvalidConfig("hub-encode-err"))?;
+                self.request("POST", &path, Some(node_bearer), Some(&compat_body))?
+            }
+            Err(err) => return Err(err),
+        };
         serde_json::from_slice(&bytes)
             .map_err(|_| MeshClientError::InvalidResponse("hub-invalid-json"))
     }
@@ -427,11 +446,24 @@ impl MeshHttpClient {
                     self.timeout,
                 )?
             }
-            #[cfg(not(windows))]
+            #[cfg(unix)]
+            {
+                crate::unix_tls::execute_mesh_unix_https(
+                    &self.endpoint.host,
+                    self.endpoint.port,
+                    method,
+                    &full_path,
+                    bearer,
+                    body,
+                    self.timeout,
+                    MAX_HUB_RESPONSE_BYTES,
+                )?
+            }
+            #[cfg(not(any(windows, unix)))]
             {
                 let _ = (method, full_path, bearer, body);
                 return Err(MeshClientError::TransportUnavailable(
-                    "mesh-https-client-windows-only-in-v04a",
+                    "mesh-https-client-unsupported-platform",
                 ));
             }
         };

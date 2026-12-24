@@ -2515,6 +2515,7 @@ mod tests {
             mesh_status: crate::MeshConnectorStatus::default(),
             policy_revision: 1,
             host_metrics: None,
+            host_environment: None,
         };
         assert!(is_exit_after_drain_ready(&make(
             AdmissionLifecycleState::Drained,

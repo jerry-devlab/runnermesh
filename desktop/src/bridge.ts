@@ -333,6 +333,8 @@ export type MeshNodeSnapshotUpload = {
     cpu_utilization_percent: number | null
     memory_total_mib: number | null
     memory_available_mib: number | null
+    environment?: string | null
+    load_avg_1m_x100?: number | null
   }
   activity: {
     engine_mode: string
@@ -360,8 +362,24 @@ export type MeshNodeSnapshotUpload = {
     eco_qos: string
     memory_monitoring: string
     requires_elevation: boolean
+    cgroup_v2_cpu_max?: string | null
+    cgroup_v2_memory_current?: string | null
+    cgroup_v2_memory_high?: string | null
+    cgroup_v2_delegation?: string | null
   }
   runners: MeshRunnerSummary[]
+  supply_profile?: {
+    coordination_enabled: boolean
+    max_admitted_runners: number
+    battery_contribution_allowed: boolean
+    priority_weight: number
+    capability_tags: string[]
+    active_coordination_lease?: {
+      admit_preferred: boolean
+      remaining_secs: number
+      reason_code: string
+    } | null
+  } | null
 }
 
 export type FleetSummary = {

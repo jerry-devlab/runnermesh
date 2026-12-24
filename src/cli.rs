@@ -181,7 +181,7 @@ pub fn parse_cli(arguments: &[String]) -> Result<CliCommand, CliError> {
         [command, action] if command == "runner" && action == "status" => {
             Ok(CliCommand::RunnerStatus)
         }
-        [command] if command == "version" => Ok(CliCommand::Version),
+        [command] if command == "version" || command == "--version" => Ok(CliCommand::Version),
         args if args.first().map(String::as_str) == Some("runners") => parse_runners_cli(args),
         args if args.first().map(String::as_str) == Some("mesh") => parse_mesh_cli(args),
         _ => Err(CliError::Usage),
@@ -635,17 +635,31 @@ pub trait AgentTransport {
 #[derive(Clone, Debug)]
 pub struct LocalAgentTransport {
     timeout: Duration,
+    endpoint_override: Option<IpcEndpoint>,
 }
 
 impl LocalAgentTransport {
     pub fn new(timeout: Duration) -> Self {
-        Self { timeout }
+        Self {
+            timeout,
+            endpoint_override: None,
+        }
+    }
+
+    pub fn with_endpoint(timeout: Duration, endpoint: IpcEndpoint) -> Self {
+        Self {
+            timeout,
+            endpoint_override: Some(endpoint),
+        }
     }
 }
 
 impl AgentTransport for LocalAgentTransport {
     fn call(&self, request: IpcRequest) -> Result<IpcResponse, IpcTransportError> {
-        let endpoint = IpcEndpoint::for_current_user()?;
+        let endpoint = match &self.endpoint_override {
+            Some(ep) => ep.clone(),
+            None => IpcEndpoint::for_current_user()?,
+        };
         IpcClient::new(endpoint, self.timeout).call(request)
     }
 }
@@ -757,10 +771,15 @@ fn resolve_mesh_cli_viewer_token(
     };
     crate::validate_owned_mesh_credential_key(key)
         .map_err(|code| CliError::Mesh(crate::MeshClientError::CredentialUnavailable(code)))?;
-    #[cfg(windows)]
+    #[cfg(any(windows, unix))]
     {
         use crate::MeshTokenSource;
+        #[cfg(windows)]
         let lease = crate::WindowsMeshTokenSource
+            .resolve_token(key)
+            .map_err(CliError::Mesh)?;
+        #[cfg(unix)]
+        let lease = crate::LinuxMeshCredentialStore
             .resolve_token(key)
             .map_err(CliError::Mesh)?;
         let raw = std::str::from_utf8(lease.expose_for_transport()).map_err(|_| {
@@ -775,7 +794,7 @@ fn resolve_mesh_cli_viewer_token(
         }
         Ok(lease)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, unix)))]
     {
         let _ = key;
         Err(CliError::Mesh(
@@ -805,10 +824,15 @@ fn resolve_mesh_cli_manager_token(
     };
     crate::validate_owned_mesh_credential_key(key)
         .map_err(|code| CliError::Mesh(crate::MeshClientError::CredentialUnavailable(code)))?;
-    #[cfg(windows)]
+    #[cfg(any(windows, unix))]
     {
         use crate::MeshTokenSource;
+        #[cfg(windows)]
         let lease = crate::WindowsMeshTokenSource
+            .resolve_token(key)
+            .map_err(CliError::Mesh)?;
+        #[cfg(unix)]
+        let lease = crate::LinuxMeshCredentialStore
             .resolve_token(key)
             .map_err(CliError::Mesh)?;
         let raw = std::str::from_utf8(lease.expose_for_transport()).map_err(|_| {
@@ -823,7 +847,7 @@ fn resolve_mesh_cli_manager_token(
         }
         Ok(lease)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, unix)))]
     {
         let _ = key;
         Err(CliError::Mesh(
@@ -887,13 +911,13 @@ fn execute_mesh_cli(
                 .map(str::to_owned)
                 .unwrap_or_else(|| prepared.default_credential_key.clone());
 
-            #[cfg(windows)]
+            #[cfg(any(windows, unix))]
             let bootstrap_lease = crate::read_secret_from_console_or_stdin(
                 "Enter one-time Hub bootstrap token (rmb_..., input hidden): ",
                 bootstrap_stdin,
             )
             .map_err(CliError::Onboarding)?;
-            #[cfg(not(windows))]
+            #[cfg(not(any(windows, unix)))]
             let bootstrap_lease = {
                 let _ = bootstrap_stdin;
                 let stdin = std::io::stdin();
@@ -912,7 +936,9 @@ fn execute_mesh_cli(
 
             #[cfg(windows)]
             let store = crate::WindowsMeshCredentialStore;
-            #[cfg(not(windows))]
+            #[cfg(unix)]
+            let store = crate::LinuxMeshCredentialStore;
+            #[cfg(not(any(windows, unix)))]
             let store = crate::InMemoryMeshCredentialStore::with_write_failure();
 
             let receipt = crate::enroll_node(&req, &bootstrap_lease, &store, |mesh_cfg| {
@@ -941,13 +967,13 @@ fn execute_mesh_cli(
                 .filter(|k| !k.is_empty())
                 .unwrap_or(crate::DEFAULT_MESH_VIEWER_CREDENTIAL_KEY);
 
-            #[cfg(windows)]
+            #[cfg(any(windows, unix))]
             let viewer_lease = crate::read_secret_from_console_or_stdin(
                 "Enter read-only Hub viewer token (rmv_..., input hidden): ",
                 token_stdin,
             )
             .map_err(CliError::Onboarding)?;
-            #[cfg(not(windows))]
+            #[cfg(not(any(windows, unix)))]
             let viewer_lease = {
                 let _ = token_stdin;
                 let stdin = std::io::stdin();
@@ -956,7 +982,9 @@ fn execute_mesh_cli(
 
             #[cfg(windows)]
             let store = crate::WindowsMeshCredentialStore;
-            #[cfg(not(windows))]
+            #[cfg(unix)]
+            let store = crate::LinuxMeshCredentialStore;
+            #[cfg(not(any(windows, unix)))]
             let store = crate::InMemoryMeshCredentialStore::with_write_failure();
 
             let cfg_path = crate::default_viewer_config_path().map_err(|code| {
@@ -995,13 +1023,13 @@ fn execute_mesh_cli(
                 .filter(|k| !k.is_empty())
                 .unwrap_or(crate::DEFAULT_MESH_MANAGER_CREDENTIAL_KEY);
 
-            #[cfg(windows)]
+            #[cfg(any(windows, unix))]
             let manager_lease = crate::read_secret_from_console_or_stdin(
                 "Enter Hub manager-control token (rmm_..., input hidden): ",
                 token_stdin,
             )
             .map_err(CliError::Onboarding)?;
-            #[cfg(not(windows))]
+            #[cfg(not(any(windows, unix)))]
             let manager_lease = {
                 let _ = token_stdin;
                 let stdin = std::io::stdin();
@@ -1010,7 +1038,9 @@ fn execute_mesh_cli(
 
             #[cfg(windows)]
             let store = crate::WindowsMeshCredentialStore;
-            #[cfg(not(windows))]
+            #[cfg(unix)]
+            let store = crate::LinuxMeshCredentialStore;
+            #[cfg(not(any(windows, unix)))]
             let store = crate::InMemoryMeshCredentialStore::with_write_failure();
 
             let cfg_path = crate::default_viewer_config_path().map_err(|code| {
@@ -1128,7 +1158,16 @@ fn execute_mesh_cli(
                         CliError::Onboarding(crate::MeshOnboardingError::InvalidInput(code))
                     })?
             };
-            #[cfg(not(windows))]
+            #[cfg(unix)]
+            let deleted = {
+                use crate::MeshCredentialStore;
+                crate::LinuxMeshCredentialStore
+                    .delete_secret(key)
+                    .map_err(|code| {
+                        CliError::Onboarding(crate::MeshOnboardingError::InvalidInput(code))
+                    })?
+            };
+            #[cfg(not(any(windows, unix)))]
             let deleted = false;
             if json {
                 return render_json(&serde_json::json!({
@@ -2107,6 +2146,7 @@ mod tests {
             mesh_status: crate::MeshConnectorStatus::default(),
             policy_revision: 1,
             host_metrics: None,
+            host_environment: None,
         }
     }
 

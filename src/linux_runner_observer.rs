@@ -1,0 +1,442 @@
+//! Linux `/proc` & `.runner` official GitHub Runner discovery and observation (ADR 0010 / v0.6-A G03).
+//!
+//! Safety & ownership invariants:
+//! - Strictly read-only observation of official GitHub Runner `.runner` metadata and `/proc/<pid>`.
+//! - Verifies exact execution UID (`uid == geteuid()`) and owned work-root before claiming
+//!   control authority; never weakens Git `safe.directory` or reuses active work roots across UIDs.
+//! - Cross-UID or external systemd units (`actions.runner.*.service`) degrade explicitly to
+//!   `OBSERVE_ONLY` and preserve fail-closed global drain semantics.
+//! - Never sends SIGTERM/SIGKILL to any `Runner.Worker` process.
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    ConnectionEvidence, ExecutionIdentityEvidence, OwnershipEvidence, RunnerLocalEvidence,
+    RunnerSource,
+};
+
+/// Parsed `.runner` metadata from an official Linux GitHub Runner home directory.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct LinuxRunnerMetadata {
+    #[serde(rename = "agentId")]
+    pub agent_id: u64,
+    #[serde(rename = "agentName")]
+    pub agent_name: String,
+    #[serde(rename = "gitHubUrl")]
+    pub github_url: String,
+    #[serde(rename = "workFolder")]
+    pub work_folder: String,
+}
+
+/// Parses an official `.runner` JSON file, tolerating an optional UTF-8 BOM.
+pub fn parse_runner_metadata_json(raw: &str) -> Result<LinuxRunnerMetadata, &'static str> {
+    let trimmed = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let parsed: LinuxRunnerMetadata =
+        serde_json::from_str(trimmed).map_err(|_| "linux-runner-metadata-invalid")?;
+    if parsed.agent_id == 0
+        || parsed.agent_name.trim().is_empty()
+        || parsed.github_url.trim().is_empty()
+        || parsed.work_folder.trim().is_empty()
+    {
+        return Err("linux-runner-metadata-incomplete");
+    }
+    Ok(parsed)
+}
+
+/// Parsed fields from `/proc/<pid>/{cmdline,cwd,status,stat}` for one Linux process.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LinuxProcEntry {
+    pub pid: u32,
+    pub ppid: u32,
+    pub uid: u32,
+    pub start_ticks: u64,
+    pub vm_rss_bytes: Option<u64>,
+    pub cmdline: Vec<String>,
+    pub cwd: Option<PathBuf>,
+}
+
+/// Parses `/proc/<pid>/status` to extract `(uid, ppid, vm_rss_bytes)`.
+pub fn parse_proc_status(content: &str) -> Option<(u32, u32, Option<u64>)> {
+    let mut uid = None;
+    let mut ppid = None;
+    let mut vm_rss_bytes = None;
+    for line in content.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            // Format: real effective saved fs — use effective UID (2nd field) or real (1st).
+            let mut parts = rest.split_whitespace();
+            let real = parts.next().and_then(|v| v.parse::<u32>().ok());
+            let eff = parts.next().and_then(|v| v.parse::<u32>().ok());
+            uid = eff.or(real);
+        } else if let Some(rest) = line.strip_prefix("PPid:") {
+            ppid = rest
+                .split_whitespace()
+                .next()
+                .and_then(|v| v.parse::<u32>().ok());
+        } else if let Some(rest) = line.strip_prefix("VmRSS:") {
+            vm_rss_bytes = rest
+                .split_whitespace()
+                .next()
+                .and_then(|v| v.parse::<u64>().ok())
+                .map(|kib| kib.saturating_mul(1024));
+        }
+    }
+    Some((uid?, ppid.unwrap_or(0), vm_rss_bytes))
+}
+
+/// Parses `/proc/<pid>/stat` to extract `starttime` (field 22, immune to spaces/parens in comm).
+pub fn parse_proc_stat_start_ticks(content: &str) -> Option<u64> {
+    let close_paren = content.rfind(')')?;
+    let after = content.get(close_paren + 1..)?.trim_start();
+    // Fields after `)`: 0=state(3), 1=ppid(4), ..., 19=starttime(22).
+    after.split_whitespace().nth(19)?.parse::<u64>().ok()
+}
+
+/// Parses NUL-delimited `/proc/<pid>/cmdline` bytes.
+pub fn parse_proc_cmdline(raw: &[u8]) -> Vec<String> {
+    raw.split(|&b| b == 0)
+        .filter(|slice| !slice.is_empty())
+        .map(|slice| String::from_utf8_lossy(slice).into_owned())
+        .collect()
+}
+
+/// Observed process & ownership state for one Linux GitHub Runner home.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LinuxRunnerProcessObservation {
+    pub listener_pid: Option<u32>,
+    pub listener_uid: Option<u32>,
+    pub worker_pid: Option<u32>,
+    pub worker_uid: Option<u32>,
+    pub worker_start_ticks: Option<u64>,
+    pub worker_vm_rss_bytes: Option<u64>,
+    pub descendant_pids: Vec<(u32, u64)>,
+    pub cross_uid_external: bool,
+    pub ownership_verified: bool,
+}
+
+fn entry_matches_runner_home(
+    entry: &LinuxProcEntry,
+    runner_home: &Path,
+    binary_token: &str,
+) -> bool {
+    let home_str = runner_home.to_string_lossy();
+    let has_bin = entry.cmdline.iter().any(|arg| arg.contains(binary_token));
+    if !has_bin {
+        return false;
+    }
+    let cmdline_matches_home = entry
+        .cmdline
+        .iter()
+        .any(|arg| arg.starts_with(home_str.as_ref()) || arg.contains(&format!("{home_str}/")));
+    let cwd_matches_home = entry
+        .cwd
+        .as_deref()
+        .is_some_and(|cwd| cwd == runner_home || cwd.starts_with(runner_home));
+    cmdline_matches_home || cwd_matches_home
+}
+
+/// Pure classifier mapping a `/proc` snapshot + current UID + path ownership onto exact Runner state.
+pub fn classify_linux_runner_processes(
+    runner_home: &Path,
+    current_uid: u32,
+    paths_owned_by_current_uid: bool,
+    entries: &[LinuxProcEntry],
+) -> LinuxRunnerProcessObservation {
+    let listener = entries
+        .iter()
+        .find(|e| entry_matches_runner_home(e, runner_home, "Runner.Listener"));
+    let worker = entries
+        .iter()
+        .find(|e| entry_matches_runner_home(e, runner_home, "Runner.Worker"));
+
+    let cross_uid_listener = listener.is_some_and(|l| l.uid != current_uid);
+    let cross_uid_worker = worker.is_some_and(|w| w.uid != current_uid);
+    let cross_uid_external = cross_uid_listener || cross_uid_worker || !paths_owned_by_current_uid;
+
+    let mut descendant_pids = Vec::new();
+    if let Some(w) = worker {
+        if w.uid == current_uid && paths_owned_by_current_uid {
+            // BFS over same-UID descendants of the verified Worker PID.
+            let mut frontier = vec![w.pid];
+            let mut visited = std::collections::BTreeSet::new();
+            visited.insert(w.pid);
+            while let Some(parent) = frontier.pop() {
+                for e in entries {
+                    if e.ppid == parent && e.uid == current_uid && visited.insert(e.pid) {
+                        descendant_pids.push((e.pid, e.start_ticks));
+                        frontier.push(e.pid);
+                    }
+                }
+            }
+        }
+    }
+
+    LinuxRunnerProcessObservation {
+        listener_pid: listener.map(|l| l.pid),
+        listener_uid: listener.map(|l| l.uid),
+        worker_pid: worker.map(|w| w.pid),
+        worker_uid: worker.map(|w| w.uid),
+        worker_start_ticks: worker.map(|w| w.start_ticks),
+        worker_vm_rss_bytes: worker.and_then(|w| w.vm_rss_bytes),
+        descendant_pids,
+        cross_uid_external,
+        ownership_verified: paths_owned_by_current_uid && !cross_uid_listener && !cross_uid_worker,
+    }
+}
+
+/// Scans `/proc` read-only on Linux for candidate processes.
+#[cfg(target_os = "linux")]
+pub fn scan_linux_proc_entries() -> Result<Vec<LinuxProcEntry>, &'static str> {
+    let mut out = Vec::new();
+    let dir = std::fs::read_dir("/proc").map_err(|_| "linux-proc-unreadable")?;
+    for entry in dir.flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        let proc_dir = entry.path();
+        let Ok(status_str) = std::fs::read_to_string(proc_dir.join("status")) else {
+            continue;
+        };
+        let Some((uid, ppid, vm_rss_bytes)) = parse_proc_status(&status_str) else {
+            continue;
+        };
+        let Ok(stat_str) = std::fs::read_to_string(proc_dir.join("stat")) else {
+            continue;
+        };
+        let Some(start_ticks) = parse_proc_stat_start_ticks(&stat_str) else {
+            continue;
+        };
+        let cmdline = std::fs::read(proc_dir.join("cmdline"))
+            .map(|b| parse_proc_cmdline(&b))
+            .unwrap_or_default();
+        let cwd = std::fs::read_link(proc_dir.join("cwd")).ok();
+        out.push(LinuxProcEntry {
+            pid,
+            ppid,
+            uid,
+            start_ticks,
+            vm_rss_bytes,
+            cmdline,
+            cwd,
+        });
+    }
+    Ok(out)
+}
+
+/// Read-only `RunnerSource` implementation for Linux `/proc` + `.runner` observation.
+#[derive(Clone, Debug)]
+pub struct LinuxRunnerSource {
+    runner_home: Option<PathBuf>,
+}
+
+impl LinuxRunnerSource {
+    pub fn new(runner_home: Option<PathBuf>) -> Self {
+        Self { runner_home }
+    }
+
+    pub fn observe_processes(&self) -> Option<LinuxRunnerProcessObservation> {
+        let home = self.runner_home.as_deref()?;
+        #[cfg(target_os = "linux")]
+        {
+            let canonical_home = std::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
+            let entries = scan_linux_proc_entries().ok()?;
+            let current_uid = unsafe { libc::geteuid() };
+            let owned = crate::verify_path_and_ancestor_ownership(&canonical_home);
+            Some(classify_linux_runner_processes(
+                &canonical_home,
+                current_uid,
+                owned,
+                &entries,
+            ))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = home;
+            None
+        }
+    }
+}
+
+impl RunnerSource for LinuxRunnerSource {
+    fn collect(&self) -> RunnerLocalEvidence {
+        let Some(ref home) = self.runner_home else {
+            return RunnerLocalEvidence {
+                runner_home: None,
+                metadata_present: false,
+                listener_present: false,
+                worker_present: false,
+                execution_identity: ExecutionIdentityEvidence::Unknown,
+                work_root: OwnershipEvidence::Unknown,
+                connection: ConnectionEvidence::NotConfigured,
+            };
+        };
+
+        let runner_file = home.join(".runner");
+        let meta = std::fs::read_to_string(&runner_file)
+            .ok()
+            .and_then(|raw| parse_runner_metadata_json(&raw).ok());
+        let Some(meta) = meta else {
+            return RunnerLocalEvidence {
+                runner_home: Some(home.clone()),
+                metadata_present: false,
+                listener_present: false,
+                worker_present: false,
+                execution_identity: ExecutionIdentityEvidence::Unknown,
+                work_root: OwnershipEvidence::Unknown,
+                connection: ConnectionEvidence::Insufficient,
+            };
+        };
+
+        let work_root = home.join(&meta.work_folder);
+        let home_owned = crate::verify_path_and_ancestor_ownership(home);
+        let work_owned = crate::verify_path_and_ancestor_ownership(&work_root);
+        let paths_owned = home_owned && work_owned;
+
+        let Some(proc_obs) = self.observe_processes() else {
+            return RunnerLocalEvidence {
+                runner_home: Some(home.clone()),
+                metadata_present: true,
+                listener_present: false,
+                worker_present: false,
+                execution_identity: ExecutionIdentityEvidence::Unknown,
+                work_root: if paths_owned {
+                    OwnershipEvidence::Verified
+                } else {
+                    OwnershipEvidence::Unknown
+                },
+                connection: ConnectionEvidence::Insufficient,
+            };
+        };
+
+        let listener_present = proc_obs.listener_pid.is_some();
+        let worker_present = proc_obs.worker_pid.is_some();
+
+        let execution_identity = if proc_obs.cross_uid_external {
+            ExecutionIdentityEvidence::Mismatch
+        } else if proc_obs.ownership_verified {
+            ExecutionIdentityEvidence::Verified
+        } else {
+            ExecutionIdentityEvidence::Unknown
+        };
+
+        let work_root_evidence = if paths_owned {
+            OwnershipEvidence::Verified
+        } else {
+            OwnershipEvidence::NotOwned
+        };
+
+        let connection = if listener_present || worker_present {
+            ConnectionEvidence::Connected
+        } else {
+            ConnectionEvidence::Disconnected
+        };
+
+        RunnerLocalEvidence {
+            runner_home: Some(home.clone()),
+            metadata_present: true,
+            listener_present,
+            worker_present,
+            execution_identity,
+            work_root: work_root_evidence,
+            connection,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_runner_metadata_and_proc_files() {
+        let raw = "\u{feff}{\"agentId\": 42, \"agentName\": \"linux-ci-01\", \"gitHubUrl\": \"https://github.com/example/repo\", \"workFolder\": \"_work\"}";
+        let meta = parse_runner_metadata_json(raw).unwrap();
+        assert_eq!(meta.agent_id, 42);
+        assert_eq!(meta.agent_name, "linux-ci-01");
+        assert_eq!(meta.work_folder, "_work");
+
+        let status =
+            "Name:\tRunner.Worker\nPPid:\t1000\nUid:\t1001\t1001\t1001\t1001\nVmRSS:\t  65536 kB\n";
+        let (uid, ppid, rss) = parse_proc_status(status).unwrap();
+        assert_eq!(uid, 1001);
+        assert_eq!(ppid, 1000);
+        assert_eq!(rss, Some(65536 * 1024));
+
+        // Process comm with spaces and parentheses must still parse field 22 (starttime).
+        let stat = "1234 (Runner (Worker)) S 1000 1000 1000 0 -1 4194304 1 2 3 4 5 6 7 8 20 0 1 0 987654 100 10";
+        assert_eq!(parse_proc_stat_start_ticks(stat), Some(987654));
+
+        let cmd =
+            parse_proc_cmdline(b"/opt/runner/bin/Runner.Worker\x00spawnclient\x0010\x0011\x00");
+        assert_eq!(
+            cmd,
+            vec!["/opt/runner/bin/Runner.Worker", "spawnclient", "10", "11"]
+        );
+    }
+
+    #[test]
+    fn classifies_owned_worker_tree_and_degrades_cross_uid_external_service() {
+        let home = Path::new("/srv/runner-a");
+        let owned_entries = vec![
+            LinuxProcEntry {
+                pid: 100,
+                ppid: 1,
+                uid: 1001,
+                start_ticks: 10,
+                vm_rss_bytes: Some(20_000_000),
+                cmdline: vec![
+                    "/srv/runner-a/bin/Runner.Listener".to_owned(),
+                    "run".to_owned(),
+                ],
+                cwd: Some(home.to_path_buf()),
+            },
+            LinuxProcEntry {
+                pid: 200,
+                ppid: 100,
+                uid: 1001,
+                start_ticks: 20,
+                vm_rss_bytes: Some(80_000_000),
+                cmdline: vec![
+                    "/srv/runner-a/bin/Runner.Worker".to_owned(),
+                    "spawnclient".to_owned(),
+                ],
+                cwd: Some(home.to_path_buf()),
+            },
+            LinuxProcEntry {
+                pid: 201,
+                ppid: 200,
+                uid: 1001,
+                start_ticks: 25,
+                vm_rss_bytes: Some(40_000_000),
+                cmdline: vec!["cargo".to_owned(), "build".to_owned()],
+                cwd: Some(home.join("_work")),
+            },
+            // Unrelated process owned by another user must never be collected.
+            LinuxProcEntry {
+                pid: 999,
+                ppid: 1,
+                uid: 0,
+                start_ticks: 5,
+                vm_rss_bytes: Some(10_000_000),
+                cmdline: vec!["nginx".to_owned()],
+                cwd: Some(PathBuf::from("/")),
+            },
+        ];
+
+        let obs = classify_linux_runner_processes(home, 1001, true, &owned_entries);
+        assert_eq!(obs.listener_pid, Some(100));
+        assert_eq!(obs.worker_pid, Some(200));
+        assert_eq!(obs.worker_start_ticks, Some(20));
+        assert_eq!(obs.descendant_pids, vec![(201, 25)]);
+        assert!(obs.ownership_verified);
+        assert!(!obs.cross_uid_external);
+
+        // Cross-UID external runner degrades to OBSERVE_ONLY (`cross_uid_external = true`).
+        let cross_obs = classify_linux_runner_processes(home, 2000, true, &owned_entries);
+        assert!(cross_obs.cross_uid_external);
+        assert!(!cross_obs.ownership_verified);
+        assert!(cross_obs.descendant_pids.is_empty());
+    }
+}

@@ -42,10 +42,12 @@
     classifyMeshError,
     commandStatusLabels,
     connectorStateLabels,
+    environmentBadgeLabel,
     filterMeshNodes,
     formatOptionalMetric,
     formatRemoteCommandKind,
     meshHealthLabels,
+    parseCapabilityTags,
     presenceLabels,
     reachabilityLabels,
     validateHubUrl,
@@ -100,6 +102,7 @@
 
   // Separate local Agent outbound publish configuration & guided enrollment state (opt-in, default disabled).
   let publishDraft = $state<MeshConnectorConfig | null>(null)
+  let publishTagsText = $state('')
   let publishDirty = $state(false)
   let publishValidation = $state('')
   let publishError = $state('')
@@ -118,7 +121,14 @@
   $effect(() => {
     const incoming = snapshot?.mesh_config
     if (incoming && !publishDirty) {
-      publishDraft = { ...incoming }
+      publishDraft = {
+        ...incoming,
+        priority_weight: incoming.priority_weight ?? 100,
+        max_admitted_runners: incoming.max_admitted_runners ?? 1,
+        battery_contribution_allowed: incoming.battery_contribution_allowed ?? false,
+        capability_tags: [...(incoming.capability_tags ?? [])],
+      }
+      publishTagsText = (incoming.capability_tags ?? []).join(', ')
       publishValidation = ''
     }
   })
@@ -568,6 +578,10 @@
       node_id: publishDraft.node_id?.trim() || null,
       display_alias: publishDraft.display_alias?.trim() || null,
       credential_key: publishDraft.credential_key?.trim() || null,
+      priority_weight: publishDraft.priority_weight ?? 100,
+      max_admitted_runners: publishDraft.max_admitted_runners ?? 1,
+      battery_contribution_allowed: publishDraft.battery_contribution_allowed ?? false,
+      capability_tags: parseCapabilityTags(publishTagsText),
     }
     const ok = await onRun(
       { action: 'set-mesh-config', config: payload },
@@ -724,7 +738,12 @@
           <button class="runner-item" aria-pressed={item.node_id === activeNode?.node_id} onclick={() => selectNode(item.node_id)}>
             <span class="runner-icon" aria-hidden="true">◈</span>
             <span class="row-text">
-              <strong>{item.display_alias ?? item.node_id}</strong>
+              <strong>
+                {item.display_alias ?? item.node_id}
+                {#if item.latest_snapshot}
+                  <span class="status" data-state="UNKNOWN">{environmentBadgeLabel(item.latest_snapshot.host.environment, item.latest_snapshot.host.os, locale)}</span>
+                {/if}
+              </strong>
               <small><code>{item.node_id}</code> · {item.latest_snapshot?.agent_version ?? '—'}</small>
               <small>
                 <span class="status" data-state={item.presence}>{presenceLabels[locale][item.presence]}</span>
@@ -768,11 +787,14 @@
           <div><dt>{isEn ? 'Hub Last Receipt' : 'Hub 最近接收'}</dt><dd>{formatTs(activeNode.received_at_unix_ms)}{activeNode.age_seconds !== null ? ` (${activeNode.age_seconds}s)` : ''}</dd></div>
           <div><dt>{isEn ? 'Session Epoch / Seq' : '会话纪元 / 序号'}</dt><dd>epoch {activeNode.current_session_epoch} · seq {activeNode.last_sequence}</dd></div>
           {#if snap}
-            <div><dt>{isEn ? 'Agent & Host' : 'Agent 与宿主'}</dt><dd>{snap.agent_version} · {snap.host.os}/{snap.host.arch} · {snap.host.logical_cpu_count} CPUs</dd></div>
-            <div><dt>{isEn ? 'Host Telemetry' : '宿主资源观测'}</dt><dd>CPU {formatOptionalMetric(snap.host.cpu_utilization_percent, '%', locale)} · Mem {formatOptionalMetric(snap.host.memory_available_mib, 'MiB', locale)} / {formatOptionalMetric(snap.host.memory_total_mib, 'MiB', locale)}</dd></div>
+            <div><dt>{isEn ? 'Agent & Host' : 'Agent 与宿主'}</dt><dd>{snap.agent_version} · {environmentBadgeLabel(snap.host.environment, snap.host.os, locale)} ({snap.host.os}/{snap.host.arch}) · {snap.host.logical_cpu_count} CPUs</dd></div>
+            <div><dt>{isEn ? 'Host Telemetry' : '宿主资源观测'}</dt><dd>CPU {formatOptionalMetric(snap.host.cpu_utilization_percent, '%', locale)}{snap.host.load_avg_1m_x100 != null ? ` · Load ${(snap.host.load_avg_1m_x100 / 100).toFixed(2)}` : ''} · Mem {formatOptionalMetric(snap.host.memory_available_mib, 'MiB', locale)} / {formatOptionalMetric(snap.host.memory_total_mib, 'MiB', locale)}</dd></div>
             <div><dt>{isEn ? 'Health / Mode' : '健康 / 模式'}</dt><dd>{meshHealthLabels[locale][snap.health]} · {snap.policy.user_mode} ({snap.activity.effective_activity}) · {snap.activity.power_context}</dd></div>
             <div><dt>{isEn ? 'Desired vs Achieved Admission' : '目标准入 vs 实际达成'}</dt><dd>{snap.policy.allow_new_work ? (isEn ? 'ALLOW' : '允许新任务') : (isEn ? 'WITHDRAW' : '撤回准入')} · {snap.policy.desired_node_state} / {snap.policy.achieved_node_state ?? (isEn ? 'UNKNOWN' : '未知')} (<code>{snap.policy.reason_code}</code>)</dd></div>
-            <div><dt>{isEn ? 'Resource Capabilities' : '资源控制能力'}</dt><dd>CPU {snap.resource_capabilities.job_object_cpu_rate} · EcoQoS {snap.resource_capabilities.eco_qos} · {snap.policy.resource_control_enabled ? snap.policy.active_resource_profile : (isEn ? 'Observe Only' : '仅观察')}</dd></div>
+            <div><dt>{isEn ? 'Resource Capabilities' : '资源控制能力'}</dt><dd>{snap.host.os === 'linux' ? `cgroup v2 CPU ${snap.resource_capabilities.cgroup_v2_cpu_max ?? 'UNKNOWN'} · Delegation ${snap.resource_capabilities.cgroup_v2_delegation ?? 'UNKNOWN'}` : `CPU ${snap.resource_capabilities.job_object_cpu_rate} · EcoQoS ${snap.resource_capabilities.eco_qos}`} · {snap.policy.resource_control_enabled ? snap.policy.active_resource_profile : (isEn ? 'Observe Only' : '仅观察')}</dd></div>
+            {#if snap.supply_profile}
+              <div><dt>{isEn ? 'Supply Profile' : '供给配置'}</dt><dd>{isEn ? 'Weight' : '权重'} {snap.supply_profile.priority_weight} · {isEn ? 'Max Runners' : '最大准入'} {snap.supply_profile.max_admitted_runners} · {isEn ? 'Battery' : '电池贡献'} {snap.supply_profile.battery_contribution_allowed ? (isEn ? 'Yes' : '允许') : (isEn ? 'No' : '禁止')}{#if snap.supply_profile.capability_tags.length} · <code>{snap.supply_profile.capability_tags.join(', ')}</code>{/if}</dd></div>
+            {/if}
             <div><dt>{isEn ? 'Remote Control / Policy Rev' : '远程管理授权 / 策略版本'}</dt><dd>{snap.policy.remote_control_enabled ? (isEn ? 'OPTED IN' : '节点已开启授权') : (isEn ? 'OFF (Observe Only)' : '关闭（仅观测）')} · rev {snap.policy.policy_revision ?? 0}</dd></div>
           {:else}
             <div><dt>{isEn ? 'Snapshot' : '快照'}</dt><dd>{isEn ? 'Registered, awaiting first snapshot' : '已注册，尚未收到首条快照'}</dd></div>
@@ -1043,7 +1065,35 @@
           <input type="number" min="5" max="120" value={publishDraft.heartbeat_interval_secs}
             oninput={(e) => { if (publishDraft) { publishDraft.heartbeat_interval_secs = Number.parseInt(e.currentTarget.value, 10) || 15; markPublishDirty() } }} />
         </label>
+        <label>
+          {isEn ? 'Priority Weight (1–1000)' : '协调优先级权重（1–1000）'}
+          <input type="number" min="1" max="1000" value={publishDraft.priority_weight ?? 100}
+            oninput={(e) => { if (publishDraft) { publishDraft.priority_weight = Number.parseInt(e.currentTarget.value, 10); markPublishDirty() } }} />
+        </label>
+        <label>
+          {isEn ? 'Max Admitted Runners (0–16)' : '最大同时准入 Runner 数（0–16）'}
+          <input type="number" min="0" max="16" value={publishDraft.max_admitted_runners ?? 1}
+            oninput={(e) => { if (publishDraft) { publishDraft.max_admitted_runners = Number.parseInt(e.currentTarget.value, 10); markPublishDirty() } }} />
+        </label>
+        <label>
+          {isEn ? 'Capability Tags (comma-separated, max 8)' : '能力标签（逗号分隔，最多 8 个）'}
+          <input type="text" placeholder="windows-x64, rust, gpu" value={publishTagsText}
+            oninput={(e) => {
+              publishTagsText = e.currentTarget.value
+              if (publishDraft) {
+                publishDraft.capability_tags = parseCapabilityTags(publishTagsText)
+                markPublishDirty()
+              }
+            }} />
+        </label>
       </div>
+      <label class="check">
+        <input type="checkbox" checked={publishDraft.battery_contribution_allowed ?? false} disabled={busy}
+          onchange={(e) => { if (publishDraft) { publishDraft.battery_contribution_allowed = e.currentTarget.checked; markPublishDirty() } }} />
+        {isEn
+          ? 'Allow coordination to select this node while on battery power (off by default)'
+          : '允许容量协调在电池供电时选择本节点（默认关闭）'}
+      </label>
       <label class="check">
         <input type="checkbox" checked={publishDraft.allow_insecure_loopback} disabled={busy}
           onchange={(e) => { if (publishDraft) { publishDraft.allow_insecure_loopback = e.currentTarget.checked; markPublishDirty() } }} />

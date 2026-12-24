@@ -195,10 +195,77 @@ export function validateViewerConfig(cfg: MeshViewerConfig, locale: UiLocale = '
   return null
 }
 
+export function environmentBadgeLabel(
+  environment: string | null | undefined,
+  os: string | null | undefined,
+  locale: UiLocale = 'zh',
+): string {
+  switch (environment) {
+    case 'linux-server':
+      return locale === 'en' ? 'Linux Server' : 'Linux 服务器'
+    case 'linux-wsl2':
+      return 'WSL2'
+    case 'linux-workstation':
+      return locale === 'en' ? 'Linux Workstation' : 'Linux 工作站'
+    case 'windows-workstation':
+      return 'Windows'
+    default:
+      if (os === 'windows') return 'Windows'
+      if (os === 'linux') return 'Linux'
+      return locale === 'en' ? 'Unknown OS' : '未知系统'
+  }
+}
+
+export function parseCapabilityTags(raw: string): string[] {
+  return raw
+    .split(',')
+    .map((t) => t.trim())
+    .filter((t) => t.length > 0)
+}
+
+export function validateSupplyProfile(cfg: MeshConnectorConfig, locale: UiLocale = 'zh'): string | null {
+  const weight = cfg.priority_weight ?? 100
+  if (!Number.isInteger(weight) || weight < 1 || weight > 1000) {
+    return locale === 'en'
+      ? 'Priority weight must be an integer between 1 and 1000'
+      : '优先级权重必须是 1 至 1000 之间的整数'
+  }
+  const budget = cfg.max_admitted_runners ?? 1
+  if (!Number.isInteger(budget) || budget < 0 || budget > 16) {
+    return locale === 'en'
+      ? 'Max admitted runners must be an integer between 0 and 16'
+      : '最大准入 Runner 数必须是 0 至 16 之间的整数'
+  }
+  const tags = cfg.capability_tags ?? []
+  if (tags.length > 8) {
+    return locale === 'en'
+      ? 'At most 8 capability tags are allowed'
+      : '最多允许配置 8 个能力标签'
+  }
+  const seen = new Set<string>()
+  const tagPattern = /^[a-z0-9][a-z0-9_-]{0,31}$/
+  for (const tag of tags) {
+    if (looksLikeRawSecret(tag) || !tagPattern.test(tag)) {
+      return locale === 'en'
+        ? `Invalid capability tag "${tag}" (use lowercase letters, digits, "-" or "_", max 32 chars, no secrets)`
+        : `能力标签「${tag}」无效（仅限小写字母、数字、- 或 _，最长 32 字符，禁止令牌）`
+    }
+    if (seen.has(tag)) {
+      return locale === 'en'
+        ? `Duplicate capability tag "${tag}"`
+        : `能力标签「${tag}」重复`
+    }
+    seen.add(tag)
+  }
+  return null
+}
+
 export function validatePublishConfig(cfg: MeshConnectorConfig, locale: UiLocale = 'zh'): string | null {
   if (!Number.isInteger(cfg.heartbeat_interval_secs) || cfg.heartbeat_interval_secs < 5 || cfg.heartbeat_interval_secs > 120) {
     return locale === 'en' ? 'Heartbeat interval must be 5–120 seconds' : '心跳间隔必须在 5 至 120 秒之间'
   }
+  const supplyErr = validateSupplyProfile(cfg, locale)
+  if (supplyErr) return supplyErr
   if (cfg.hub_url && cfg.hub_url.trim()) {
     const urlErr = validateHubUrl(cfg.hub_url, cfg.allow_insecure_loopback, locale)
     if (urlErr) return urlErr
