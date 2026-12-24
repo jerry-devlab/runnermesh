@@ -3,6 +3,7 @@
 use std::{
     io::{Read, Write},
     net::TcpListener,
+    path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -13,10 +14,14 @@ use std::{
 
 use runnermesh::{
     AdmissionControlSnapshot, AdmissionDecision, AgentCommand, AgentCore, AgentHealth,
-    AgentObservation, AgentObserver, AgentReconciler, BuildProvenance, DesiredAdmissionState,
-    HardSafetyState, MemoryConfigStore, MeshConnectorConfig, ProbeHealth, ProbeId,
-    ProbeRuntimeState, ProbeSnapshot, ReasonCode, RunnerPhase, SyntheticMeshTokenSource,
-    SystemPreferences, UserMode, ZenOverride,
+    AgentObservation, AgentObserver, AgentReconciler, BuildProvenance, CredentialReference,
+    DesiredAdmissionState, DiscoveredLifecycle, EnrollmentState, HardSafetyState,
+    MemoryConfigStore, MemoryRegistryStore, MeshConnectorConfig, OpaqueIdentityReference,
+    PerRunnerDesired, PerRunnerObservation, PerRunnerPlan, ProbeHealth, ProbeId, ProbeRuntimeState,
+    ProbeSnapshot, ReasonCode, RegistrationScope, RegistryBackendBinding, RegistryStore,
+    RunnerPhase, RunnerRecord, RunnerRegistry, SyntheticMeshTokenSource, SystemPreferences,
+    UserMode, ZenOverride, WINDOWS_CREDENTIAL_MANAGER_PROVIDER,
+    WINDOWS_SID_SHA256_IDENTITY_PROVIDER,
 };
 use runnermesh_protocol::{
     CommandReceiptRequest, MeshCommandStatus, MeshRemoteCommandKind, MeshRemoteCommandRecord,
@@ -183,8 +188,39 @@ fn v05_agent_enforces_coordination_opt_in_local_zen_and_surplus_pause() {
         }
     });
 
+    let mut registry = RunnerRegistry::default();
+    registry.records.push(RunnerRecord {
+        local_runner_key: "runner-v05-user".to_owned(),
+        expected_runner_name: "SAMPLE-V05-RUNNER".to_owned(),
+        runner_id: 5001,
+        registration_scope: RegistrationScope::Repository {
+            owner: "example-org".to_owned(),
+            repository: "example-repo".to_owned(),
+        },
+        runner_home: PathBuf::from(r"C:\runners\sample-v05"),
+        work_root: PathBuf::from(r"C:\runners\work-v05"),
+        backend: RegistryBackendBinding::UserSession,
+        execution_identity_ref: OpaqueIdentityReference::new(
+            WINDOWS_SID_SHA256_IDENTITY_PROVIDER,
+            "c".repeat(64),
+        )
+        .unwrap(),
+        enrollment_state: EnrollmentState::Enrolled,
+        desired_enabled: true,
+        managed_admission: true,
+        credential_ref: Some(
+            CredentialReference::new(
+                WINDOWS_CREDENTIAL_MANAGER_PROVIDER.to_owned(),
+                "runnermesh-sample-v05-cred".to_owned(),
+            )
+            .unwrap(),
+        ),
+    });
+    let registry_store = MemoryRegistryStore::default();
+    registry_store.save(&registry).unwrap();
+
     let store = MemoryConfigStore::default();
-    let mut core = AgentCore::new(
+    let mut core = AgentCore::with_registry_store(
         StaticObserver::idle(),
         NoopReconciler,
         store,
@@ -194,12 +230,15 @@ fn v05_agent_enforces_coordination_opt_in_local_zen_and_surplus_pause() {
             channel: "rc".to_owned(),
             target: "x86_64-pc-windows-msvc".to_owned(),
         },
+        Box::new(registry_store),
     )
     .unwrap()
     .with_mesh_token_source(Arc::new(SyntheticMeshTokenSource::new(format!(
         "rmn_{}",
         "a".repeat(64)
     ))));
+    // Confirm default Auto Lite (enhanced_enabled == false) is exercised!
+    assert!(!core.config().auto_policy.enhanced_enabled);
 
     // Enable mesh + remote_control, but leave coordination_enabled = false first.
     let mut cfg = MeshConnectorConfig {
@@ -289,10 +328,59 @@ fn v05_agent_enforces_coordination_opt_in_local_zen_and_surplus_pause() {
     assert_eq!(r2.observed_allow_new_work, Some(false));
     let snap = core.observe_decide_reconcile().unwrap();
     assert!(!snap.admission.allow_new_work);
+    assert!(snap.admission.drain_requested);
     assert_eq!(
         snap.admission.reason_code.as_str(),
         "coordination-surplus-paused"
     );
+
+    // 2b. Default Auto Lite reconcile_runners() MUST honor the coordination pause lease
+    // and emit PerRunnerPlan::WithdrawSelector when selector is currently advertised!
+    let obs_advertised = vec![PerRunnerObservation {
+        local_runner_key: "runner-v05-user".to_owned(),
+        ownership_verified: true,
+        lifecycle: DiscoveredLifecycle::Listening,
+        worker_present: false,
+        selector_present: Some(true),
+        selector_observation_unknown: false,
+        remote_busy: Some(false),
+        process_evidence_complete: true,
+        legacy_generic_label_routing: false,
+        same_scope_managed_collision: false,
+        scm_state: None,
+        listener_state: Some(DiscoveredLifecycle::Listening),
+        reason_code: None,
+    }];
+    let paused_report = core.reconcile_runners(&obs_advertised);
+    assert_eq!(paused_report.results.len(), 1);
+    assert_eq!(paused_report.results[0].desired, PerRunnerDesired::Drained);
+    assert_eq!(
+        paused_report.results[0].plan,
+        PerRunnerPlan::WithdrawSelector
+    );
+
+    // 2c. Disabling remote_control_enabled (while coordination_enabled stays true) MUST
+    // immediately release the active pause lease and resume AdvertiseSelector!
+    let mut cfg_rc_off = cfg.clone();
+    cfg_rc_off.remote_control_enabled = false;
+    core.handle_command(AgentCommand::SetMeshConfig { config: cfg_rc_off })
+        .unwrap();
+    let resumed_snap = core.observe_decide_reconcile().unwrap();
+    assert!(resumed_snap.admission.allow_new_work);
+    let mut obs_withdrawn = obs_advertised.clone();
+    obs_withdrawn[0].selector_present = Some(false);
+    let resumed_report = core.reconcile_runners(&obs_withdrawn);
+    assert_eq!(resumed_report.results[0].desired, PerRunnerDesired::Full);
+    assert_eq!(
+        resumed_report.results[0].plan,
+        PerRunnerPlan::AdvertiseSelector
+    );
+
+    // Re-enable remote_control_enabled for subsequent Zen & manual-mode precedence checks.
+    core.handle_command(AgentCommand::SetMeshConfig {
+        config: cfg.clone(),
+    })
+    .unwrap();
 
     // 3. Local Zen ON -> CoordinationHint REJECTED (local-zen-precedence)!
     core.handle_command(AgentCommand::SetZen {

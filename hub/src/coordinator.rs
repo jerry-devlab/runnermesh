@@ -27,6 +27,7 @@ struct CandidateNode {
     currently_admitted_idle: usize,
     currently_busy: usize,
     currently_paused_by_coord: bool,
+    locally_idle: bool,
     potential_runners: usize,
 }
 
@@ -47,6 +48,8 @@ pub fn evaluate_fleet_coordination(
     let mut candidates = Vec::new();
     let mut total_admitted_idle: usize = 0;
     let mut total_busy: usize = 0;
+    let mut in_flight_fills: usize = 0;
+    let mut in_flight_trims: usize = 0;
 
     for node in nodes {
         if node.revoked {
@@ -71,7 +74,15 @@ pub fn evaluate_fleet_coordination(
             continue;
         };
 
-        // Count truthful fresh fleet admitted-idle & busy capacity across ALL fresh Online nodes.
+        // Count truthful fresh fleet admitted-idle & busy capacity across fresh Online nodes
+        // matching the policy's required_capability_tags scope (when tags are configured).
+        let matches_required_tags = policy.required_capability_tags.is_empty()
+            || snap.supply_profile.as_ref().is_some_and(|supply| {
+                policy
+                    .required_capability_tags
+                    .iter()
+                    .all(|req| supply.capability_tags.iter().any(|t| t == req))
+            });
         let mut node_admitted_idle = 0usize;
         let mut node_busy = 0usize;
         let mut node_controllable_runners = 0usize;
@@ -90,8 +101,10 @@ pub fn evaluate_fleet_coordination(
                 node_controllable_runners += 1;
             }
         }
-        total_admitted_idle += node_admitted_idle;
-        total_busy += node_busy;
+        if matches_required_tags {
+            total_admitted_idle += node_admitted_idle;
+            total_busy += node_busy;
+        }
 
         // Eligibility gates (strict triple opt-in + local sovereignty + freshness/health/budget).
         if !snap.policy.remote_control_enabled {
@@ -151,6 +164,21 @@ pub fn evaluate_fleet_coordination(
             continue;
         }
         let on_ac_power = snap.activity.power_context.eq_ignore_ascii_case("ac");
+        let on_low_battery = snap
+            .activity
+            .power_context
+            .eq_ignore_ascii_case("low_battery")
+            || snap
+                .activity
+                .power_context
+                .eq_ignore_ascii_case("low-battery");
+        if on_low_battery {
+            skipped_nodes.push(CoordinationNodeSkip {
+                node_id: node.node_id.clone(),
+                reason_code: "low-battery".to_owned(),
+            });
+            continue;
+        }
         let on_battery = snap.activity.power_context.eq_ignore_ascii_case("battery");
         if on_battery && !supply.battery_contribution_allowed {
             skipped_nodes.push(CoordinationNodeSkip {
@@ -168,18 +196,40 @@ pub fn evaluate_fleet_coordination(
                 continue;
             }
         }
-        if !policy
-            .required_capability_tags
-            .iter()
-            .all(|req| supply.capability_tags.iter().any(|t| t == req))
-        {
+        if !matches_required_tags {
             skipped_nodes.push(CoordinationNodeSkip {
                 node_id: node.node_id.clone(),
                 reason_code: "missing-capability-tag".to_owned(),
             });
             continue;
         }
+
+        let currently_paused_by_coord = supply
+            .active_coordination_lease
+            .as_ref()
+            .is_some_and(|l| !l.admit_preferred && l.remaining_secs > 0)
+            || snap.policy.reason_code == "coordination-surplus-paused";
+        let locally_idle = snap
+            .activity
+            .effective_activity
+            .eq_ignore_ascii_case("idle");
+        let potential_runners = usize::from(supply.max_admitted_runners)
+            .min(node_controllable_runners)
+            .max(1);
+
         if in_flight_coord_nodes.contains(&node.node_id) {
+            // Only count in-flight CoordinationHints for fresh, non-revoked, tag-matching,
+            // eligible Online nodes, weighted by their actual runner contribution so stale/offline
+            // or busy nodes never inflate supply or create phantom deficits.
+            if let Some(&admit_preferred) = in_flight_coord_hints.get(&node.node_id) {
+                if admit_preferred {
+                    if currently_paused_by_coord && node_busy == 0 && locally_idle {
+                        in_flight_fills = in_flight_fills.saturating_add(potential_runners);
+                    }
+                } else if node_busy == 0 && node_admitted_idle > 0 {
+                    in_flight_trims = in_flight_trims.saturating_add(node_admitted_idle);
+                }
+            }
             skipped_nodes.push(CoordinationNodeSkip {
                 node_id: node.node_id.clone(),
                 reason_code: "pending-command-inflight".to_owned(),
@@ -197,11 +247,6 @@ pub fn evaluate_fleet_coordination(
             }
         }
 
-        let currently_paused_by_coord = supply
-            .active_coordination_lease
-            .as_ref()
-            .is_some_and(|l| !l.admit_preferred && l.remaining_secs > 0)
-            || snap.policy.reason_code == "coordination-surplus-paused";
         let cpu_headroom = snap
             .host
             .cpu_utilization_percent
@@ -217,23 +262,12 @@ pub fn evaluate_fleet_coordination(
             currently_admitted_idle: node_admitted_idle,
             currently_busy: node_busy,
             currently_paused_by_coord,
-            potential_runners: usize::from(supply.max_admitted_runners)
-                .min(node_controllable_runners)
-                .max(1),
+            locally_idle,
+            potential_runners,
         });
     }
 
     let eligible_nodes = candidates.len();
-    // Account for in-flight pending CoordinationHint commands so repeated evaluations while a
-    // previous hint is in transit never overshoot and trim/fill additional nodes redundantly.
-    let in_flight_fills = in_flight_coord_hints
-        .values()
-        .filter(|&&admit| admit)
-        .count();
-    let in_flight_trims = in_flight_coord_hints
-        .values()
-        .filter(|&&admit| !admit)
-        .count();
     let effective_admitted_idle = total_admitted_idle
         .saturating_add(in_flight_fills)
         .saturating_sub(in_flight_trims);
@@ -264,10 +298,10 @@ pub fn evaluate_fleet_coordination(
     }
 
     if warm_gap > 0 {
-        // Deficit: release coordination pause on highest-priority paused candidates first.
+        // Deficit: release coordination pause on highest-priority locally-idle paused candidates first.
         let mut paused: Vec<CandidateNode> = candidates
             .into_iter()
-            .filter(|c| c.currently_paused_by_coord && c.currently_busy == 0)
+            .filter(|c| c.currently_paused_by_coord && c.currently_busy == 0 && c.locally_idle)
             .collect();
         paused.sort_by(|a, b| {
             let ac_ord = if policy.prefer_ac_power {
@@ -743,5 +777,107 @@ mod tests {
         assert!(!allowed.rate_limited);
         assert_eq!(allowed.planned_actions.len(), 1);
         assert_eq!(allowed.planned_actions[0].target_node_id, "node-ready-0003");
+    }
+
+    #[test]
+    fn stale_inflight_hints_tag_scoping_low_battery_and_active_paused_nodes_are_handled_safely() {
+        // 1. Stale node with in-flight fill hint MUST NOT count as positive supply!
+        let policy = CoordinationPolicy {
+            enabled: true,
+            target_warm_admitted_runners: 1,
+            required_capability_tags: vec!["gpu".to_owned()],
+            ..CoordinationPolicy::default()
+        };
+        let mut stale_inflight_fill = build_node(NodeFixture {
+            id: "node-stale-fill-0001",
+            presence: MeshPresenceState::Stale,
+            weight: 300,
+            tags: vec!["gpu"],
+            admitted_idle: false,
+            paused_by_coord: true,
+            ..Default::default()
+        });
+        stale_inflight_fill.presence = MeshPresenceState::Stale;
+
+        // Non-GPU idle node MUST NOT inflate total_admitted_idle for `required_capability_tags=["gpu"]`.
+        let cpu_only_idle = build_node(NodeFixture {
+            id: "node-cpu-only-0002",
+            weight: 200,
+            tags: vec!["cpu"],
+            admitted_idle: true,
+            ..Default::default()
+        });
+
+        // Low-battery GPU node MUST be excluded unconditionally.
+        let low_batt_gpu = build_node(NodeFixture {
+            id: "node-lowbatt-0003",
+            weight: 250,
+            power: "LOW_BATTERY",
+            battery_allowed: true,
+            tags: vec!["gpu"],
+            admitted_idle: false,
+            paused_by_coord: true,
+            ..Default::default()
+        });
+
+        // Gaming GPU paused node MUST NOT consume deficit budget.
+        let mut gaming_gpu = build_node(NodeFixture {
+            id: "node-gaming-0004",
+            weight: 240,
+            tags: vec!["gpu"],
+            admitted_idle: false,
+            paused_by_coord: true,
+            ..Default::default()
+        });
+        gaming_gpu
+            .latest_snapshot
+            .as_mut()
+            .unwrap()
+            .activity
+            .effective_activity = "GAMING".to_owned();
+
+        // Healthy IDLE paused GPU node MUST be selected to fill the deficit!
+        let healthy_idle_gpu = build_node(NodeFixture {
+            id: "node-gpu-ready-0005",
+            weight: 100,
+            tags: vec!["gpu"],
+            admitted_idle: false,
+            paused_by_coord: true,
+            ..Default::default()
+        });
+
+        let mut inflight_nodes = BTreeSet::new();
+        inflight_nodes.insert("node-stale-fill-0001".to_owned());
+        let mut inflight_hints = BTreeMap::new();
+        inflight_hints.insert("node-stale-fill-0001".to_owned(), true);
+
+        let eval = evaluate_fleet_coordination(
+            500_000,
+            &policy,
+            false,
+            &[
+                stale_inflight_fill,
+                cpu_only_idle,
+                low_batt_gpu,
+                gaming_gpu,
+                healthy_idle_gpu,
+            ],
+            &BTreeMap::new(),
+            &inflight_nodes,
+            &inflight_hints,
+            0,
+        );
+        assert_eq!(eval.admitted_idle_runners, 0);
+        assert_eq!(eval.warm_gap, 1);
+        assert_eq!(eval.planned_actions.len(), 1);
+        assert_eq!(
+            eval.planned_actions[0].target_node_id,
+            "node-gpu-ready-0005"
+        );
+        assert!(eval.planned_actions[0].admit_preferred);
+        assert!(eval
+            .skipped_nodes
+            .iter()
+            .any(|s| s.node_id == "node-lowbatt-0003" && s.reason_code == "low-battery"));
     }
 }

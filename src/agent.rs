@@ -3504,7 +3504,9 @@ where
         &self,
         observations: &[PerRunnerObservation],
     ) -> MultiRunnerReconcileReport {
-        if self.config.auto_policy.enhanced_enabled {
+        if self.config.auto_policy.enhanced_enabled
+            || self.decision.reason_code.as_str() == "coordination-surplus-paused"
+        {
             return crate::reconcile_multi_runners_with_decision(
                 self.runner_registry.registry(),
                 &self.decision,
@@ -3901,14 +3903,18 @@ where
         //   NEVER force `allow_new_work = true` against local Auto/HardSafety/Zen protection.
         if let Some(ref lease) = self.coordination_lease {
             if now_instant >= lease.expires_at
+                || !self.config.mesh.enabled
+                || !self.config.mesh.remote_control_enabled
                 || !self.config.mesh.coordination_enabled
                 || self.config.user_mode != UserMode::Auto
                 || self.config.zen == ZenOverride::Enabled
                 || self.observation.hard_safety != HardSafetyState::Clear
+                || !decision.allow_new_work
             {
                 self.coordination_lease = None;
             } else if !lease.admit_preferred && decision.allow_new_work {
                 decision.allow_new_work = false;
+                decision.drain_requested = true;
                 decision.desired_node_state = crate::NodeState::Drained;
                 decision.reason_code = static_reason("coordination-surplus-paused");
             }

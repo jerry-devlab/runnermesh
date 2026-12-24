@@ -31,7 +31,7 @@ Reuses the existing v0.4-B outbound-only polling and receipt channel:
   - `HardSafety` active → `REJECTED` (`local-hard-safety-precedence`).
   - Local `Zen` enabled → `REJECTED` (`local-zen-precedence`).
   - Manual mode (`user_mode != auto`) → `REJECTED` (`local-manual-mode-precedence`).
-  - Otherwise → `APPLIED` (`coordination-hint-applied`), setting a monotonic local lease that expires automatically after `lease_ttl_secs`.
+  - Otherwise → `APPLIED` (`coordination-surplus-paused` when `admit_preferred == false`, or `coordination-admit-resumed` when `admit_preferred == true`), setting or clearing a monotonic local lease that expires automatically after `lease_ttl_secs`.
   - When `admit_preferred == false` and local `Auto` allows work, local admission withdraws via normal two-phase withdrawal (`coordination-surplus-paused`) without signaling or terminating active `Runner.Worker` processes.
   - When `admit_preferred == true`, any coordination pause lease is cleared; local Auto protection still prevails if the user is active, gaming, or on low battery.
 
@@ -45,6 +45,6 @@ Reuses the existing v0.4-B outbound-only polling and receipt channel:
 
 ## 4. SQLite `v2 -> v3` Migration
 
-- `coordination_policy` (singleton row `id = 1`, defaults `enabled = 0`, `target_warm_admitted_runners = 1`, `min_switch_cooldown_secs = 120`, `lease_ttl_secs = 180`, `max_commands_per_hour = 24`, `prefer_ac_power = 1`, `max_host_cpu_percent = 80`, `required_capability_tags_json = '[]'`).
-- `coordination_decisions` (bounded audit ring, max 500 rows, storing redacted `decision_id`, `evaluated_at_unix_ms`, `actor`, `dry_run`, `target_warm`, `eligible_nodes`, `admitted_idle`, `busy_runners`, `planned_count`, `emitted_count`, `rate_limited`, `summary_reason`).
+- `coordination_policy` (singleton row `id = 1`, storing `policy_json` and `updated_at_ms`; default `CoordinationPolicy` sets `enabled = false`, `target_warm_admitted_runners = 1`, `min_switch_cooldown_secs = 120`, `lease_ttl_secs = 180`, `max_commands_per_hour = 24`, `prefer_ac_power = true`, `max_host_cpu_percent = 80`, `required_capability_tags = []`).
+- `coordination_decisions` (bounded audit ring, max 500 rows, storing redacted `decision_id`, `evaluated_at_ms`, `actor_token_id`, `dry_run`, `target_warm`, `eligible_nodes`, `admitted_idle`, `busy_runners`, `planned_count`, `emitted_count`, `rate_limited`, `summary_reason`).
 - Zero data loss for existing v1/v2 `nodes`, `credentials`, `bootstrap_tokens`, `node_history`, and `remote_commands`.

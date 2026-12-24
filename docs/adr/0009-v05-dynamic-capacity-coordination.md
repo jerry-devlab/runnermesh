@@ -1,7 +1,7 @@
 # ADR 0009: v0.5 Dynamic Capacity Coordination (Bounded Supply-Side Hints)
 
 - **Status**: Accepted for `0.5.0-rc.1` source implementation (`RM-V05-MESH-CAPACITY-ORCHESTRATION-001`)
-- **Supersedes / Preserves**: Preserves [ADR 0004](0004-exact-runner-admission-label.md), [ADR 0007](0007-windows-native-resource-control.md), and [ADR 0008](0008-headless-mesh-monorepo.md).
+- **Supersedes / Preserves**: Preserves [ADR 0004](0004-g11r-admission-linearization.md), [ADR 0007](0007-windows-native-resource-control.md), and [ADR 0008](0008-headless-mesh-monorepo.md).
 
 ## Context
 

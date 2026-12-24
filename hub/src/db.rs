@@ -2089,40 +2089,40 @@ impl HubStore {
                 .map_err(|e| HubStoreError::Internal(e.to_string()))?;
                 emitted_command_ids.push(command_id);
             }
+        }
 
-            if !emitted_command_ids.is_empty() || evaluation.rate_limited {
-                let decision_id = format!("dec-{}", random_hex(10)?);
-                tx.execute(
-                    "INSERT INTO coordination_decisions (
-                         decision_id, evaluated_at_ms, actor_token_id, dry_run, target_warm,
-                         eligible_nodes, admitted_idle, busy_runners, planned_count,
-                         emitted_count, rate_limited, summary_reason
-                     ) VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                    params![
-                        decision_id,
-                        now_ms as i64,
-                        actor_token_id,
-                        i64::from(evaluation.target_warm_admitted_runners),
-                        evaluation.eligible_nodes as i64,
-                        evaluation.admitted_idle_runners as i64,
-                        evaluation.busy_runners as i64,
-                        evaluation.planned_actions.len() as i64,
-                        emitted_command_ids.len() as i64,
-                        i64::from(evaluation.rate_limited),
-                        evaluation.summary_reason,
-                    ],
-                )
-                .map_err(|e| HubStoreError::Internal(e.to_string()))?;
-                tx.execute(
-                    "DELETE FROM coordination_decisions
-                     WHERE decision_id NOT IN (
-                         SELECT decision_id FROM coordination_decisions
-                         ORDER BY evaluated_at_ms DESC LIMIT ?1
-                     )",
-                    params![MAX_COORDINATION_DECISIONS_RETAINED as i64],
-                )
-                .map_err(|e| HubStoreError::Internal(e.to_string()))?;
-            }
+        if policy.enabled && (!emitted_command_ids.is_empty() || evaluation.rate_limited) {
+            let decision_id = format!("dec-{}", random_hex(10)?);
+            tx.execute(
+                "INSERT INTO coordination_decisions (
+                     decision_id, evaluated_at_ms, actor_token_id, dry_run, target_warm,
+                     eligible_nodes, admitted_idle, busy_runners, planned_count,
+                     emitted_count, rate_limited, summary_reason
+                 ) VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                params![
+                    decision_id,
+                    now_ms as i64,
+                    actor_token_id,
+                    i64::from(evaluation.target_warm_admitted_runners),
+                    evaluation.eligible_nodes as i64,
+                    evaluation.admitted_idle_runners as i64,
+                    evaluation.busy_runners as i64,
+                    evaluation.planned_actions.len() as i64,
+                    emitted_command_ids.len() as i64,
+                    i64::from(evaluation.rate_limited),
+                    evaluation.summary_reason,
+                ],
+            )
+            .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+            tx.execute(
+                "DELETE FROM coordination_decisions
+                 WHERE decision_id NOT IN (
+                     SELECT decision_id FROM coordination_decisions
+                     ORDER BY evaluated_at_ms DESC LIMIT ?1
+                 )",
+                params![MAX_COORDINATION_DECISIONS_RETAINED as i64],
+            )
+            .map_err(|e| HubStoreError::Internal(e.to_string()))?;
         }
 
         tx.commit()
@@ -2222,7 +2222,7 @@ fn load_coordination_inputs(
     let hourly_count: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM remote_commands
-             WHERE kind_json LIKE '%\"coordination-hint\"%' AND issued_at_ms >= ?1",
+             WHERE json_extract(kind_json, '$.action') = 'coordination-hint' AND issued_at_ms >= ?1",
             params![one_hour_ago],
             |r| r.get(0),
         )
@@ -2233,7 +2233,7 @@ fn load_coordination_inputs(
         let mut s = conn
             .prepare(
                 "SELECT node_id, MAX(issued_at_ms) FROM remote_commands
-                 WHERE kind_json LIKE '%\"coordination-hint\"%'
+                 WHERE json_extract(kind_json, '$.action') = 'coordination-hint'
                  GROUP BY node_id",
             )
             .map_err(|e| HubStoreError::Internal(e.to_string()))?;
