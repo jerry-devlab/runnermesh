@@ -161,7 +161,19 @@ fn v05_agent_enforces_coordination_opt_in_local_zen_and_surplus_pause() {
                         })
                         .unwrap()
                     } else if first_line.contains("/commands/pending") {
-                        let cmds = std::mem::take(&mut *p_srv.lock().unwrap());
+                        let done_ids: std::collections::HashSet<String> = r_srv
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .map(|r| r.command_id.clone())
+                            .collect();
+                        let cmds: Vec<MeshRemoteCommandRecord> = p_srv
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .filter(|c| !done_ids.contains(&c.command_id))
+                            .cloned()
+                            .collect();
                         serde_json::to_string(&PendingCommandsResponse {
                             schema_version: MESH_PROTOCOL_SCHEMA_VERSION,
                             node_id: "node-v05-agent-0001".to_owned(),

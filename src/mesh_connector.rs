@@ -649,7 +649,7 @@ fn publisher_loop(
             }
         }
 
-        if poll_after_publish {
+        if poll_after_publish && !shutdown.load(Ordering::Acquire) {
             next_poll_at = Instant::now() + poll_interval;
             if let Ok(lease) = lease_res {
                 if let Ok(pending) = client.get_pending_commands(&lease, &node_id) {
