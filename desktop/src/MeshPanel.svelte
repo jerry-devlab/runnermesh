@@ -100,6 +100,11 @@
   let coordNotice = $state('')
   let coordError = $state('')
   let coordTargetWarm = $state(1)
+  let coordDemandEnabled = $state(false)
+  let coordMinWarm = $state(0)
+  let coordMaxWarm = $state(4)
+  let coordScaleUpCooldown = $state(30)
+  let coordScaleDownCooldown = $state(180)
 
   // Separate local Agent outbound publish configuration & guided enrollment state (opt-in, default disabled).
   let publishDraft = $state<MeshConnectorConfig | null>(null)
@@ -332,6 +337,11 @@
       .then((cs) => {
         coordStatus = cs
         coordTargetWarm = cs.policy.target_warm_admitted_runners
+        coordDemandEnabled = cs.policy.demand_elasticity_enabled ?? false
+        coordMinWarm = cs.policy.min_warm_admitted_runners ?? 0
+        coordMaxWarm = cs.policy.max_warm_admitted_runners ?? 4
+        coordScaleUpCooldown = cs.policy.demand_scale_up_cooldown_secs ?? 30
+        coordScaleDownCooldown = cs.policy.demand_scale_down_cooldown_secs ?? 180
       })
       .catch(() => {
         coordStatus = null
@@ -463,6 +473,7 @@
     coordNotice = ''
     coordBusy = true
     try {
+      const clampedMin = Math.max(0, Math.min(64, coordMinWarm))
       const saved = await meshUpdateCoordinationPolicy(
         viewerCfg.hub_url.trim(),
         mgrKey,
@@ -471,6 +482,11 @@
           ...coordStatus.policy,
           enabled,
           target_warm_admitted_runners: Math.max(0, Math.min(64, coordTargetWarm)),
+          demand_elasticity_enabled: coordDemandEnabled,
+          min_warm_admitted_runners: clampedMin,
+          max_warm_admitted_runners: Math.max(clampedMin, Math.min(64, coordMaxWarm)),
+          demand_scale_up_cooldown_secs: Math.max(0, Math.min(3600, coordScaleUpCooldown)),
+          demand_scale_down_cooldown_secs: Math.max(0, Math.min(3600, coordScaleDownCooldown)),
         },
       )
       coordNotice = isEn
@@ -952,16 +968,22 @@
   <div class="detail settings">
     {#if coordStatus}
       <div class="summary">
-        <span>{isEn ? 'Target Warm' : '目标热备'}: <strong>{coordStatus.policy.target_warm_admitted_runners}</strong></span>
+        <span>{isEn ? 'Effective Target' : '生效热备目标'}: <strong>{coordStatus.evaluation.target_warm_admitted_runners}</strong></span>
         <span>{isEn ? 'Eligible Nodes' : '可协调节点'}: <strong>{coordStatus.evaluation.eligible_nodes}</strong></span>
         <span>{isEn ? 'Admitted Idle' : '已准入空闲'}: <strong>{coordStatus.evaluation.admitted_idle_runners}</strong></span>
         <span>{isEn ? 'Busy' : '忙碌'}: <strong>{coordStatus.evaluation.busy_runners}</strong></span>
         <span>{isEn ? 'Warm Gap' : '供给差值'}: <strong>{coordStatus.evaluation.warm_gap}</strong></span>
+        {#if (coordStatus.evaluation.active_demand_signals ?? 0) > 0}
+          <span>{isEn ? 'Demand Signals' : '活跃需求信号'}: <strong>{coordStatus.evaluation.active_demand_signals} ({coordStatus.evaluation.effective_queued_jobs ?? 0} queued)</strong></span>
+        {/if}
+        {#if coordStatus.evaluation.active_quiet_hours_rule_id}
+          <span>{isEn ? 'Quiet Hours' : '静默时段'}: <code>{coordStatus.evaluation.active_quiet_hours_rule_id}</code></span>
+        {/if}
         <span><code>{coordStatus.evaluation.summary_reason}</code></span>
       </div>
       <div class="sim-grid">
         <label>
-          {isEn ? 'Target Warm Admitted Runners (0–64)' : '车队目标热备 Runner 数（0–64）'}
+          {isEn ? 'Fixed Target Warm (0–64)' : '固定热备 Runner 数（0–64）'}
           <input type="number" min="0" max="64" bind:value={coordTargetWarm} />
         </label>
         <label>
@@ -969,6 +991,32 @@
           <input type="text" readonly value={`${coordStatus.policy.min_switch_cooldown_secs}s / ${coordStatus.policy.lease_ttl_secs}s / ${coordStatus.policy.max_commands_per_hour}/h`} />
         </label>
       </div>
+      <label class="check">
+        <input type="checkbox" bind:checked={coordDemandEnabled} />
+        {isEn
+          ? 'Enable v0.7 Demand-Aware Elasticity (clamp(min + queued_jobs, min, max); Hub never stores GitHub PATs)'
+          : '启用 v0.7 队列需求弹性伸缩（clamp(min + queued_jobs, min, max)；Hub 绝不存储 GitHub PAT）'}
+      </label>
+      {#if coordDemandEnabled}
+        <div class="sim-grid">
+          <label>
+            {isEn ? 'Min Warm Floor (0–64)' : '最小热备下限（0–64）'}
+            <input type="number" min="0" max="64" bind:value={coordMinWarm} />
+          </label>
+          <label>
+            {isEn ? 'Max Warm Ceiling (0–64)' : '最大热备上限（0–64）'}
+            <input type="number" min="0" max="64" bind:value={coordMaxWarm} />
+          </label>
+          <label>
+            {isEn ? 'Scale-Up Cooldown (s)' : '扩容防抖冷却（秒）'}
+            <input type="number" min="0" max="3600" bind:value={coordScaleUpCooldown} />
+          </label>
+          <label>
+            {isEn ? 'Scale-Down Cooldown (s)' : '缩容防抖冷却（秒）'}
+            <input type="number" min="0" max="3600" bind:value={coordScaleDownCooldown} />
+          </label>
+        </div>
+      {/if}
       <small class="muted">
         {isEn
           ? 'GitHub remains the sole job scheduler. Coordination emits bounded TTL supply hints only to opted-in ONLINE nodes; local HardSafety, Zen, manual mode, and Auto protection always win.'

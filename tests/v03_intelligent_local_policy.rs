@@ -257,6 +257,7 @@ fn agent_core_auto_policy_commands_persist_validate_and_simulate_without_mutatio
                 recently_resumed: false,
                 evidence_stale: false,
                 draft_auto_policy: Some(draft.clone()),
+                simulated_unix_ms: None,
             },
         })
         .unwrap();

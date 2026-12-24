@@ -407,6 +407,31 @@ impl MeshHttpClient {
             .map_err(|_| MeshClientError::InvalidResponse("hub-invalid-json"))
     }
 
+    /// Submits a bounded, redacted v0.7 queue-depth demand hint (`manager-control` scope ONLY).
+    pub fn submit_demand_signal(
+        &self,
+        manager_bearer: &CredentialLease,
+        req: &runnermesh_protocol::DemandSignalRequest,
+    ) -> Result<runnermesh_protocol::DemandSignalResponse, MeshClientError> {
+        req.validate().map_err(MeshClientError::InvalidConfig)?;
+        let body = serde_json::to_vec(req)
+            .map_err(|_| MeshClientError::InvalidConfig("hub-encode-err"))?;
+        let bytes = self.request(
+            "POST",
+            "/api/v1/coordination/demand-signal",
+            Some(manager_bearer),
+            Some(&body),
+        )?;
+        serde_json::from_slice(&bytes)
+            .map_err(|_| MeshClientError::InvalidResponse("hub-invalid-json"))
+    }
+
+    /// Fetches authenticated redacted Prometheus metrics text (`viewer-read` or `manager-control`).
+    pub fn fetch_metrics(&self, bearer: &CredentialLease) -> Result<String, MeshClientError> {
+        let bytes = self.request("GET", "/api/v1/metrics", Some(bearer), None)?;
+        String::from_utf8(bytes).map_err(|_| MeshClientError::InvalidResponse("hub-invalid-utf8"))
+    }
+
     fn request(
         &self,
         method: &str,
@@ -425,6 +450,7 @@ impl MeshHttpClient {
                 bearer,
                 body,
                 self.timeout,
+                MAX_HUB_RESPONSE_BYTES,
             )?
         } else {
             #[cfg(windows)]
@@ -437,6 +463,7 @@ impl MeshHttpClient {
                     bearer,
                     body,
                     self.timeout,
+                    MAX_HUB_RESPONSE_BYTES,
                 )?
             }
             #[cfg(unix)]
@@ -477,6 +504,81 @@ impl MeshHttpClient {
     }
 }
 
+/// Executes a strictly unauthenticated, redirect-free, size-bounded GET request to an explicit
+/// HTTPS (or explicitly opted-in loopback HTTP) release-channel JSON metadata URL.
+pub(crate) fn fetch_unauthenticated_json_url(
+    raw_url: &str,
+    allow_insecure_loopback: bool,
+    timeout: Duration,
+    max_bytes: usize,
+) -> Result<Vec<u8>, MeshClientError> {
+    let parsed = parse_validated_endpoint(raw_url, allow_insecure_loopback)?;
+    let path = if parsed.base_path.is_empty() {
+        "/".to_owned()
+    } else {
+        parsed.base_path
+    };
+    let (status, bytes) = if !parsed.is_https {
+        execute_loopback_http(
+            &parsed.host,
+            parsed.port,
+            "GET",
+            &path,
+            None,
+            None,
+            timeout,
+            max_bytes,
+        )?
+    } else {
+        #[cfg(windows)]
+        {
+            execute_windows_https(
+                &parsed.host,
+                parsed.port,
+                "GET",
+                &path,
+                None,
+                None,
+                timeout,
+                max_bytes,
+            )?
+        }
+        #[cfg(unix)]
+        {
+            crate::unix_tls::execute_mesh_unix_https(
+                &parsed.host,
+                parsed.port,
+                "GET",
+                &path,
+                None,
+                None,
+                timeout,
+                max_bytes,
+            )?
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            let _ = (path, timeout, max_bytes);
+            return Err(MeshClientError::TransportUnavailable(
+                "update-https-client-unsupported-platform",
+            ));
+        }
+    };
+    if bytes.len() > max_bytes {
+        return Err(MeshClientError::InvalidResponse(
+            "update-manifest-too-large",
+        ));
+    }
+    if !(200..300).contains(&status) {
+        return Err(MeshClientError::HttpStatus {
+            status,
+            code: format!("http-{status}"),
+        });
+    }
+    Ok(bytes)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn execute_loopback_http(
     host: &str,
     port: u16,
@@ -485,6 +587,7 @@ fn execute_loopback_http(
     bearer: Option<&CredentialLease>,
     body: Option<&[u8]>,
     timeout: Duration,
+    max_response_bytes: usize,
 ) -> Result<(u16, Vec<u8>), MeshClientError> {
     let host_for_addr = if host.contains(':') {
         format!("[{host}]:{port}")
@@ -539,7 +642,7 @@ fn execute_loopback_http(
         match stream.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
-                if raw.len().saturating_add(n) > MAX_HUB_RESPONSE_BYTES + 16_384 {
+                if raw.len().saturating_add(n) > max_response_bytes + 16_384 {
                     return Err(MeshClientError::InvalidResponse("hub-response-too-large"));
                 }
                 raw.extend_from_slice(&chunk[..n]);
@@ -648,6 +751,7 @@ fn decode_chunked(mut data: &[u8]) -> Result<Vec<u8>, MeshClientError> {
 }
 
 #[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
 fn execute_windows_https(
     host: &str,
     port: u16,
@@ -656,6 +760,7 @@ fn execute_windows_https(
     bearer: Option<&CredentialLease>,
     body: Option<&[u8]>,
     timeout: Duration,
+    max_response_bytes: usize,
 ) -> Result<(u16, Vec<u8>), MeshClientError> {
     use std::ffi::c_void;
     use windows_sys::Win32::Networking::WinHttp::{
@@ -864,7 +969,7 @@ fn execute_windows_https(
             break;
         }
         let to_read = (avail as usize).min(16_384);
-        if out.len().saturating_add(to_read) > MAX_HUB_RESPONSE_BYTES {
+        if out.len().saturating_add(to_read) > max_response_bytes {
             return Err(MeshClientError::InvalidResponse("hub-response-too-large"));
         }
         let start = out.len();

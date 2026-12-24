@@ -9,6 +9,7 @@ import type {
   EffectiveActivityContext,
   HighPerformanceTarget,
   PowerContextSummary,
+  QuietHoursRule,
   SessionContextSummary,
   Snapshot,
 } from './bridge'
@@ -16,6 +17,7 @@ import type {
 export type UiLocale = 'zh' | 'en'
 
 export const MAX_APP_RULES = 64
+export const MAX_QUIET_HOURS_RULES = 16
 export const MAX_RULE_FIELD_LEN = 64
 
 export function resolveUiLocale(effectiveLocale?: string | null): UiLocale {
@@ -270,7 +272,49 @@ export function cloneAutoPolicy(policy: AutoPolicyConfig): AutoPolicyConfig {
           gpu_protect_percent: null,
           pressure_exit_cooldown_seconds: 30,
         },
+    quiet_hours: (policy.quiet_hours ?? []).map((rule) => ({
+      ...rule,
+      days_of_week: [...rule.days_of_week],
+    })),
   }
+}
+
+export function validateQuietHoursRule(rule: QuietHoursRule, locale: UiLocale = 'zh'): string | null {
+  const id = rule.id.trim()
+  if (!id || id.length > 48 || !/^[A-Za-z0-9._-]+$/.test(id)) {
+    return locale === 'en'
+      ? 'Quiet-hours rule ID must be 1–48 ASCII letters, digits, ., _, or -'
+      : '静默时段规则 ID 需为 1–48 位字母、数字、.、_ 或 -'
+  }
+  const hhmm = /^([01]\d|2[0-3]):([0-5]\d)$/
+  if (!hhmm.test(rule.start_hhmm) || !hhmm.test(rule.end_hhmm)) {
+    return locale === 'en'
+      ? 'Start and end time must use 24-hour HH:MM format (e.g. 22:00)'
+      : '起止时间必须为 24 小时制 HH:MM 格式（例如 22:00）'
+  }
+  if (rule.start_hhmm === rule.end_hhmm) {
+    return locale === 'en'
+      ? 'Start and end time cannot be identical'
+      : '开始时间与结束时间不能相同'
+  }
+  if (!Number.isInteger(rule.weight_multiplier_percent) || rule.weight_multiplier_percent < 10 || rule.weight_multiplier_percent > 300) {
+    return locale === 'en'
+      ? 'Weight multiplier must be between 10% and 300%'
+      : '权重倍率必须在 10%–300% 之间'
+  }
+  if (!Number.isInteger(rule.local_utc_offset_minutes) || rule.local_utc_offset_minutes < -720 || rule.local_utc_offset_minutes > 840) {
+    return locale === 'en'
+      ? 'UTC offset minutes must be between -720 and 840'
+      : 'UTC 偏移分钟数必须在 -720 到 840 之间'
+  }
+  const seenDays = new Set<number>()
+  for (const d of rule.days_of_week) {
+    if (!Number.isInteger(d) || d < 0 || d > 6 || seenDays.has(d)) {
+      return locale === 'en' ? 'Days of week must be unique values in 0..6' : '星期取值需为不重复的 0..6'
+    }
+    seenDays.add(d)
+  }
+  return null
 }
 
 export function validateAppRule(rule: AppRule, locale: UiLocale = 'zh'): string | null {
@@ -349,6 +393,22 @@ export function validateAutoPolicy(policy: AutoPolicyConfig, locale: UiLocale = 
         : '压力退出冷却时间必须在 0–600 秒之间'
     }
   }
+  const qhRules = policy.quiet_hours ?? []
+  if (qhRules.length > MAX_QUIET_HOURS_RULES) {
+    return locale === 'en'
+      ? `At most ${MAX_QUIET_HOURS_RULES} quiet-hours rules are allowed`
+      : `最多支持 ${MAX_QUIET_HOURS_RULES} 条静默/错峰时段规则`
+  }
+  const seenQh = new Set<string>()
+  for (const qh of qhRules) {
+    const err = validateQuietHoursRule(qh, locale)
+    if (err) return err
+    const key = qh.id.trim().toLowerCase()
+    if (seenQh.has(key)) {
+      return locale === 'en' ? 'Duplicate quiet-hours rule ID' : '静默时段规则 ID 重复'
+    }
+    seenQh.add(key)
+  }
   return null
 }
 
@@ -367,5 +427,6 @@ export function defaultSimulationInput(snapshot?: Snapshot): AutoPolicySimulatio
     recently_resumed: false,
     evidence_stale: false,
     draft_auto_policy: null,
+    simulated_unix_ms: null,
   }
 }

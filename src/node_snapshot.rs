@@ -407,11 +407,25 @@ pub fn build_mesh_snapshot_upload(
         })
         .collect();
 
+    let effective_priority_weight = match snapshot
+        .auto_policy_status
+        .quiet_hours_weight_multiplier_percent
+    {
+        Some(mult) if mult != 100 => {
+            let scaled = (u32::from(snapshot.mesh_config.priority_weight) * u32::from(mult)) / 100;
+            scaled.clamp(
+                u32::from(runnermesh_protocol::MIN_NODE_PRIORITY_WEIGHT),
+                u32::from(runnermesh_protocol::MAX_NODE_PRIORITY_WEIGHT),
+            ) as u16
+        }
+        _ => snapshot.mesh_config.priority_weight,
+    };
+
     let supply_profile = Some(runnermesh_protocol::MeshNodeSupplyProfile {
         coordination_enabled: snapshot.mesh_config.coordination_enabled,
         max_admitted_runners: snapshot.mesh_config.max_admitted_runners,
         battery_contribution_allowed: snapshot.mesh_config.battery_contribution_allowed,
-        priority_weight: snapshot.mesh_config.priority_weight,
+        priority_weight: effective_priority_weight,
         capability_tags: snapshot.mesh_config.capability_tags.clone(),
         active_coordination_lease: snapshot.mesh_status.active_coordination_lease.clone(),
     });
@@ -519,6 +533,8 @@ mod tests {
                 non_runner_cpu_percent: None,
                 gpu_utilization_percent: None,
                 pressure_attributed: None,
+                active_quiet_hours_rule_id: None,
+                quiet_hours_weight_multiplier_percent: None,
             },
             policy_history: Vec::new(),
             admission_sync_statuses: Vec::new(),

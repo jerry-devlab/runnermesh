@@ -422,6 +422,18 @@ pub(crate) fn request_agent(
     }
 }
 
+#[tauri::command]
+async fn check_for_updates(
+    channel_url: Option<String>,
+    allow_insecure_loopback: bool,
+) -> Result<runnermesh::UpdateCheckResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        runnermesh::check_release_channel(channel_url.as_deref(), allow_insecure_loopback)
+    })
+    .await
+    .map_err(|err| err.to_string())
+}
+
 fn main() {
     let connection = DesktopConnection::from_args().expect("valid desktop arguments");
     let mut builder = tauri::Builder::default();
@@ -520,7 +532,8 @@ fn main() {
             mesh::mesh_send_remote_command,
             mesh::mesh_coordination_status,
             mesh::mesh_update_coordination_policy,
-            mesh::mesh_evaluate_coordination
+            mesh::mesh_evaluate_coordination,
+            check_for_updates
         ])
         .run(tauri::generate_context!())
         .expect("start RunnerMesh desktop");
@@ -659,6 +672,7 @@ mod tray_ownership_tests {
             recently_resumed: false,
             evidence_stale: false,
             draft_auto_policy: None,
+            simulated_unix_ms: None,
         };
         assert_eq!(
             DesktopAction::SimulateAutoPolicy {

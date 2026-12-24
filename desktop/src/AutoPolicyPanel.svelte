@@ -11,12 +11,14 @@
     HardSafetyState,
     HighPerformanceTarget,
     PowerSourceState,
+    QuietHoursRule,
     Runner,
     Snapshot,
     WorkstationSessionState,
   } from './bridge'
   import {
     MAX_APP_RULES,
+    MAX_QUIET_HOURS_RULES,
     activityLabels,
     admissionSyncLabels,
     appCategoryLabels,
@@ -31,6 +33,7 @@
     sessionLabels,
     validateAppRule,
     validateAutoPolicy,
+    validateQuietHoursRule,
   } from './autoPolicy'
   import { profileMeta } from './resourcePolicy'
 
@@ -57,6 +60,16 @@
   let newRuleCategory = $state<AppRuleCategory>('gaming')
   let newRuleScope = $state<AppMatchScope>('foreground-only')
   let newRuleError = $state('')
+
+  let newQhId = $state('')
+  let newQhStart = $state('09:00')
+  let newQhEnd = $state('18:00')
+  let newQhDays = $state('1,2,3,4,5')
+  let newQhUtc = $state(true)
+  let newQhWeight = $state(50)
+  let newQhPreferWork = $state(true)
+  let newQhError = $state('')
+  let simScheduleTime = $state('')
 
   let simInput = $state<AutoPolicySimulationInput>(defaultSimulationInput())
   let simRunningExesText = $state('')
@@ -146,6 +159,56 @@
     markDirty()
   }
 
+  function addQuietHoursRule() {
+    if (!draft) return
+    const existing = draft.quiet_hours ?? []
+    if (existing.length >= MAX_QUIET_HOURS_RULES) {
+      newQhError = isEn ? `Maximum ${MAX_QUIET_HOURS_RULES} quiet-hours rules reached.` : `最多仅支持 ${MAX_QUIET_HOURS_RULES} 条静默时段规则。`
+      return
+    }
+    const days = newQhDays
+      .split(/[,\s]+/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .map((s) => Number.parseInt(s, 10))
+    const candidate: QuietHoursRule = {
+      id: newQhId.trim(),
+      enabled: true,
+      days_of_week: days,
+      start_hhmm: newQhStart.trim(),
+      end_hhmm: newQhEnd.trim(),
+      utc: newQhUtc,
+      local_utc_offset_minutes: newQhUtc ? 0 : -new Date().getTimezoneOffset(),
+      weight_multiplier_percent: Number(newQhWeight),
+      prefer_work_profile: newQhPreferWork,
+    }
+    const err = validateQuietHoursRule(candidate, locale)
+    if (err) {
+      newQhError = err
+      return
+    }
+    if (existing.some((r) => r.id.trim().toLowerCase() === candidate.id.toLowerCase())) {
+      newQhError = isEn ? 'Duplicate quiet-hours rule ID.' : '静默时段规则 ID 重复。'
+      return
+    }
+    draft.quiet_hours = [...existing, candidate]
+    newQhId = ''
+    newQhError = ''
+    markDirty()
+  }
+
+  function toggleQuietHoursRule(id: string, enabled: boolean) {
+    if (!draft) return
+    draft.quiet_hours = (draft.quiet_hours ?? []).map((rule) => (rule.id === id ? { ...rule, enabled } : rule))
+    markDirty()
+  }
+
+  function removeQuietHoursRule(id: string) {
+    if (!draft) return
+    draft.quiet_hours = (draft.quiet_hours ?? []).filter((rule) => rule.id !== id)
+    markDirty()
+  }
+
   async function applyAutoPolicy() {
     if (!draft) return
     const err = validateAutoPolicy(draft, locale)
@@ -194,11 +257,13 @@
       const draftPayload = simUseDraft && draft && !validateAutoPolicy(draft, locale)
         ? cloneAutoPolicy(draft)
         : null
+      const parsedSimMs = simScheduleTime.trim() ? Date.parse(simScheduleTime.trim()) : NaN
       const payload: AutoPolicySimulationInput = {
         ...simInput,
         foreground_executable: simInput.foreground_executable?.trim() || null,
         running_executables: running,
         draft_auto_policy: draftPayload,
+        simulated_unix_ms: Number.isFinite(parsedSimMs) && parsedSimMs > 0 ? Math.floor(parsedSimMs) : null,
       }
       simResult = await call({ action: 'simulate-auto-policy', input: payload }, 'auto-policy-simulation')
     } catch (error) {
@@ -498,6 +563,46 @@
         {:else}
           <p class="muted">{isEn ? 'No custom non-Steam rules configured yet.' : '尚未添加自定义非 Steam 应用规则。'}</p>
         {/if}
+
+        <h3 class="subsection-title">{isEn ? 'Quiet Hours / Off-Peak Schedule Weights (v0.7)' : '静默 / 错峰时段权重（v0.7）'} ({draft.quiet_hours?.length ?? 0} / {MAX_QUIET_HOURS_RULES})</h3>
+        <p class="muted">
+          {isEn
+            ? 'Optional schedule windows (days 0=Sun..6=Sat, 24h HH:MM, overnight wrap supported). Preserves HardSafety > Zen > Manual > Auto.'
+            : '可选静默/错峰窗口（星期 0=周日..6=周六，24 小时 HH:MM，支持跨夜）。始终遵循 硬安全 > Zen > 手动 > 自动 优先级。'}
+        </p>
+        <div class="sim-grid">
+          <input type="text" placeholder={isEn ? 'Rule ID (e.g. workday-quiet)' : '规则 ID（如 workday-quiet）'} bind:value={newQhId} disabled={!connected || busy} />
+          <input type="text" placeholder={isEn ? 'Days (e.g. 1,2,3,4,5 or empty=daily)' : '星期（如 1,2,3,4,5，留空=每天）'} bind:value={newQhDays} disabled={!connected || busy} />
+          <input type="text" placeholder="09:00" bind:value={newQhStart} disabled={!connected || busy} />
+          <input type="text" placeholder="18:00" bind:value={newQhEnd} disabled={!connected || busy} />
+          <input type="number" min="10" max="300" bind:value={newQhWeight} disabled={!connected || busy} title={isEn ? 'Weight multiplier % (10–300)' : '权重倍率 %（10–300）'} />
+          <label class="check"><input type="checkbox" bind:checked={newQhUtc} disabled={!connected || busy} />UTC</label>
+          <label class="check"><input type="checkbox" bind:checked={newQhPreferWork} disabled={!connected || busy} />{isEn ? 'Work profile' : '偏工作档位'}</label>
+          <button disabled={!connected || busy || !newQhId.trim()} onclick={addQuietHoursRule}>{isEn ? 'Add Window' : '添加时段'}</button>
+        </div>
+        {#if newQhError}<p class="notice" role="alert">{newQhError}</p>{/if}
+        {#if draft.quiet_hours?.length}
+          <div class="policy-runner-list">
+            {#each draft.quiet_hours as qh (qh.id)}
+              <div class="policy-runner-item rule-row">
+                <label class="check">
+                  <input type="checkbox" checked={qh.enabled} disabled={!connected || busy}
+                    onchange={(e) => toggleQuietHoursRule(qh.id, e.currentTarget.checked)} />
+                  <strong>{qh.id}</strong>
+                  <code>{qh.start_hhmm}-{qh.end_hhmm} ({qh.utc ? 'UTC' : `UTC${qh.local_utc_offset_minutes >= 0 ? '+' : ''}${(qh.local_utc_offset_minutes / 60).toFixed(1)}`})</code>
+                </label>
+                <small class="muted">
+                  {qh.days_of_week.length ? `d=[${qh.days_of_week.join(',')}]` : (isEn ? 'daily' : '每天')}
+                  · {qh.weight_multiplier_percent}%
+                  {#if qh.prefer_work_profile} · {isEn ? 'Work profile' : '工作档位'}{/if}
+                </small>
+                <button disabled={!connected || busy} onclick={() => removeQuietHoursRule(qh.id)}>{isEn ? 'Remove' : '删除'}</button>
+              </div>
+            {/each}
+          </div>
+        {:else}
+          <p class="muted">{isEn ? 'No quiet-hours windows configured (default disabled).' : '尚未配置静默/错峰时段（默认关闭）。'}</p>
+        {/if}
       {/if}
     </div>
   </section>
@@ -574,6 +679,10 @@
         {isEn ? 'Running exes (comma-separated)' : '运行中进程基名（逗号分隔）'}
         <input type="text" placeholder="blender.exe, code.exe" bind:value={simRunningExesText} />
       </label>
+      <label>
+        {isEn ? 'Optional ISO timestamp for Quiet Hours preview (e.g. 2026-12-28T10:00:00Z)' : '可选静默时段预览时间（ISO 格式，如 2026-12-28T10:00:00Z）'}
+        <input type="text" placeholder="2026-12-28T10:00:00Z" bind:value={simScheduleTime} />
+      </label>
       <div class="actions">
         <label class="check"><input type="checkbox" checked={simInput.steam_app_active === true} onchange={(e) => { simInput.steam_app_active = e.currentTarget.checked }} />{isEn ? 'Steam game active' : 'Steam 游戏运行中'}</label>
         <label class="check"><input type="checkbox" bind:checked={simInput.recently_resumed} />{isEn ? 'Recently resumed' : '刚从睡眠唤醒'}</label>
@@ -600,6 +709,12 @@
             <dt>{isEn ? 'Reason' : '决策原因'}</dt>
             <dd>{explainAutoReason(simResult.admission.reason_code, locale)} <code>({simResult.admission.reason_code})</code></dd>
           </div>
+          {#if simResult.status.active_quiet_hours_rule_id}
+            <div>
+              <dt>{isEn ? 'Matched Quiet Hours' : '命中静默/错峰时段'}</dt>
+              <dd><code>{simResult.status.active_quiet_hours_rule_id}</code> ({simResult.status.quiet_hours_weight_multiplier_percent ?? 100}%)</dd>
+            </div>
+          {/if}
         </dl>
       {/if}
     </div>

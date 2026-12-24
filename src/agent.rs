@@ -132,6 +132,9 @@ pub struct AgentConfig {
     /// Opt-in WSL2 read-only Windows host activity hint bridge configuration (default disabled).
     #[serde(default)]
     pub wsl_host_bridge: crate::WslHostBridgeConfig,
+    /// Opt-in read-only release-channel update checker configuration (default disabled).
+    #[serde(default)]
+    pub update_channel: crate::UpdateCheckConfig,
 }
 
 impl Default for AgentConfig {
@@ -151,6 +154,7 @@ impl Default for AgentConfig {
             node_profile: crate::NodeProfile::default(),
             server_guard: crate::ServerGuardConfig::default(),
             wsl_host_bridge: crate::WslHostBridgeConfig::default(),
+            update_channel: crate::UpdateCheckConfig::default(),
         }
     }
 }
@@ -5330,6 +5334,11 @@ fn validate_schema(config: &AgentConfig) -> Result<(), ConfigStoreError> {
         .wsl_host_bridge
         .validate()
         .map_err(ConfigStoreError::InvalidConfig)?;
+    config.update_channel.validate().map_err(|code| {
+        ConfigStoreError::InvalidConfig(
+            ReasonCode::new(code).expect("static update channel reason code"),
+        )
+    })?;
     Ok(())
 }
 

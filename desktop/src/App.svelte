@@ -6,8 +6,8 @@
   import AutoPolicyPanel from './AutoPolicyPanel.svelte'
   import MeshPanel from './MeshPanel.svelte'
   import ResourcePolicyPanel from './ResourcePolicyPanel.svelte'
-  import { cachedInventory, call, hostMetrics, isSandbox, takeTrayNavigation, traySnapshot } from './bridge'
-  import type { Action, Candidate, Doctor, FleetBucket, HostMetrics, Inventory, InventorySource, InventoryStatus, Locations, ResourceSample, Runner, Snapshot, TraySnapshot, UiPreferences } from './bridge'
+  import { cachedInventory, call, checkForUpdates, hostMetrics, isSandbox, takeTrayNavigation, traySnapshot } from './bridge'
+  import type { Action, Candidate, Doctor, FleetBucket, HostMetrics, Inventory, InventorySource, InventoryStatus, Locations, ResourceSample, Runner, Snapshot, TraySnapshot, UiPreferences, UpdateCheckResult } from './bridge'
   import { fleetBucket, fleetLabels, fleetOrder, runnerDisplayState } from './fleet'
   import { inventoryRevision, lastRetryStatus, lastScanStatus, observationReasons as collectObservationReasons, scanSources, scanStatus } from './inventory'
 
@@ -90,6 +90,10 @@
   const pageSize = 8
   let feed = $state('')
   let problem = $state('')
+  let updateChannelUrl = $state('')
+  let updateCheckBusy = $state(false)
+  let updateCheckResult = $state<UpdateCheckResult | null>(null)
+  let updateCheckError = $state('')
   let dialogs: HTMLDialogElement
   let pending = $state<{ title: string; explanation: string; action: Action }>()
   let history = $state<{ time: string; label: string; result: string }[]>([])
@@ -645,7 +649,43 @@
       <div class="split"><section class="card"><header class="card-head"><h2>Agent 连接</h2></header><div class="detail"><p>{connected ? '本机命名管道已连接' : '等待 Agent 连接'}</p>{#if snapshot}<dl class="facts">{#each snapshot.links as link}<div><dt>{link.kind}</dt><dd>{link.state}{link.reason_code ? ` · ${link.reason_code}` : ''}</dd></div>{/each}</dl>{/if}</div></section><section class="card"><header class="card-head"><h2>诊断结果</h2></header><div class="detail">{#if doctor}<dl class="facts">{#each doctor.checks as check}<div><dt>{check.id}</dt><dd>{check.status}{check.reason_code ? ` · ${check.reason_code}` : ''}</dd></div>{/each}</dl>{:else}<p class="muted">运行诊断以读取结果。</p>{/if}</div></section></div>
     {:else}
       <header class="heading"><div><h1>设置与外观</h1><p>通过 Agent 更新本机偏好。</p></div></header>
-      {#if snapshot}<div class="split"><section class="card"><header class="card-head"><h2>外观</h2></header><div class="detail settings"><label>主题<select value={snapshot.ui_preferences.theme} disabled={!connected || busy} onchange={(event) => changePreference('theme', event.currentTarget.value as UiPreferences['theme'])}><option value="system">跟随系统</option><option value="light">明亮</option><option value="dark">石墨</option></select></label><label>语言<select value={snapshot.ui_preferences.language} disabled={!connected || busy} onchange={(event) => changePreference('language', event.currentTarget.value as UiPreferences['language'])}><option value="system">跟随系统</option><option value="zh-CN">简体中文 (zh-CN)</option><option value="en-US">English (en-US)</option></select></label><label class="check"><input type="checkbox" checked={snapshot.ui_preferences.menu_hints_enabled} disabled={!connected || busy} onchange={(event) => changePreference('menu_hints_enabled', event.currentTarget.checked)} />托盘菜单提示</label></div></section><section class="card"><header class="card-head"><h2>维护</h2></header><div class="detail settings"><label class="check"><input type="checkbox" checked={snapshot.start_on_login_preference} disabled={!connected || busy} onchange={(event) => run({ action: 'start-on-login', enabled: event.currentTarget.checked }, '登录启动偏好', 'accepted')} />记住登录启动偏好<small>仅保存偏好，不等于已核验的启动项注册</small></label><label class="check"><input type="checkbox" checked={snapshot.update_checks_enabled} disabled={!connected || busy} onchange={(event) => run({ action: 'update-checks', enabled: event.currentTarget.checked }, '更新检查偏好', 'accepted')} />记住自动更新检查偏好<small>检查动作尚未接入本版 Agent</small></label><p class="muted">配置、数据目录、日志与立即检查更新入口已收起，待 Agent 提供可核验本地目标后再开放。</p></div></section></div>{/if}
+      {#if snapshot}
+        {@const isEn = snapshot.effective_ui_preferences.locale === 'en-US'}
+        <div class="split">
+          <section class="card"><header class="card-head"><h2>{isEn ? 'Appearance' : '外观'}</h2></header><div class="detail settings"><label>{isEn ? 'Theme' : '主题'}<select value={snapshot.ui_preferences.theme} disabled={!connected || busy} onchange={(event) => changePreference('theme', event.currentTarget.value as UiPreferences['theme'])}><option value="system">{isEn ? 'System' : '跟随系统'}</option><option value="light">{isEn ? 'Light' : '明亮'}</option><option value="dark">{isEn ? 'Dark' : '石墨'}</option></select></label><label>{isEn ? 'Language' : '语言'}<select value={snapshot.ui_preferences.language} disabled={!connected || busy} onchange={(event) => changePreference('language', event.currentTarget.value as UiPreferences['language'])}><option value="system">{isEn ? 'System' : '跟随系统'}</option><option value="zh-CN">简体中文 (zh-CN)</option><option value="en-US">English (en-US)</option></select></label><label class="check"><input type="checkbox" checked={snapshot.ui_preferences.menu_hints_enabled} disabled={!connected || busy} onchange={(event) => changePreference('menu_hints_enabled', event.currentTarget.checked)} />{isEn ? 'Tray menu hints' : '托盘菜单提示'}</label></div></section>
+          <section class="card"><header class="card-head"><h2>{isEn ? 'Maintenance & Guided Updates' : '维护与受控更新检查'}</h2></header><div class="detail settings">
+            <label class="check"><input type="checkbox" checked={snapshot.start_on_login_preference} disabled={!connected || busy} onchange={(event) => run({ action: 'start-on-login', enabled: event.currentTarget.checked }, '登录启动偏好', 'accepted')} />{isEn ? 'Remember start-on-login preference' : '记住登录启动偏好'}<small>{isEn ? 'Preference only; does not mutate OS startup entries' : '仅保存偏好，不等于已核验的启动项注册'}</small></label>
+            <label class="check"><input type="checkbox" checked={snapshot.update_checks_enabled} disabled={!connected || busy} onchange={(event) => run({ action: 'update-checks', enabled: event.currentTarget.checked }, '更新检查偏好', 'accepted')} />{isEn ? 'Opt in to release-channel metadata checks' : '允许主动检查发布通道元数据'}<small>{isEn ? 'Read-only metadata only; never silently downloads or overwrites binaries' : '仅只读核对版本与 SHA-256，绝不静默下载或覆盖程序'}</small></label>
+            <label>{isEn ? 'Release Channel HTTPS URL (optional)' : '发布通道 HTTPS 地址（可选）'}
+              <input type="url" placeholder="https://api.github.com/repos/jerry-devlab/runnermesh/releases/latest" bind:value={updateChannelUrl} disabled={updateCheckBusy} />
+            </label>
+            <div class="actions">
+              <button class="primary" disabled={updateCheckBusy} onclick={async () => {
+                updateCheckBusy = true
+                updateCheckError = ''
+                try {
+                  updateCheckResult = await checkForUpdates(updateChannelUrl.trim() || null, false)
+                } catch (err) {
+                  updateCheckError = explain(err)
+                } finally {
+                  updateCheckBusy = false
+                }
+              }}>{updateCheckBusy ? (isEn ? 'Checking…' : '正在检查…') : (isEn ? 'Check for Updates' : '检查更新')}</button>
+            </div>
+            {#if updateCheckError}<p class="notice" role="alert">{updateCheckError}</p>{/if}
+            {#if updateCheckResult}
+              <dl class="facts">
+                <div><dt>{isEn ? 'Status' : '检查状态'}</dt><dd><strong>{updateCheckResult.status}</strong> <code>({updateCheckResult.reason_code})</code></dd></div>
+                <div><dt>{isEn ? 'Current Build' : '当前版本'}</dt><dd><code>{updateCheckResult.current_version}</code> ({updateCheckResult.current_target})</dd></div>
+                {#if updateCheckResult.latest_version}<div><dt>{isEn ? 'Published Candidate' : '通道最新版本'}</dt><dd><code>{updateCheckResult.latest_version}</code></dd></div>{/if}
+                {#if updateCheckResult.artifact_sha256}<div><dt>SHA-256</dt><dd><code>{updateCheckResult.artifact_sha256}</code>{updateCheckResult.provenance_verified ? (isEn ? ' (provenance verified)' : '（provenance 已校验）') : ''}</dd></div>{/if}
+                {#if updateCheckResult.guided_upgrade_command}<div><dt>{isEn ? 'Guided Transactional Upgrade' : '引导式事务升级命令'}</dt><dd><code>{updateCheckResult.guided_upgrade_command}</code><small>{isEn ? 'Preserves active-job deferral and immutable rollback slot.' : '保留活跃任务延迟切换与不可变回滚槽位保障。'}</small></dd></div>{/if}
+                {#if updateCheckResult.release_notes_url}<div><dt>{isEn ? 'Release Notes' : '发布说明'}</dt><dd><code>{updateCheckResult.release_notes_url}</code></dd></div>{/if}
+              </dl>
+            {/if}
+          </div></section>
+        </div>
+      {/if}
     {/if}
     {#if !connected && connectionProblem}<p class="notice" role="alert">{connectionProblem}</p>{:else if problem}<p class="notice" role="alert">{problem}</p>{:else if feed}<p class="notice" role="status">{feed}</p>{/if}
   </main>

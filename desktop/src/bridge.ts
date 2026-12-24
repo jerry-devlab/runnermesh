@@ -94,6 +94,18 @@ export type PressurePolicyConfig = {
   pressure_exit_cooldown_seconds: number
 }
 
+export type QuietHoursRule = {
+  id: string
+  enabled: boolean
+  days_of_week: number[]
+  start_hhmm: string
+  end_hhmm: string
+  utc: boolean
+  local_utc_offset_minutes: number
+  weight_multiplier_percent: number
+  prefer_work_profile: boolean
+}
+
 export type AutoPolicyConfig = {
   enhanced_enabled: boolean
   protect_debounce_seconds: number
@@ -105,6 +117,7 @@ export type AutoPolicyConfig = {
   high_performance_maps_to: HighPerformanceTarget
   app_rules: AppRule[]
   pressure_policy?: PressurePolicyConfig
+  quiet_hours?: QuietHoursRule[]
 }
 
 export type AutoPolicyStatus = {
@@ -121,6 +134,8 @@ export type AutoPolicyStatus = {
   non_runner_cpu_percent?: number | null
   gpu_utilization_percent?: number | null
   pressure_attributed?: boolean | null
+  active_quiet_hours_rule_id?: string | null
+  quiet_hours_weight_multiplier_percent?: number | null
 }
 
 export type PolicyDecisionEvent = {
@@ -218,6 +233,12 @@ export type CoordinationPolicy = {
   prefer_ac_power: boolean
   max_host_cpu_percent: number
   required_capability_tags: string[]
+  demand_elasticity_enabled?: boolean
+  min_warm_admitted_runners?: number
+  max_warm_admitted_runners?: number
+  demand_scale_up_cooldown_secs?: number
+  demand_scale_down_cooldown_secs?: number
+  quiet_hours?: QuietHoursRule[]
 }
 
 export type CoordinationActionPlan = {
@@ -247,6 +268,9 @@ export type CoordinationEvaluationSummary = {
   summary_reason: string
   planned_actions: CoordinationActionPlan[]
   skipped_nodes: CoordinationNodeSkip[]
+  effective_queued_jobs?: number
+  active_demand_signals?: number
+  active_quiet_hours_rule_id?: string | null
 }
 
 export type CoordinationDecisionRecord = {
@@ -521,6 +545,32 @@ export type AutoPolicySimulationInput = {
   recently_resumed: boolean
   evidence_stale: boolean
   draft_auto_policy: AutoPolicyConfig | null
+  simulated_unix_ms?: number | null
+}
+
+export type UpdateCheckStatus =
+  | 'up-to-date'
+  | 'update-available'
+  | 'channel-not-configured'
+  | 'malformed-manifest'
+  | 'invalid-sha256'
+  | 'tls-or-network-error'
+  | 'unsupported-target'
+
+export type UpdateCheckResult = {
+  status: UpdateCheckStatus
+  current_version: string
+  current_commit: string
+  current_target: string
+  latest_version?: string | null
+  latest_commit?: string | null
+  published_at?: string | null
+  artifact_name?: string | null
+  artifact_sha256?: string | null
+  provenance_verified: boolean
+  release_notes_url?: string | null
+  guided_upgrade_command?: string | null
+  reason_code: string
 }
 
 export type AutoPolicySimulationResult = {
@@ -860,4 +910,13 @@ export const meshEvaluateCoordination = (
     managerCredentialKey,
     allowInsecureLoopback,
     dryRun,
+  })
+
+export const checkForUpdates = (
+  channelUrl: string | null,
+  allowInsecureLoopback = false,
+) =>
+  invoke<UpdateCheckResult>('check_for_updates', {
+    channelUrl,
+    allowInsecureLoopback,
   })
