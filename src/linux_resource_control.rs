@@ -206,7 +206,7 @@ pub fn capabilities_from_cgroup_probe(
         process_priority: CapabilitySupport::Supported,
         eco_qos: CapabilitySupport::Unsupported,
         memory_monitoring: CapabilitySupport::Supported,
-        memory_hard_limit_policy: "never-memory-max-no-oom-kill".to_owned(),
+        memory_hard_limit_policy: "isolated-contract-only".to_owned(),
         requires_elevation: false,
         notes,
         cgroup_v2_cpu_max: Some(cgroup_v2_cpu_max),
@@ -789,10 +789,7 @@ mod tests {
             caps.cgroup_v2_delegation,
             Some(CapabilitySupport::Supported)
         );
-        assert_eq!(
-            caps.memory_hard_limit_policy,
-            "never-memory-max-no-oom-kill"
-        );
+        assert_eq!(caps.memory_hard_limit_policy, "isolated-contract-only");
 
         let policy = ModeResourcePolicy {
             cpu_max_percent: Some(50),
