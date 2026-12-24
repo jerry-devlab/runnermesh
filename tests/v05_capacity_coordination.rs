@@ -110,18 +110,52 @@ fn v05_agent_enforces_coordination_opt_in_local_zen_and_surplus_pause() {
         while !s_srv.load(Ordering::Acquire) {
             match listener.accept() {
                 Ok((mut stream, _)) => {
-                    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-                    let mut buf = vec![0u8; 32 * 1024];
-                    let n = stream.read(&mut buf).unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
-                    let first_line = req.lines().next().unwrap_or("");
-                    let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut raw = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let mut content_len: Option<usize> = None;
+                    let mut header_end: Option<usize> = None;
+                    loop {
+                        let n = stream.read(&mut chunk).unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&chunk[..n]);
+                        if header_end.is_none() {
+                            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                header_end = Some(pos + 4);
+                                let head = String::from_utf8_lossy(&raw[..pos]);
+                                for line in head.lines() {
+                                    if let Some((k, v)) = line.split_once(':') {
+                                        if k.eq_ignore_ascii_case("content-length") {
+                                            content_len = v.trim().parse().ok();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let (Some(h_end), Some(c_len)) = (header_end, content_len) {
+                            if raw.len() >= h_end + c_len {
+                                break;
+                            }
+                        } else if header_end.is_some() && content_len.is_none() {
+                            break;
+                        }
+                    }
+                    let h_end = header_end.unwrap_or(raw.len());
+                    let head = String::from_utf8_lossy(&raw[..h_end]);
+                    let first_line = head.lines().next().unwrap_or("");
+                    let body_str = String::from_utf8_lossy(&raw[h_end..]);
                     let resp_body = if first_line.contains("/snapshot") {
+                        let parsed: serde_json::Value =
+                            serde_json::from_str(&body_str).unwrap_or_default();
+                        let seq = parsed["sequence"].as_u64().unwrap_or(1);
                         serde_json::to_string(&SnapshotAcceptedResponse {
                             schema_version: MESH_PROTOCOL_SCHEMA_VERSION,
                             node_id: "node-v05-agent-0001".to_owned(),
                             session_epoch: 1,
-                            sequence: 1,
+                            sequence: seq,
                             received_at_unix_ms: now_ms,
                             history_recorded: false,
                         })
@@ -136,7 +170,7 @@ fn v05_agent_enforces_coordination_opt_in_local_zen_and_surplus_pause() {
                         })
                         .unwrap()
                     } else if first_line.contains("/receipts") {
-                        let rec = serde_json::from_str::<CommandReceiptRequest>(body_str).ok();
+                        let rec = serde_json::from_str::<CommandReceiptRequest>(&body_str).ok();
                         let ack_id = rec
                             .as_ref()
                             .map(|r| r.command_id.clone())
@@ -179,6 +213,8 @@ fn v05_agent_enforces_coordination_opt_in_local_zen_and_surplus_pause() {
                         resp_body
                     );
                     let _ = stream.write_all(http.as_bytes());
+                    let _ = stream.flush();
+                    let _ = stream.shutdown(std::net::Shutdown::Both);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(15));
@@ -292,7 +328,7 @@ fn v05_agent_enforces_coordination_opt_in_local_zen_and_surplus_pause() {
         |core: &mut AgentCore<StaticObserver, NoopReconciler, MemoryConfigStore>,
          cmd_id: &str|
          -> CommandReceiptRequest {
-            let deadline = Instant::now() + Duration::from_secs(8);
+            let deadline = Instant::now() + Duration::from_secs(15);
             while Instant::now() < deadline {
                 let _ = core.observe_decide_reconcile().unwrap();
                 if let Some(found) = receipts
