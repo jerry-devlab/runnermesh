@@ -607,19 +607,63 @@ pub fn verify_path_and_ancestor_ownership(path: &Path) -> bool {
     false
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
+#[allow(clippy::result_unit_err)]
+pub fn current_user_owns_path(path: &Path) -> Result<bool, ()> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(path).map_err(|_| ())?;
+    if meta.file_type().is_symlink() {
+        return Ok(false);
+    }
+    let euid = unsafe { libc::geteuid() };
+    Ok(meta.uid() == euid)
+}
+
+#[cfg(unix)]
+#[allow(clippy::result_unit_err)]
+pub fn paths_have_matching_owner(path_a: &Path, path_b: &Path) -> Result<bool, ()> {
+    use std::os::unix::fs::MetadataExt;
+    let ma = std::fs::symlink_metadata(path_a).map_err(|_| ())?;
+    let mb = std::fs::symlink_metadata(path_b).map_err(|_| ())?;
+    if ma.file_type().is_symlink() || mb.file_type().is_symlink() {
+        return Ok(false);
+    }
+    Ok(ma.uid() == mb.uid())
+}
+
+#[cfg(unix)]
+pub fn verify_path_and_ancestor_ownership(path: &Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => return current_user_owns_path(path) == Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return false,
+    }
+    let mut cur = path.parent();
+    while let Some(parent) = cur {
+        match std::fs::symlink_metadata(parent) {
+            Ok(_) => return current_user_owns_path(parent) == Ok(true),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                cur = parent.parent();
+            }
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+#[cfg(not(any(windows, unix)))]
 #[allow(clippy::result_unit_err)]
 pub fn current_user_owns_path(_path: &Path) -> Result<bool, ()> {
     Ok(false)
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, unix)))]
 #[allow(clippy::result_unit_err)]
 pub fn paths_have_matching_owner(_path_a: &Path, _path_b: &Path) -> Result<bool, ()> {
     Ok(false)
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, unix)))]
 pub fn verify_path_and_ancestor_ownership(_path: &Path) -> bool {
     false
 }

@@ -123,6 +123,12 @@ pub struct AgentConfig {
     pub auto_policy: crate::AutoPolicyConfig,
     #[serde(default)]
     pub mesh: crate::MeshConnectorConfig,
+    /// Host runtime profile (`auto`, `linux-server`, `linux-wsl2`, `linux-workstation`, `windows-workstation`).
+    #[serde(default)]
+    pub node_profile: crate::NodeProfile,
+    /// Co-location host pressure guard configuration (auto-enabled on `linux-server`).
+    #[serde(default)]
+    pub server_guard: crate::ServerGuardConfig,
 }
 
 impl Default for AgentConfig {
@@ -139,6 +145,8 @@ impl Default for AgentConfig {
             resource_policy: crate::ResourcePolicyConfig::default(),
             auto_policy: crate::AutoPolicyConfig::default(),
             mesh: crate::MeshConnectorConfig::default(),
+            node_profile: crate::NodeProfile::default(),
+            server_guard: crate::ServerGuardConfig::default(),
         }
     }
 }
@@ -1634,7 +1642,7 @@ pub type AdmissionBackendFactory = Arc<
 
 /// Builds the authentic exact BoundRunnerAdmissionCoordinator for an active enrolled record
 /// that requests managed admission and has a valid credential reference.
-#[cfg(windows)]
+#[cfg(any(windows, unix))]
 pub fn default_runner_admission_coordinator(
     record: &RunnerRecord,
 ) -> Option<Arc<dyn MultiRunnerAdmissionCoordinator>> {
@@ -1655,20 +1663,32 @@ pub fn default_runner_admission_coordinator(
         ownership,
     )
     .ok()?;
-    let backend = crate::windows_github_admission_backend(binding).ok()?;
-    let bound = crate::BoundRunnerAdmissionCoordinator::new(
-        record.registration_scope.clone(),
-        record.runner_id,
-        backend,
-    );
-    // Wrap real Windows GitHub admission I/O in a non-blocking coalescing background worker
-    // so slow HTTP calls never stall Mutex<AgentCore>, local policy, or Named Pipe IPC.
+    #[cfg(windows)]
+    let bound = {
+        let backend = crate::windows_github_admission_backend(binding).ok()?;
+        crate::BoundRunnerAdmissionCoordinator::new(
+            record.registration_scope.clone(),
+            record.runner_id,
+            backend,
+        )
+    };
+    #[cfg(unix)]
+    let bound = {
+        let backend = crate::unix_tls::unix_github_admission_backend(binding).ok()?;
+        crate::BoundRunnerAdmissionCoordinator::new(
+            record.registration_scope.clone(),
+            record.runner_id,
+            backend,
+        )
+    };
+    // Wrap real GitHub admission I/O in a non-blocking coalescing background worker
+    // so slow HTTP calls never stall Mutex<AgentCore>, local policy, or local IPC.
     Some(Arc::new(crate::BackgroundAdmissionCoordinator::spawn(
         bound,
     )))
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, unix)))]
 pub fn default_runner_admission_coordinator(
     _record: &RunnerRecord,
 ) -> Option<Arc<dyn MultiRunnerAdmissionCoordinator>> {
@@ -2231,6 +2251,9 @@ pub struct AgentCore<O, R, S> {
     last_remote_command_id: Option<String>,
     host_metrics_sampler: crate::HostMetricsSampler,
     coordination_lease: Option<LocalCoordinationLease>,
+    node_profile_override: Option<crate::NodeProfile>,
+    server_colocation_guard: crate::ServerCoLocationGuard,
+    external_resource_statuses: Vec<crate::RunnerResourceControlStatus>,
 }
 
 impl<O, R, S> AgentCore<O, R, S>
@@ -2327,6 +2350,9 @@ where
             last_remote_command_id: None,
             host_metrics_sampler: crate::HostMetricsSampler::new(),
             coordination_lease: None,
+            node_profile_override: None,
+            server_colocation_guard: crate::ServerCoLocationGuard::new(),
+            external_resource_statuses: Vec::new(),
         };
         core.reconfigure_mesh_connector();
         Ok(core)
@@ -2339,6 +2365,30 @@ where
         self
     }
 
+    /// Overrides the active `NodeProfile` at runtime (e.g. CLI `--node-profile`) without mutating config.
+    pub fn set_runtime_node_profile_override(&mut self, profile: crate::NodeProfile) {
+        self.node_profile_override = Some(profile);
+    }
+
+    pub fn config_node_profile(&self) -> crate::NodeProfile {
+        self.config.node_profile
+    }
+
+    /// Updates externally reconciled runner resource statuses (used by Linux `cgroup v2` runtime).
+    pub fn set_external_resource_statuses(
+        &mut self,
+        statuses: Vec<crate::RunnerResourceControlStatus>,
+    ) {
+        self.external_resource_statuses = statuses;
+    }
+
+    fn effective_host_environment(&self) -> &'static str {
+        let profile = self
+            .node_profile_override
+            .unwrap_or(self.config.node_profile);
+        crate::detect_host_environment(profile).environment
+    }
+
     fn resolve_mesh_token_source(&self) -> Option<Arc<dyn crate::MeshTokenSource>> {
         if let Some(ref src) = self.mesh_token_source {
             return Some(Arc::clone(src));
@@ -2347,7 +2397,11 @@ where
         {
             Some(Arc::new(crate::WindowsMeshTokenSource))
         }
-        #[cfg(not(windows))]
+        #[cfg(unix)]
+        {
+            Some(Arc::new(crate::LinuxMeshCredentialStore))
+        }
+        #[cfg(not(any(windows, unix)))]
         {
             None
         }
@@ -3787,7 +3841,11 @@ where
             resource_capabilities: self.resource_capabilities.clone(),
             active_resource_profile: resolved_resource.profile,
             active_resource_reason_code: Some(resolved_resource.reason_code),
-            runner_resource_controls: self.resource_controller.statuses(),
+            runner_resource_controls: if !self.external_resource_statuses.is_empty() {
+                self.external_resource_statuses.clone()
+            } else {
+                self.resource_controller.statuses()
+            },
             auto_policy: self.config.auto_policy.clone(),
             auto_policy_status,
             policy_history: self.auto_engine.history(),
@@ -3796,6 +3854,7 @@ where
             mesh_status,
             policy_revision: self.policy_revision,
             host_metrics: Some(self.host_metrics_sampler.last_sample()),
+            host_environment: Some(self.effective_host_environment().to_owned()),
         }
     }
 
@@ -3896,6 +3955,44 @@ where
             wall_unix_ms,
         );
         let mut decision = eval.admission.clone();
+        // v0.6-A linux-server baseline & co-location host pressure guard:
+        // In `linux-server` mode under `Auto` with Clear HardSafety & Zen disabled, human
+        // desktop/Steam probes are intentionally absent; baseline allows new work unless
+        // sustained co-location host pressure withdraws `runnermesh-admit` (never killing Workers).
+        let host_env = self.effective_host_environment();
+        let last_metrics = self.host_metrics_sampler.last_sample();
+        let guard_eval = self.server_colocation_guard.evaluate(
+            &self.config.server_guard,
+            host_env,
+            last_metrics.cpu_utilization_percent,
+            last_metrics.memory_available_mib,
+            now_ms,
+        );
+        if self.config.user_mode == UserMode::Auto
+            && self.config.zen == ZenOverride::Disabled
+            && self.observation.hard_safety == HardSafetyState::Clear
+        {
+            if guard_eval.active && guard_eval.protecting {
+                decision.allow_new_work = false;
+                decision.drain_requested = true;
+                decision.desired_node_state = crate::NodeState::Drained;
+                decision.reason_code = guard_eval
+                    .reason_code
+                    .unwrap_or_else(|| static_reason("server-colocation-host-pressure"));
+            } else if host_env == crate::ENV_LINUX_SERVER
+                && !self.config.auto_policy.enhanced_enabled
+            {
+                let any_active_probe = effective_probes
+                    .iter()
+                    .any(|p| p.enabled && p.runtime_state == crate::ProbeRuntimeState::Active);
+                if !any_active_probe {
+                    decision.allow_new_work = true;
+                    decision.drain_requested = false;
+                    decision.desired_node_state = crate::NodeState::Full;
+                    decision.reason_code = static_reason("linux-server-baseline-admit");
+                }
+            }
+        }
         // v0.5 local coordination lease expiry & strict local sovereignty:
         // - Expire lease automatically on monotonic clock (partition safety).
         // - Clear lease if user leaves Auto, enables Zen, hits HardSafety, or opts out.
@@ -5019,6 +5116,10 @@ fn validate_schema(config: &AgentConfig) -> Result<(), ConfigStoreError> {
         .map_err(ConfigStoreError::InvalidConfig)?;
     config
         .mesh
+        .validate()
+        .map_err(ConfigStoreError::InvalidConfig)?;
+    config
+        .server_guard
         .validate()
         .map_err(ConfigStoreError::InvalidConfig)?;
     Ok(())

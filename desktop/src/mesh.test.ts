@@ -1,11 +1,14 @@
 import {
   classifyMeshError,
+  environmentBadgeLabel,
   filterMeshNodes,
   formatOptionalMetric,
   formatRemoteCommandKind,
   looksLikeRawSecret,
+  parseCapabilityTags,
   validateHubUrl,
   validatePublishConfig,
+  validateSupplyProfile,
   validateViewerConfig,
 } from './mesh'
 import type { MeshConnectorConfig, MeshNodeView } from './bridge'
@@ -95,6 +98,32 @@ assert(
 assert(
   formatRemoteCommandKind({ action: 'set-mode', mode: 'work' }, 'en').includes('work'),
   'command kind formats cleanly',
+)
+
+assert(environmentBadgeLabel('linux-server', 'linux', 'en') === 'Linux Server', 'linux-server badge EN')
+assert(environmentBadgeLabel('linux-server', 'linux', 'zh') === 'Linux 服务器', 'linux-server badge ZH')
+assert(environmentBadgeLabel('linux-wsl2', 'linux', 'en') === 'WSL2', 'wsl2 badge')
+assert(environmentBadgeLabel('windows-workstation', 'windows', 'en') === 'Windows', 'windows badge')
+assert(parseCapabilityTags(' linux-x64, rust , , gpu-obs ').join('|') === 'linux-x64|rust|gpu-obs', 'capability tag parsing')
+assert(
+  validateSupplyProfile({ ...disabledPublish, priority_weight: 250, max_admitted_runners: 4, capability_tags: ['linux-x64', 'rust'] }, 'en') === null,
+  'valid supply profile passes',
+)
+assert(
+  validateSupplyProfile({ ...disabledPublish, priority_weight: 0 }, 'en') !== null,
+  'priority weight 0 rejected',
+)
+assert(
+  validateSupplyProfile({ ...disabledPublish, max_admitted_runners: 17 }, 'en') !== null,
+  'max_admitted_runners > 16 rejected',
+)
+assert(
+  validateSupplyProfile({ ...disabledPublish, capability_tags: ['rmn_secret'] }, 'en') !== null,
+  'secret-shaped capability tag rejected',
+)
+assert(
+  validateSupplyProfile({ ...disabledPublish, capability_tags: ['rust', 'rust'] }, 'en') !== null,
+  'duplicate capability tag rejected',
 )
 
 console.log('mesh helper tests passed')

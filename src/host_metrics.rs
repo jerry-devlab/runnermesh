@@ -15,6 +15,9 @@ pub struct HostMetricsSample {
     pub memory_total_mib: Option<u64>,
     #[serde(default)]
     pub memory_available_mib: Option<u64>,
+    /// Linux 1-minute load average scaled by 100 (e.g. `1.42` -> `142`); `None` on Windows.
+    #[serde(default)]
+    pub load_avg_1m_x100: Option<u32>,
 }
 
 /// Computes whole-host CPU utilization percentage (`0..=100`) from two consecutive
@@ -72,10 +75,12 @@ impl HostMetricsSampler {
             self.prev_system_times = Some(cur);
             pct
         });
+        let load_avg_1m_x100 = read_host_load_avg_1m_x100();
         self.last_sample = HostMetricsSample {
             cpu_utilization_percent,
             memory_total_mib,
             memory_available_mib,
+            load_avg_1m_x100,
         };
         self.last_sample
     }
@@ -155,9 +160,76 @@ fn read_host_memory_mib() -> (Option<u64>, Option<u64>) {
     }
 }
 
+/// Parses the aggregate `cpu ` line from Linux `/proc/stat` into `(idle, kernel_plus_idle, user)`
+/// counters compatible with `compute_cpu_utilization_percent`.
+pub fn parse_proc_stat_cpu_line(content: &str) -> Option<(u64, u64, u64)> {
+    let line = content.lines().find(|l| l.starts_with("cpu "))?;
+    let fields: Vec<u64> = line
+        .split_whitespace()
+        .skip(1)
+        .filter_map(|t| t.parse::<u64>().ok())
+        .collect();
+    if fields.len() < 4 {
+        return None;
+    }
+    let user = fields[0];
+    let nice = fields[1];
+    let system = fields[2];
+    let idle = fields[3];
+    let iowait = *fields.get(4).unwrap_or(&0);
+    let irq = *fields.get(5).unwrap_or(&0);
+    let softirq = *fields.get(6).unwrap_or(&0);
+    let steal = *fields.get(7).unwrap_or(&0);
+
+    let idle_total = idle.checked_add(iowait)?;
+    let kernel_busy = system
+        .checked_add(irq)?
+        .checked_add(softirq)?
+        .checked_add(steal)?;
+    let kernel_plus_idle = idle_total.checked_add(kernel_busy)?;
+    let user_total = user.checked_add(nice)?;
+    Some((idle_total, kernel_plus_idle, user_total))
+}
+
+/// Parses Linux `/proc/loadavg` first token into integer `load_avg_1m * 100` (e.g. `1.42` -> `142`).
+pub fn parse_proc_loadavg_1m_x100(content: &str) -> Option<u32> {
+    let first = content.split_whitespace().next()?;
+    let (whole_str, frac_str) = match first.split_once('.') {
+        Some((w, f)) => (w, f),
+        None => (first, ""),
+    };
+    if whole_str.is_empty() || !whole_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if !frac_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let whole = whole_str.parse::<u64>().ok()?;
+    let mut frac_bytes = frac_str.as_bytes().iter();
+    let d1 = frac_bytes.next().map(|b| u64::from(b - b'0')).unwrap_or(0);
+    let d2 = frac_bytes.next().map(|b| u64::from(b - b'0')).unwrap_or(0);
+    let scaled = whole.checked_mul(100)?.checked_add(d1 * 10 + d2)?;
+    if scaled > 1_000_000 {
+        return None;
+    }
+    u32::try_from(scaled).ok()
+}
+
+#[cfg(windows)]
+fn read_host_load_avg_1m_x100() -> Option<u32> {
+    None
+}
+
+#[cfg(not(windows))]
+fn read_host_load_avg_1m_x100() -> Option<u32> {
+    let content = std::fs::read_to_string("/proc/loadavg").ok()?;
+    parse_proc_loadavg_1m_x100(&content)
+}
+
 #[cfg(not(windows))]
 fn read_host_system_times() -> Option<(u64, u64, u64)> {
-    None
+    let content = std::fs::read_to_string("/proc/stat").ok()?;
+    parse_proc_stat_cpu_line(&content)
 }
 
 #[cfg(test)]
@@ -202,5 +274,38 @@ mod tests {
             assert!(first.memory_total_mib.unwrap_or(0) > 0);
             assert!(first.memory_available_mib.is_some());
         }
+    }
+
+    #[test]
+    fn proc_stat_and_loadavg_parsers_handle_normal_and_overflow_cases() {
+        let s1 = "cpu  100 20 80 800 0 0 0 0 0 0\ncpu0 50 10 40 400 0 0 0 0\n";
+        let s2 = "cpu  150 30 120 900 0 0 0 0 0 0\n";
+        let t1 = parse_proc_stat_cpu_line(s1).unwrap();
+        let t2 = parse_proc_stat_cpu_line(s2).unwrap();
+        // delta user=60, delta system=40, delta idle=100 => total=200, busy=100 => 50%
+        assert_eq!(
+            compute_cpu_utilization_percent(t1.0, t1.1, t1.2, t2.0, t2.1, t2.2),
+            Some(50)
+        );
+        // Overflow / regression returns None.
+        assert_eq!(
+            compute_cpu_utilization_percent(t2.0, t2.1, t2.2, t1.0, t1.1, t1.2),
+            None
+        );
+        assert_eq!(parse_proc_stat_cpu_line("not-a-cpu-line"), None);
+        assert_eq!(parse_proc_stat_cpu_line("cpu  1 2"), None);
+
+        assert_eq!(
+            parse_proc_loadavg_1m_x100("1.42 0.88 0.51 2/410 9981\n"),
+            Some(142)
+        );
+        assert_eq!(
+            parse_proc_loadavg_1m_x100("0.05 0.01 0.00 1/200 10"),
+            Some(5)
+        );
+        assert_eq!(parse_proc_loadavg_1m_x100("3 1.0 0.5"), Some(300));
+        assert_eq!(parse_proc_loadavg_1m_x100("2.5 1.0"), Some(250));
+        assert_eq!(parse_proc_loadavg_1m_x100("bad 0.1"), None);
+        assert_eq!(parse_proc_loadavg_1m_x100("-1.0 0.1"), None);
     }
 }

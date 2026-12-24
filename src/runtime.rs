@@ -481,6 +481,9 @@ pub struct AgentSnapshot {
     /// Read-only host CPU utilization and memory availability summary (zero elevation).
     #[serde(default)]
     pub host_metrics: Option<crate::HostMetricsSample>,
+    /// Normalized host environment (`windows-workstation`, `linux-server`, `linux-wsl2`, `linux-workstation`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_environment: Option<String>,
 }
 
 /// A machine-readable doctor check result.
@@ -942,6 +945,7 @@ mod tests {
             mesh_status: crate::MeshConnectorStatus::default(),
             policy_revision: 1,
             host_metrics: None,
+            host_environment: None,
         }
     }
 

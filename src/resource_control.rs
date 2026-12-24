@@ -231,6 +231,18 @@ pub struct ResourceControlCapabilities {
     /// Standard-user session control does not require UAC elevation.
     pub requires_elevation: bool,
     pub notes: Vec<String>,
+    /// Linux cgroup v2 `cpu.max` readback (`None` on Windows).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cgroup_v2_cpu_max: Option<CapabilitySupport>,
+    /// Linux cgroup v2 `memory.current` readback (`None` on Windows).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cgroup_v2_memory_current: Option<CapabilitySupport>,
+    /// Linux cgroup v2 `memory.high` soft-throttle readback (`None` on Windows; never `memory.max`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cgroup_v2_memory_high: Option<CapabilitySupport>,
+    /// Linux cgroup v2 writable delegation status (`None` on Windows).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cgroup_v2_delegation: Option<CapabilitySupport>,
 }
 
 /// Actual runtime enforcement disposition for one runner (never conflated with target intent).
@@ -430,7 +442,11 @@ pub fn probe_resource_control_capabilities() -> ResourceControlCapabilities {
     {
         windows_impl::probe_capabilities(logical_cpu_count)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux_resource_control::probe_linux_resource_capabilities(logical_cpu_count)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         ResourceControlCapabilities {
             platform_is_windows: false,
@@ -443,7 +459,13 @@ pub fn probe_resource_control_capabilities() -> ResourceControlCapabilities {
             memory_monitoring: CapabilitySupport::Unsupported,
             memory_hard_limit_policy: "isolated-contract-only".to_owned(),
             requires_elevation: false,
-            notes: vec!["non-windows host: Windows resource controls unavailable".to_owned()],
+            notes: vec![
+                "non-windows/non-linux host: native resource controls unavailable".to_owned(),
+            ],
+            cgroup_v2_cpu_max: None,
+            cgroup_v2_memory_current: None,
+            cgroup_v2_memory_high: None,
+            cgroup_v2_delegation: None,
         }
     }
 }
@@ -2268,6 +2290,10 @@ mod windows_impl {
                 "cross-identity Windows Service runners degrade to observe-only".to_owned(),
                 "memory hard commit limits are disabled on normal runner profiles to protect active CI builds".to_owned(),
             ],
+            cgroup_v2_cpu_max: None,
+            cgroup_v2_memory_current: None,
+            cgroup_v2_memory_high: None,
+            cgroup_v2_delegation: None,
         }
     }
 }

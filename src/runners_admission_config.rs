@@ -51,7 +51,10 @@ pub fn prove_credential_resolvable(
     reference: &CredentialReference,
 ) -> Result<(), RegistryError> {
     if !reference.is_valid()
-        || reference.provider != WINDOWS_CREDENTIAL_MANAGER_PROVIDER
+        || !matches!(
+            reference.provider.as_str(),
+            WINDOWS_CREDENTIAL_MANAGER_PROVIDER | crate::LINUX_PROTECTED_FILE_PROVIDER
+        )
         || looks_like_secret_token(&reference.key)
     {
         return Err(RegistryError::AdmissionCredentialInvalid);
@@ -161,7 +164,10 @@ pub fn validate_configure_admission(
         return Err(RegistryError::AdmissionCredentialMissing);
     };
     if !reference.is_valid()
-        || reference.provider != WINDOWS_CREDENTIAL_MANAGER_PROVIDER
+        || !matches!(
+            reference.provider.as_str(),
+            WINDOWS_CREDENTIAL_MANAGER_PROVIDER | crate::LINUX_PROTECTED_FILE_PROVIDER
+        )
         || looks_like_secret_token(&reference.key)
     {
         return Err(RegistryError::AdmissionCredentialInvalid);

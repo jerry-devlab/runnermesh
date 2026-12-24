@@ -18,7 +18,7 @@ pub const IPC_LEGACY_READ_ONLY_PROTOCOL_VERSION: u32 = 1;
 /// `1` so older and newer Agent versions still enforce a single controlling
 /// Agent per user profile.
 const IPC_TRANSPORT_ENDPOINT_VERSION: u32 = 1;
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(any(windows, unix)), allow(dead_code))]
 const MAX_FRAME_BYTES: usize = 1024 * 1024;
 
 /// A user-local request sent by a CLI or Tray frontend.
@@ -102,7 +102,7 @@ impl fmt::Display for IpcTransportError {
                 "IPC response protocol version {received} does not match {expected}"
             ),
             Self::UnsupportedPlatform => {
-                formatter.write_str("local IPC is only implemented on Windows")
+                formatter.write_str("local IPC is unsupported on this platform")
             }
             Self::InstanceAlreadyRunning => {
                 formatter.write_str("a controlling Agent is already running")
@@ -144,14 +144,17 @@ impl From<serde_json::Error> for IpcTransportError {
     }
 }
 
-/// A local Named Pipe endpoint scoped to an operating-system user identity.
+/// A local IPC endpoint scoped to an operating-system user identity
+/// (Windows Named Pipe or Unix Domain Socket).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct IpcEndpoint {
     scope: String,
+    #[cfg(unix)]
+    unix_socket_path: Option<std::path::PathBuf>,
 }
 
 impl IpcEndpoint {
-    /// Resolves an endpoint from the current Windows user SID.
+    /// Resolves an endpoint from the current OS user identity.
     pub fn for_current_user() -> Result<Self, IpcTransportError> {
         #[cfg(windows)]
         {
@@ -160,8 +163,52 @@ impl IpcEndpoint {
             })
         }
 
-        #[cfg(not(windows))]
+        #[cfg(unix)]
+        {
+            let euid = unsafe { libc::geteuid() };
+            let path = default_unix_socket_path()?;
+            Ok(Self {
+                scope: format!("uid-{euid}"),
+                unix_socket_path: Some(path),
+            })
+        }
+
+        #[cfg(not(any(windows, unix)))]
         Err(IpcTransportError::UnsupportedPlatform)
+    }
+
+    /// Constructs an endpoint targeting an explicit Unix Domain Socket path (e.g. `--socket` or systemd).
+    #[cfg(unix)]
+    pub fn for_unix_socket_path(path: std::path::PathBuf) -> Self {
+        let euid = unsafe { libc::geteuid() };
+        Self {
+            scope: format!("uid-{euid}"),
+            unix_socket_path: Some(path),
+        }
+    }
+
+    /// Returns the resolved Unix Domain Socket path on Unix targets.
+    #[cfg(unix)]
+    pub fn unix_socket_path(&self) -> std::path::PathBuf {
+        if let Some(ref explicit) = self.unix_socket_path {
+            return explicit.clone();
+        }
+        let euid = unsafe { libc::geteuid() };
+        let sanitized: String = self
+            .scope
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .take(48)
+            .collect();
+        std::env::temp_dir()
+            .join(format!("runnermesh-ipc-{euid}-{sanitized}"))
+            .join("agent.sock")
     }
 
     /// The local Named Pipe path. The scope is intentionally an opaque SID,
@@ -204,6 +251,8 @@ impl IpcEndpoint {
     pub fn for_test_scope(scope: impl Into<String>) -> Self {
         Self {
             scope: scope.into(),
+            #[cfg(unix)]
+            unix_socket_path: None,
         }
     }
 }
@@ -211,9 +260,9 @@ impl IpcEndpoint {
 /// Client for one request/response exchange with the local Agent.
 #[derive(Clone, Debug)]
 pub struct IpcClient {
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg_attr(not(any(windows, unix)), allow(dead_code))]
     endpoint: IpcEndpoint,
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg_attr(not(any(windows, unix)), allow(dead_code))]
     timeout: Duration,
 }
 
@@ -246,7 +295,30 @@ impl IpcClient {
             Ok(response)
         }
 
-        #[cfg(not(windows))]
+        #[cfg(unix)]
+        {
+            let mut stream = connect_unix_socket(&self.endpoint, self.timeout)?;
+            write_frame(&mut stream, &request)?;
+            let response: IpcResponse = {
+                let mut reader = BufReader::new(&mut stream);
+                read_frame(&mut reader)?
+            };
+            if response.protocol_version != request.protocol_version
+                && !matches!(
+                    response.body,
+                    IpcResponseBody::Failure(ref error)
+                        if error.code == IpcErrorCode::ProtocolVersionMismatch
+                )
+            {
+                return Err(IpcTransportError::ResponseVersionMismatch {
+                    received: response.protocol_version,
+                    expected: request.protocol_version,
+                });
+            }
+            Ok(response)
+        }
+
+        #[cfg(not(any(windows, unix)))]
         {
             let _ = request;
             Err(IpcTransportError::UnsupportedPlatform)
@@ -763,10 +835,23 @@ pub struct IpcServer {
     endpoint: IpcEndpoint,
     #[cfg(windows)]
     _guard: InstanceGuard,
+    #[cfg(unix)]
+    unix_listener: std::os::unix::net::UnixListener,
+    #[cfg(unix)]
+    unix_socket_path: std::path::PathBuf,
+    #[cfg(unix)]
+    _unix_lock: std::fs::File,
+}
+
+#[cfg(unix)]
+impl Drop for IpcServer {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.unix_socket_path);
+    }
 }
 
 impl IpcServer {
-    /// Acquires the user-scoped controller mutex before accepting clients.
+    /// Acquires the user-scoped controller lock before accepting clients.
     pub fn bind(endpoint: IpcEndpoint) -> Result<Self, IpcTransportError> {
         #[cfg(windows)]
         {
@@ -777,7 +862,19 @@ impl IpcServer {
             })
         }
 
-        #[cfg(not(windows))]
+        #[cfg(unix)]
+        {
+            let socket_path = endpoint.unix_socket_path();
+            let (unix_listener, _unix_lock) = bind_unix_listener(&socket_path)?;
+            Ok(Self {
+                endpoint,
+                unix_listener,
+                unix_socket_path: socket_path,
+                _unix_lock,
+            })
+        }
+
+        #[cfg(not(any(windows, unix)))]
         {
             let _ = endpoint;
             Err(IpcTransportError::UnsupportedPlatform)
@@ -824,7 +921,21 @@ impl IpcServer {
             }
         }
 
-        #[cfg(not(windows))]
+        #[cfg(unix)]
+        {
+            let mut handle_command = handle_command;
+            let (mut stream, _addr) = self.unix_listener.accept()?;
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+            let authorized = unix_peer_matches_current_euid(&stream)?;
+            if authorized {
+                serve_stream(&mut stream, &mut handle_command)
+            } else {
+                write_unauthorized_response(&mut stream)
+            }
+        }
+
+        #[cfg(not(any(windows, unix)))]
         {
             let _ = handle_command;
             Err(IpcTransportError::UnsupportedPlatform)
@@ -876,13 +987,198 @@ pub fn wake_listener(endpoint: &IpcEndpoint) -> Result<(), IpcTransportError> {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
+pub fn wake_listener(endpoint: &IpcEndpoint) -> Result<(), IpcTransportError> {
+    let path = endpoint.unix_socket_path();
+    let _ = std::os::unix::net::UnixStream::connect(&path)?;
+    Ok(())
+}
+
+#[cfg(not(any(windows, unix)))]
 pub fn wake_listener(_endpoint: &IpcEndpoint) -> Result<(), IpcTransportError> {
     let _ = _endpoint;
     Err(IpcTransportError::UnsupportedPlatform)
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(unix)]
+fn default_unix_socket_path() -> Result<std::path::PathBuf, IpcTransportError> {
+    if let Some(explicit) = std::env::var_os("RUNNERMESH_AGENT_SOCKET") {
+        let p = std::path::PathBuf::from(explicit);
+        if !p.as_os_str().is_empty() {
+            return Ok(p);
+        }
+    }
+    if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR") {
+        let p = std::path::PathBuf::from(runtime_dir);
+        if !p.as_os_str().is_empty() {
+            return Ok(p.join("runnermesh").join("agent.sock"));
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let p = std::path::PathBuf::from(home);
+        if !p.as_os_str().is_empty() {
+            return Ok(p
+                .join(".local")
+                .join("state")
+                .join("runnermesh")
+                .join("agent.sock"));
+        }
+    }
+    Err(IpcTransportError::Io(io::Error::new(
+        io::ErrorKind::NotFound,
+        "unable to resolve Unix IPC socket directory",
+    )))
+}
+
+#[cfg(unix)]
+fn bind_unix_listener(
+    socket_path: &std::path::Path,
+) -> Result<(std::os::unix::net::UnixListener, std::fs::File), IpcTransportError> {
+    use std::os::unix::{
+        fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+        io::AsRawFd,
+        net::{UnixListener, UnixStream},
+    };
+
+    let parent = socket_path.parent().ok_or_else(|| {
+        IpcTransportError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "IPC socket path has no parent directory",
+        ))
+    })?;
+    if !parent.exists() {
+        if let Some(grand) = parent.parent() {
+            std::fs::create_dir_all(grand)?;
+        }
+        std::fs::DirBuilder::new().mode(0o700).create(parent)?;
+    }
+    let parent_meta = std::fs::symlink_metadata(parent)?;
+    let euid = unsafe { libc::geteuid() };
+    if parent_meta.file_type().is_symlink() || !parent_meta.file_type().is_dir() {
+        return Err(IpcTransportError::UnauthorizedClient);
+    }
+    if parent_meta.uid() != euid {
+        return Err(IpcTransportError::UnauthorizedClient);
+    }
+    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+    let verified_parent = std::fs::symlink_metadata(parent)?;
+    if (verified_parent.mode() & 0o077) != 0 {
+        return Err(IpcTransportError::UnauthorizedClient);
+    }
+
+    // Acquire exclusive non-blocking flock beside the socket.
+    let lock_path = parent.join("ipc.lock");
+    if let Ok(lm) = std::fs::symlink_metadata(&lock_path) {
+        if lm.file_type().is_symlink() {
+            return Err(IpcTransportError::UnauthorizedClient);
+        }
+    }
+    let lock_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&lock_path)?;
+    if unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(IpcTransportError::InstanceAlreadyRunning);
+    }
+
+    // Safe stale-socket cleanup: refuse symlinks and non-socket regular files, and never unlink an active listener.
+    if let Ok(sock_meta) = std::fs::symlink_metadata(socket_path) {
+        if sock_meta.file_type().is_symlink() || !sock_meta.file_type().is_socket() {
+            return Err(IpcTransportError::UnauthorizedClient);
+        }
+        if UnixStream::connect(socket_path).is_ok() {
+            return Err(IpcTransportError::InstanceAlreadyRunning);
+        }
+        std::fs::remove_file(socket_path)?;
+    }
+
+    let listener = UnixListener::bind(socket_path)?;
+    std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))?;
+    Ok((listener, lock_file))
+}
+
+#[cfg(unix)]
+fn connect_unix_socket(
+    endpoint: &IpcEndpoint,
+    timeout: Duration,
+) -> Result<std::os::unix::net::UnixStream, IpcTransportError> {
+    use std::os::unix::net::UnixStream;
+    use std::time::Instant;
+
+    let path = endpoint.unix_socket_path();
+    let meta = std::fs::symlink_metadata(&path)?;
+    if meta.file_type().is_symlink() {
+        return Err(IpcTransportError::UnauthorizedClient);
+    }
+
+    let started = Instant::now();
+    let stream = loop {
+        match UnixStream::connect(&path) {
+            Ok(s) => break s,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) && started.elapsed() < timeout =>
+            {
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(err) => return Err(IpcTransportError::Io(err)),
+        }
+    };
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    if !unix_peer_matches_current_euid(&stream)? {
+        return Err(IpcTransportError::UnauthorizedClient);
+    }
+    Ok(stream)
+}
+
+#[cfg(unix)]
+fn unix_peer_matches_current_euid(
+    stream: &std::os::unix::net::UnixStream,
+) -> Result<bool, IpcTransportError> {
+    use std::os::unix::io::AsRawFd;
+    let current_euid = unsafe { libc::geteuid() };
+    #[cfg(target_os = "linux")]
+    {
+        let mut cred = libc::ucred {
+            pid: 0,
+            uid: u32::MAX,
+            gid: u32::MAX,
+        };
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                (&mut cred as *mut libc::ucred).cast::<libc::c_void>(),
+                &mut len,
+            )
+        };
+        if rc != 0 || (len as usize) != std::mem::size_of::<libc::ucred>() {
+            return Err(IpcTransportError::Io(io::Error::last_os_error()));
+        }
+        Ok(cred.uid == current_euid)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let mut euid: libc::uid_t = 0;
+        let mut egid: libc::gid_t = 0;
+        let rc = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut euid, &mut egid) };
+        if rc != 0 {
+            return Err(IpcTransportError::Io(io::Error::last_os_error()));
+        }
+        Ok(euid == current_euid)
+    }
+}
+
+#[cfg_attr(not(any(windows, unix)), allow(dead_code))]
 fn serve_stream<S>(
     stream: &mut S,
     handle_command: &mut impl FnMut(AgentCommand) -> Result<AgentResponse, ReasonCode>,
@@ -937,7 +1233,7 @@ fn project_legacy_v1_response(mut response: AgentResponse) -> AgentResponse {
     response
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(any(windows, unix)), allow(dead_code))]
 fn command_response(
     request: IpcRequest,
     handle_command: &mut impl FnMut(AgentCommand) -> Result<AgentResponse, ReasonCode>,
@@ -986,7 +1282,7 @@ fn command_response(
     }
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(any(windows, unix)), allow(dead_code))]
 fn write_unauthorized_response(stream: &mut impl Write) -> Result<(), IpcTransportError> {
     let response = IpcResponse {
         protocol_version: IPC_PROTOCOL_VERSION,
@@ -1000,7 +1296,7 @@ fn write_unauthorized_response(stream: &mut impl Write) -> Result<(), IpcTranspo
     write_frame(stream, &response)
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(any(windows, unix)), allow(dead_code))]
 fn read_frame<T: for<'de> Deserialize<'de>>(
     reader: &mut impl BufRead,
 ) -> Result<T, IpcTransportError> {
@@ -1024,7 +1320,7 @@ fn read_frame<T: for<'de> Deserialize<'de>>(
     serde_json::from_slice(&bytes).map_err(IpcTransportError::Json)
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(any(windows, unix)), allow(dead_code))]
 fn write_frame<T: Serialize>(writer: &mut impl Write, value: &T) -> Result<(), IpcTransportError> {
     let bytes = serde_json::to_vec(value)?;
     if bytes.len() > MAX_FRAME_BYTES {
@@ -1036,7 +1332,7 @@ fn write_frame<T: Serialize>(writer: &mut impl Write, value: &T) -> Result<(), I
     Ok(())
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(any(windows, unix)), allow(dead_code))]
 fn static_reason(value: &'static str) -> ReasonCode {
     ReasonCode::new(value).expect("static IPC reason codes must be valid")
 }

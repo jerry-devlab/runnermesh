@@ -487,6 +487,7 @@ mod tests {
                 cpu_utilization_percent: f.cpu_pct,
                 memory_total_mib: Some(32768),
                 memory_available_mib: Some(20000),
+                ..MeshHostSummary::default()
             },
             activity: MeshActivitySummary {
                 engine_mode: "enhanced".to_owned(),

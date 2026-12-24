@@ -61,8 +61,83 @@ fn exit_with_error(error: &str) -> ! {
     std::process::exit(2)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 fn main() {
-    eprintln!("runnermesh-agent is only available on Windows");
+    let mut args = std::env::args_os().skip(1);
+    let mut launch = match runnermesh::linux_agent_runtime::LinuxAgentLaunchConfig::default_paths()
+    {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            eprintln!("runnermesh-agent: {err}");
+            std::process::exit(2);
+        }
+    };
+
+    while let Some(arg) = args.next() {
+        match arg.to_string_lossy().as_ref() {
+            "--version" | "version" => {
+                let prov = runnermesh::linux_agent_runtime::linux_build_provenance();
+                println!(
+                    "{}",
+                    serde_json::to_string(&prov).expect("build provenance must serialize")
+                );
+                return;
+            }
+            "--config" => {
+                let Some(val) = args.next() else {
+                    eprintln!("runnermesh-agent: --config requires a path");
+                    std::process::exit(2);
+                };
+                launch.config_path = val.into();
+            }
+            "--state-dir" => {
+                let Some(val) = args.next() else {
+                    eprintln!("runnermesh-agent: --state-dir requires a path");
+                    std::process::exit(2);
+                };
+                launch.state_dir = val.into();
+            }
+            "--socket" => {
+                let Some(val) = args.next() else {
+                    eprintln!("runnermesh-agent: --socket requires a path");
+                    std::process::exit(2);
+                };
+                launch.socket_path = Some(val.into());
+            }
+            "--runner-home" => {
+                let Some(val) = args.next() else {
+                    eprintln!("runnermesh-agent: --runner-home requires a path");
+                    std::process::exit(2);
+                };
+                launch.runner_home = Some(val.into());
+            }
+            "--node-profile" => {
+                let Some(val) = args.next() else {
+                    eprintln!("runnermesh-agent: --node-profile requires a value");
+                    std::process::exit(2);
+                };
+                let Some(parsed) = runnermesh::NodeProfile::parse_cli(&val.to_string_lossy())
+                else {
+                    eprintln!("runnermesh-agent: unsupported --node-profile value");
+                    std::process::exit(2);
+                };
+                launch.node_profile_override = Some(parsed);
+            }
+            other => {
+                eprintln!("runnermesh-agent: unsupported argument: {other}");
+                std::process::exit(2);
+            }
+        }
+    }
+
+    if let Err(err) = runnermesh::linux_agent_runtime::run_linux_headless_agent(launch) {
+        eprintln!("runnermesh-agent: {err}");
+        std::process::exit(1);
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn main() {
+    eprintln!("runnermesh-agent is only available on Windows and Linux");
     std::process::exit(2);
 }

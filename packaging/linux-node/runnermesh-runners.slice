@@ -1,0 +1,10 @@
+[Unit]
+Description=RunnerMesh Delegated Resource Control Slice for Official GitHub Runners
+Documentation=https://github.com/jerry-devlab/runnermesh
+Before=slices.target
+
+[Slice]
+CPUAccounting=yes
+MemoryAccounting=yes
+# NOTE: Do NOT set MemoryMax here — RunnerMesh intentionally prohibits hard OOM kills
+# on ordinary CI workers and uses cpu.max + optional soft memory.high throttling instead.

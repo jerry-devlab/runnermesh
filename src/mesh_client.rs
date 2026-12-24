@@ -224,7 +224,19 @@ impl MeshHttpClient {
         let body = serde_json::to_vec(snapshot)
             .map_err(|_| MeshClientError::InvalidConfig("hub-encode-err"))?;
         let path = format!("/api/v1/nodes/{}/snapshot", snapshot.node_id);
-        let bytes = self.request("POST", &path, Some(node_bearer), Some(&body))?;
+        let bytes = match self.request("POST", &path, Some(node_bearer), Some(&body)) {
+            Ok(b) => b,
+            Err(MeshClientError::HttpStatus {
+                status: 400 | 422, ..
+            }) if snapshot.has_v06_extensions() => {
+                // Seamless rolling-upgrade fallback for strict 0.5.0-rc.1 Hubs.
+                let compat = snapshot.without_v06_extensions();
+                let compat_body = serde_json::to_vec(&compat)
+                    .map_err(|_| MeshClientError::InvalidConfig("hub-encode-err"))?;
+                self.request("POST", &path, Some(node_bearer), Some(&compat_body))?
+            }
+            Err(err) => return Err(err),
+        };
         serde_json::from_slice(&bytes)
             .map_err(|_| MeshClientError::InvalidResponse("hub-invalid-json"))
     }
@@ -427,11 +439,24 @@ impl MeshHttpClient {
                     self.timeout,
                 )?
             }
-            #[cfg(not(windows))]
+            #[cfg(unix)]
+            {
+                crate::unix_tls::execute_mesh_unix_https(
+                    &self.endpoint.host,
+                    self.endpoint.port,
+                    method,
+                    &full_path,
+                    bearer,
+                    body,
+                    self.timeout,
+                    MAX_HUB_RESPONSE_BYTES,
+                )?
+            }
+            #[cfg(not(any(windows, unix)))]
             {
                 let _ = (method, full_path, bearer, body);
                 return Err(MeshClientError::TransportUnavailable(
-                    "mesh-https-client-windows-only-in-v04a",
+                    "mesh-https-client-unsupported-platform",
                 ));
             }
         };
@@ -604,14 +629,17 @@ fn decode_chunked(mut data: &[u8]) -> Result<Vec<u8>, MeshClientError> {
             saw_zero_chunk = true;
             break;
         }
-        if data.len() < len + 2 || &data[len..len + 2] != b"\r\n" {
-            return Err(MeshClientError::InvalidResponse("hub-truncated-chunk"));
-        }
-        if out.len().saturating_add(len) > MAX_HUB_RESPONSE_BYTES {
+        if len > MAX_HUB_RESPONSE_BYTES || out.len().saturating_add(len) > MAX_HUB_RESPONSE_BYTES {
             return Err(MeshClientError::InvalidResponse("hub-response-too-large"));
         }
+        let Some(chunk_end) = len.checked_add(2) else {
+            return Err(MeshClientError::InvalidResponse("hub-malformed-chunk"));
+        };
+        if data.len() < chunk_end || &data[len..chunk_end] != b"\r\n" {
+            return Err(MeshClientError::InvalidResponse("hub-truncated-chunk"));
+        }
         out.extend_from_slice(&data[..len]);
-        data = &data[len + 2..];
+        data = &data[chunk_end..];
     }
     if !saw_zero_chunk {
         return Err(MeshClientError::InvalidResponse("hub-truncated-chunk"));

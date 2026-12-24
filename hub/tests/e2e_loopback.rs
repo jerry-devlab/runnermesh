@@ -132,6 +132,7 @@ fn build_snap(
             cpu_utilization_percent: Some(22),
             memory_total_mib: Some(32768),
             memory_available_mib: Some(18000),
+            ..MeshHostSummary::default()
         },
         activity: MeshActivitySummary {
             engine_mode: "enhanced-auto".to_owned(),

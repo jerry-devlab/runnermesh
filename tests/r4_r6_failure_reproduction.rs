@@ -3014,6 +3014,8 @@ fn regression_c2_c3_multirunner_assembly_service_and_session_real_ipc_and_tick()
 #[test]
 #[cfg(windows)]
 fn regression_c5b_immutable_rc_sandbox_install_upgrade_rollback_uninstall() {
+    let pkg_ver = env!("CARGO_PKG_VERSION");
+    let next_slot = format!("{pkg_ver}-slot2");
     let candidate_paths = [
         std::env::var("RUNNERMESH_RC_PACKAGE_PATH")
             .map(std::path::PathBuf::from)
@@ -3021,15 +3023,15 @@ fn regression_c5b_immutable_rc_sandbox_install_upgrade_rollback_uninstall() {
         std::env::var("RUNNERMESH_NEW_RC_PACKAGE_PATH")
             .map(std::path::PathBuf::from)
             .ok(),
-        Some(std::path::PathBuf::from(
-            r"target\artifacts\lrm-rc\runnermesh-0.5.0-rc.1-windows-x64.zip",
-        )),
+        Some(std::path::PathBuf::from(format!(
+            r"target\artifacts\lrm-rc\runnermesh-{pkg_ver}-windows-x64.zip"
+        ))),
     ];
 
     let Some(rc_archive_source) = candidate_paths.into_iter().flatten().find(|p| p.is_file())
     else {
         eprintln!(
-            "UNAVAILABLE: authentic 0.5.0-rc.1 package missing at env path or target/artifacts/lrm-rc; skipping rather than stubbing"
+            "UNAVAILABLE: authentic {pkg_ver} package missing at env path or target/artifacts/lrm-rc; skipping rather than stubbing"
         );
         return;
     };
@@ -3050,13 +3052,13 @@ fn regression_c5b_immutable_rc_sandbox_install_upgrade_rollback_uninstall() {
         "Authentic archive bytes must be authentic binary size (>1MB), not stub"
     );
 
-    let target_archive = temp_root.join("runnermesh-0.5.0-rc.1-windows-x64.zip");
+    let target_archive = temp_root.join(format!("runnermesh-{pkg_ver}-windows-x64.zip"));
     std::fs::copy(&rc_archive_source, &target_archive).unwrap();
     let rc_archive = target_archive;
 
     let (manifest, hash) = runnermesh::PackageVerifier::verify_with_hash(&rc_archive).unwrap();
     assert!(!hash.is_empty(), "RC package hash must be non-empty");
-    assert_eq!(manifest.provenance.version, "0.5.0-rc.1");
+    assert_eq!(manifest.provenance.version, pkg_ver);
     let expected_channel =
         std::env::var("RUNNERMESH_BUILD_CHANNEL").unwrap_or_else(|_| "rc".to_owned());
     assert_eq!(manifest.provenance.channel, expected_channel);
@@ -3078,15 +3080,15 @@ fn regression_c5b_immutable_rc_sandbox_install_upgrade_rollback_uninstall() {
         files: extracted.files,
     };
     let receipt = installation
-        .install_with_manifest("0.5.0-rc.1", &staging_1, &accepted_members)
+        .install_with_manifest(pkg_ver, &staging_1, &accepted_members)
         .unwrap();
     assert!(receipt.activated);
-    assert_eq!(receipt.version, "0.5.0-rc.1");
+    assert_eq!(receipt.version, pkg_ver);
     assert_eq!(
         installation.active_agent_path().unwrap(),
         install_root
             .join("versions")
-            .join("0.5.0-rc.1")
+            .join(pkg_ver)
             .join("runnermesh-agent.exe")
     );
     if accepted_members
@@ -3095,7 +3097,7 @@ fn regression_c5b_immutable_rc_sandbox_install_upgrade_rollback_uninstall() {
     {
         assert!(install_root
             .join("versions")
-            .join("0.5.0-rc.1")
+            .join(pkg_ver)
             .join("runnermesh-desktop.exe")
             .is_file());
     }
@@ -3103,7 +3105,7 @@ fn regression_c5b_immutable_rc_sandbox_install_upgrade_rollback_uninstall() {
     // Real byte execution proof: execute the extracted authentic PE binary
     let active_cli = install_root
         .join("versions")
-        .join("0.5.0-rc.1")
+        .join(pkg_ver)
         .join("runnermesh.exe");
     assert!(active_cli.is_file(), "Extracted CLI binary must exist");
     let run_res = std::process::Command::new(&active_cli)
@@ -3121,8 +3123,8 @@ fn regression_c5b_immutable_rc_sandbox_install_upgrade_rollback_uninstall() {
         "Execution output must contain runnermesh: {ver_str}"
     );
     assert!(
-        ver_str.contains("0.5.0-rc.1"),
-        "Execution output must match unified release version 0.5.0-rc.1: {ver_str}"
+        ver_str.contains(pkg_ver),
+        "Execution output must match unified release version {pkg_ver}: {ver_str}"
     );
 
     // Refusal proof: missing Desktop or tampered member must never weaken PayloadManifestMismatch.
@@ -3141,7 +3143,7 @@ fn regression_c5b_immutable_rc_sandbox_install_upgrade_rollback_uninstall() {
         }
         assert_eq!(
             installation.install_with_manifest(
-                "0.5.0-rc.1-missing-desktop",
+                &format!("{pkg_ver}-missing-desktop"),
                 &missing_desktop,
                 &accepted_members
             ),
@@ -3160,28 +3162,28 @@ fn regression_c5b_immutable_rc_sandbox_install_upgrade_rollback_uninstall() {
         std::fs::copy(staging_1.join(name), destination).unwrap();
     }
     let receipt_2 = installation
-        .install_with_manifest("0.5.0-rc.2", &staging_2, &accepted_members)
+        .install_with_manifest(&next_slot, &staging_2, &accepted_members)
         .unwrap();
     assert!(
         !receipt_2.activated,
         "Second version slot installation must not automatically activate"
     );
-    assert_eq!(receipt_2.version, "0.5.0-rc.2");
+    assert_eq!(receipt_2.version, next_slot);
 
-    // Slot switch: select active 0.5.0-rc.2
-    installation.select_active("0.5.0-rc.2").unwrap();
+    // Slot switch: select active second slot
+    installation.select_active(&next_slot).unwrap();
     assert_eq!(
         installation.active_agent_path().unwrap(),
         install_root
             .join("versions")
-            .join("0.5.0-rc.2")
+            .join(&next_slot)
             .join("runnermesh-agent.exe")
     );
 
     // Real byte execution proof on switched slot
     let upgraded_cli = install_root
         .join("versions")
-        .join("0.5.0-rc.2")
+        .join(&next_slot)
         .join("runnermesh.exe");
     let run_upgraded = std::process::Command::new(&upgraded_cli)
         .arg("version")
@@ -3189,20 +3191,20 @@ fn regression_c5b_immutable_rc_sandbox_install_upgrade_rollback_uninstall() {
         .expect("Switched binary must execute successfully");
     assert!(run_upgraded.status.success());
 
-    // Rollback: select active 0.5.0-rc.1
-    installation.select_active("0.5.0-rc.1").unwrap();
+    // Rollback: select active primary slot
+    installation.select_active(pkg_ver).unwrap();
     assert_eq!(
         installation.active_agent_path().unwrap(),
         install_root
             .join("versions")
-            .join("0.5.0-rc.1")
+            .join(pkg_ver)
             .join("runnermesh-agent.exe")
     );
 
     // Real byte execution proof on rolled-back slot
     let rolled_back_cli = install_root
         .join("versions")
-        .join("0.5.0-rc.1")
+        .join(pkg_ver)
         .join("runnermesh.exe");
     let run_rolled_back = std::process::Command::new(&rolled_back_cli)
         .arg("version")

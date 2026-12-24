@@ -118,7 +118,6 @@ pub enum MeshRunnerReachability {
 /// Non-sensitive host hardware/OS summary.
 /// Optional telemetry fields use `None` for unavailable/unknown — never fake `0`.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct MeshHostSummary {
     pub os: String,
     pub arch: String,
@@ -131,6 +130,12 @@ pub struct MeshHostSummary {
     pub memory_total_mib: Option<u64>,
     #[serde(default)]
     pub memory_available_mib: Option<u64>,
+    /// Normalized host runtime environment (`windows-workstation`, `linux-server`, `linux-wsl2`, `linux-workstation`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<String>,
+    /// 1-minute Linux load average scaled by 100 (e.g. `1.42` -> `142`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_avg_1m_x100: Option<u32>,
 }
 
 /// Normalized workstation activity, power, and session freshness summary.
@@ -169,13 +174,24 @@ pub struct MeshPolicySummary {
 
 /// Portable summary of host resource enforcement capabilities.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct MeshResourceCapabilitiesSummary {
     pub job_object_cpu_rate: String,
     pub process_priority: String,
     pub eco_qos: String,
     pub memory_monitoring: String,
     pub requires_elevation: bool,
+    /// Linux cgroup v2 `cpu.max` capability readback (optional, `None` on Windows or v0.5 payloads).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cgroup_v2_cpu_max: Option<String>,
+    /// Linux cgroup v2 `memory.current` observation readback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cgroup_v2_memory_current: Option<String>,
+    /// Linux cgroup v2 `memory.high` soft-throttle readback (never `memory.max`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cgroup_v2_memory_high: Option<String>,
+    /// Linux cgroup v2 writable delegation status (`SUPPORTED` / `DEGRADED` / `UNSUPPORTED`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cgroup_v2_delegation: Option<String>,
 }
 
 impl Default for MeshResourceCapabilitiesSummary {
@@ -186,6 +202,10 @@ impl Default for MeshResourceCapabilitiesSummary {
             eco_qos: "UNKNOWN".to_owned(),
             memory_monitoring: "UNKNOWN".to_owned(),
             requires_elevation: false,
+            cgroup_v2_cpu_max: None,
+            cgroup_v2_memory_current: None,
+            cgroup_v2_memory_high: None,
+            cgroup_v2_delegation: None,
         }
     }
 }
@@ -222,7 +242,6 @@ pub struct MeshRunnerSummary {
 
 /// Authenticated outbound snapshot published by an opted-in Agent to `POST /api/v1/nodes/{id}/snapshot`.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct MeshNodeSnapshotUpload {
     pub schema_version: u32,
     pub node_id: String,
@@ -1221,6 +1240,32 @@ impl NodeRegisterRequest {
 }
 
 impl MeshNodeSnapshotUpload {
+    /// Returns `true` if any additive v0.6 optional fields are populated.
+    pub fn has_v06_extensions(&self) -> bool {
+        self.host.environment.is_some()
+            || self.host.load_avg_1m_x100.is_some()
+            || self.resource_capabilities.cgroup_v2_cpu_max.is_some()
+            || self
+                .resource_capabilities
+                .cgroup_v2_memory_current
+                .is_some()
+            || self.resource_capabilities.cgroup_v2_memory_high.is_some()
+            || self.resource_capabilities.cgroup_v2_delegation.is_some()
+    }
+
+    /// Returns a backwards-compatible copy with v0.6 additive optional fields cleared
+    /// so rolling-upgrade nodes can interoperate with strict `0.5.0-rc.1` Hubs.
+    pub fn without_v06_extensions(&self) -> Self {
+        let mut copy = self.clone();
+        copy.host.environment = None;
+        copy.host.load_avg_1m_x100 = None;
+        copy.resource_capabilities.cgroup_v2_cpu_max = None;
+        copy.resource_capabilities.cgroup_v2_memory_current = None;
+        copy.resource_capabilities.cgroup_v2_memory_high = None;
+        copy.resource_capabilities.cgroup_v2_delegation = None;
+        copy
+    }
+
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.schema_version != MESH_PROTOCOL_SCHEMA_VERSION {
             return Err("mesh-schema-version-unsupported");
@@ -1242,6 +1287,17 @@ impl MeshNodeSnapshotUpload {
         validate_short_token(&self.host.os, 32, "mesh-host-field-invalid")?;
         validate_short_token(&self.host.arch, 32, "mesh-host-field-invalid")?;
         if self.host.cpu_utilization_percent.is_some_and(|p| p > 100) {
+            return Err("mesh-host-field-invalid");
+        }
+        if let Some(env) = self.host.environment.as_deref() {
+            if !matches!(
+                env,
+                "windows-workstation" | "linux-server" | "linux-wsl2" | "linux-workstation"
+            ) {
+                return Err("mesh-host-field-invalid");
+            }
+        }
+        if self.host.load_avg_1m_x100.is_some_and(|v| v > 1_000_000) {
             return Err("mesh-host-field-invalid");
         }
         validate_short_token(
@@ -1307,6 +1363,19 @@ impl MeshNodeSnapshotUpload {
             48,
             "mesh-capability-field-invalid",
         )?;
+        for cap in [
+            self.resource_capabilities.cgroup_v2_cpu_max.as_deref(),
+            self.resource_capabilities
+                .cgroup_v2_memory_current
+                .as_deref(),
+            self.resource_capabilities.cgroup_v2_memory_high.as_deref(),
+            self.resource_capabilities.cgroup_v2_delegation.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            validate_short_token(cap, 48, "mesh-capability-field-invalid")?;
+        }
         if let Some(supply) = &self.supply_profile {
             supply.validate()?;
         }
@@ -1437,6 +1506,7 @@ mod tests {
                 cpu_utilization_percent: Some(12),
                 memory_total_mib: Some(32768),
                 memory_available_mib: Some(20000),
+                ..MeshHostSummary::default()
             },
             activity: MeshActivitySummary {
                 engine_mode: "enhanced-auto".to_owned(),
@@ -1556,5 +1626,138 @@ mod tests {
             Err("mesh-receipt-status-invalid")
         );
         assert!(looks_like_secret("rmm_abcdef"));
+    }
+
+    #[test]
+    fn v05_and_v06_snapshot_payloads_interoperate_bidirectionally() {
+        // 1. A 0.5.0-rc.1 payload (lacking environment, load_avg_1m_x100, and cgroup_v2_* fields)
+        //    MUST decode and validate cleanly on a 0.6.0-rc.1 Hub.
+        let v05_json = r#"{
+            "schema_version": 1,
+            "node_id": "node-0500000000000001",
+            "display_alias": "dev-node-a",
+            "session_epoch": 1,
+            "sequence": 42,
+            "agent_version": "0.5.0-rc.1",
+            "agent_commit": "0a20cc6d5ce023906b9f59177cdac7803b1822fd",
+            "observed_at_unix_ms": 1700000000000,
+            "health": "HEALTHY",
+            "host": {
+                "os": "windows",
+                "arch": "x86_64",
+                "logical_cpu_count": 8,
+                "windows_build": 26100,
+                "cpu_utilization_percent": 15,
+                "memory_total_mib": 32768,
+                "memory_available_mib": 24000
+            },
+            "activity": {
+                "engine_mode": "enhanced-auto",
+                "effective_activity": "IDLE",
+                "power_context": "AC",
+                "battery_percent": 100,
+                "session_context": "UNLOCKED",
+                "evidence_fresh": true
+            },
+            "policy": {
+                "user_mode": "auto",
+                "zen": "disabled",
+                "desired_node_state": "FULL",
+                "achieved_node_state": "FULL",
+                "allow_new_work": true,
+                "active_resource_profile": "idle",
+                "resource_control_enabled": false,
+                "reason_code": "auto-verified-idle",
+                "policy_revision": 2,
+                "remote_control_enabled": true
+            },
+            "resource_capabilities": {
+                "job_object_cpu_rate": "SUPPORTED",
+                "process_priority": "SUPPORTED",
+                "eco_qos": "SUPPORTED",
+                "memory_monitoring": "SUPPORTED",
+                "requires_elevation": false
+            },
+            "runners": [],
+            "supply_profile": {
+                "coordination_enabled": true,
+                "max_admitted_runners": 1,
+                "battery_contribution_allowed": false,
+                "priority_weight": 100,
+                "capability_tags": ["windows-x64"]
+            }
+        }"#;
+        let decoded_v05: MeshNodeSnapshotUpload = serde_json::from_str(v05_json).unwrap();
+        assert!(decoded_v05.validate().is_ok());
+        assert_eq!(decoded_v05.host.environment, None);
+        assert_eq!(decoded_v05.host.load_avg_1m_x100, None);
+        assert_eq!(decoded_v05.resource_capabilities.cgroup_v2_cpu_max, None);
+
+        // 2. A 0.6.0-rc.1 Linux server payload populates additive fields and validates cleanly.
+        let mut v06 = decoded_v05.clone();
+        v06.agent_version = "0.6.0-rc.1".to_owned();
+        v06.host.os = "linux".to_owned();
+        v06.host.windows_build = None;
+        v06.host.environment = Some("linux-server".to_owned());
+        v06.host.load_avg_1m_x100 = Some(142);
+        v06.resource_capabilities.cgroup_v2_cpu_max = Some("SUPPORTED".to_owned());
+        v06.resource_capabilities.cgroup_v2_memory_current = Some("SUPPORTED".to_owned());
+        v06.resource_capabilities.cgroup_v2_memory_high = Some("SUPPORTED".to_owned());
+        v06.resource_capabilities.cgroup_v2_delegation = Some("SUPPORTED".to_owned());
+        assert!(v06.validate().is_ok());
+
+        // Reject invalid environment token.
+        let mut bad_env = v06.clone();
+        bad_env.host.environment = Some("rmn_secret".to_owned());
+        assert_eq!(bad_env.validate(), Err("mesh-host-field-invalid"));
+
+        // 3. Simulated 0.5.0-rc.1 Hub decoder:
+        //    - Lenient 0.5 decoder decodes full 0.6 payload directly.
+        //    - Strict deny_unknown_fields 0.5 decoder decodes `without_v06_extensions()` cleanly.
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        #[allow(dead_code)]
+        struct StrictV05Host {
+            os: String,
+            arch: String,
+            logical_cpu_count: u32,
+            #[serde(default)]
+            windows_build: Option<u32>,
+            #[serde(default)]
+            cpu_utilization_percent: Option<u8>,
+            #[serde(default)]
+            memory_total_mib: Option<u64>,
+            #[serde(default)]
+            memory_available_mib: Option<u64>,
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        #[allow(dead_code)]
+        struct StrictV05Caps {
+            job_object_cpu_rate: String,
+            process_priority: String,
+            eco_qos: String,
+            memory_monitoring: String,
+            requires_elevation: bool,
+        }
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct LenientV05Host {
+            os: String,
+            arch: String,
+            logical_cpu_count: u32,
+        }
+
+        let v06_host_json = serde_json::to_string(&v06.host).unwrap();
+        let lenient_host: LenientV05Host = serde_json::from_str(&v06_host_json).unwrap();
+        assert_eq!(lenient_host.os, "linux");
+
+        let compat = v06.without_v06_extensions();
+        let compat_host_json = serde_json::to_string(&compat.host).unwrap();
+        let compat_caps_json = serde_json::to_string(&compat.resource_capabilities).unwrap();
+        let strict_host: StrictV05Host = serde_json::from_str(&compat_host_json).unwrap();
+        let strict_caps: StrictV05Caps = serde_json::from_str(&compat_caps_json).unwrap();
+        assert_eq!(strict_host.os, "linux");
+        assert!(!strict_caps.requires_elevation);
     }
 }
