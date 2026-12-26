@@ -1819,7 +1819,7 @@ impl fmt::Display for CliError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Usage => formatter.write_str(
-                "usage: status [--json] | doctor [--json] | mode <mode> | zen <on|off> | probe <list|enable|disable> | runner status | runners <list|discover|inspect|enroll|enable|disable|reconcile|forget|status> | mesh <init-identity|register|viewer-setup|manager-setup|enable|disable|remote-control <enable|disable>|delete-credential|health|version|nodes|node|history|command|commands> [--hub-url <url>] [--credential-key <key>] [--json] | version",
+                "usage: status [--json] | doctor [--json] | mode <mode> | zen <on|off> | probe <list|enable|disable> | runner status | runners <list|discover|inspect|enroll|enable|disable|reconcile|forget|status> | budget <status|set|reset> [--json] | workflow audit [path] [--json] | update check [--channel-url <url>] [--json] | mesh <init-identity|register|viewer-setup|manager-setup|enable|disable|remote-control <enable|disable>|coordination <enable|disable|status|dry-run|evaluate|set-policy>|demand-signal|metrics|delete-credential|health|version|nodes|node|history|command|commands> [--hub-url <url>] [--credential-key <key>] [--json] | version",
             ),
             Self::InvalidMode(error) => write!(formatter, "invalid mode: {error}"),
             Self::InvalidProbeId(error) => write!(formatter, "invalid probe ID: {error}"),

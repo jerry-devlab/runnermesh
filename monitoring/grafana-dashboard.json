@@ -25,7 +25,7 @@
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
       "targets": [
         {
-          "expr": "sum(runnermesh_hub_nodes_total{presence=\"online\"})",
+          "expr": "sum(runnermesh_hub_nodes_total{presence=\"online\"}) or vector(0)",
           "legendFormat": "Online"
         }
       ]

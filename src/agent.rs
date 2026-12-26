@@ -4211,10 +4211,13 @@ where
         // Tracks cumulative daily busy CI time & continuous busy stretches; withdraws new
         // `runnermesh-admit` capacity non-destructively when Auto mode is active (never killing
         // Workers and always subordinate to HardSafety > Zen > Manual/ForceCI).
+        let active_resource_statuses = if !self.external_resource_statuses.is_empty() {
+            &self.external_resource_statuses
+        } else {
+            &self.resource_controller.statuses()
+        };
         let is_ci_busy = self.observation.runner_phase == RunnerPhase::Busy
-            || self
-                .resource_controller
-                .statuses()
+            || active_resource_statuses
                 .iter()
                 .any(|s| s.tracked_worker_pid.is_some());
         let budget_status = self.supply_budget_tracker.evaluate(

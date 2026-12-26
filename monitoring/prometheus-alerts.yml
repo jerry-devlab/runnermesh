@@ -12,7 +12,7 @@ groups:
           description: "Prometheus failed to scrape GET /api/v1/metrics from RunnerMesh Hub for > 2 minutes."
 
       - alert: RunnerMeshAllNodesOffline
-        expr: sum(runnermesh_hub_nodes_total{presence="online"}) == 0 and sum(runnermesh_hub_nodes_total) > 0
+        expr: (sum(runnermesh_hub_nodes_total{presence="online"}) or vector(0)) == 0 and sum(runnermesh_hub_nodes_total) > 0
         for: 5m
         labels:
           severity: warning

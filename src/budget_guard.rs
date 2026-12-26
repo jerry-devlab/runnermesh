@@ -225,21 +225,23 @@ impl SupplyBudgetTracker {
             }
         }
 
-        // Expire completed cooldown window.
-        if let Some(until) = self.cooldown_until_ms {
+        // Clear any active cooldown if continuous busy cap is disabled.
+        let max_continuous_ms = max_continuous_secs.saturating_mul(1000);
+        if max_continuous_ms == 0 {
+            self.cooldown_until_ms = None;
+        } else if is_busy {
+            // While a job is still running past the threshold (or while already in cooldown),
+            // keep refreshing cooldown_until_ms so the full cooldown duration elapses strictly
+            // during idle rest after the active job finishes naturally.
+            if self.cooldown_until_ms.is_some() || self.continuous_busy_ms >= max_continuous_ms {
+                self.cooldown_until_ms = Some(now_ms.saturating_add(cooldown_ms));
+            }
+        } else if let Some(until) = self.cooldown_until_ms {
+            // Expire completed cooldown window only after full idle rest.
             if now_ms >= until {
                 self.cooldown_until_ms = None;
                 self.continuous_busy_ms = 0;
             }
-        }
-
-        // Trigger thermal cooldown if continuous busy threshold is reached.
-        let max_continuous_ms = max_continuous_secs.saturating_mul(1000);
-        if max_continuous_ms > 0
-            && self.continuous_busy_ms >= max_continuous_ms
-            && self.cooldown_until_ms.is_none()
-        {
-            self.cooldown_until_ms = Some(now_ms.saturating_add(cooldown_ms));
         }
 
         let daily_used_secs = self.daily_used_ms / 1000;
@@ -388,5 +390,51 @@ mod tests {
         assert_eq!(next_day.state, SupplyBudgetState::WithinBudget);
         assert_eq!(next_day.daily_used_secs, 0);
         assert!(!next_day.protecting);
+    }
+
+    #[test]
+    fn long_running_job_holds_cooldown_until_full_idle_rest_after_completion() {
+        let cfg = SupplyBudgetConfig {
+            enabled: true,
+            daily_ci_minutes_budget: 180,
+            max_continuous_busy_minutes: 1,
+            cooldown_minutes: 1,
+            reset_utc_offset_minutes: 0,
+        };
+        let mut tracker = SupplyBudgetTracker::new();
+        let wall = 1_798_000_000_000u64;
+
+        let _ = tracker.evaluate(&cfg, true, 0, wall);
+        // Hit 1m continuous busy -> cooldown armed.
+        let s1 = tracker.evaluate(&cfg, true, 60_000, wall + 60_000);
+        assert_eq!(s1.state, SupplyBudgetState::ThermalCooldown);
+        // Job stays busy for 2 MORE minutes (> cooldown duration): MUST stay in ThermalCooldown!
+        let s2 = tracker.evaluate(&cfg, true, 120_000, wall + 120_000);
+        assert_eq!(s2.state, SupplyBudgetState::ThermalCooldown);
+        let s3 = tracker.evaluate(&cfg, true, 180_000, wall + 180_000);
+        assert_eq!(s3.state, SupplyBudgetState::ThermalCooldown);
+        assert_eq!(s3.cooldown_remaining_secs, 60);
+
+        // Job finally finishes (idle) at t=210s: still cooling down (30s left).
+        let s4 = tracker.evaluate(&cfg, false, 210_000, wall + 210_000);
+        assert_eq!(s4.state, SupplyBudgetState::ThermalCooldown);
+        assert_eq!(s4.cooldown_remaining_secs, 30);
+
+        // Full 60s idle rest completes at t=240s -> WithinBudget!
+        let s5 = tracker.evaluate(&cfg, false, 240_000, wall + 240_000);
+        assert_eq!(s5.state, SupplyBudgetState::WithinBudget);
+        assert!(!s5.protecting);
+
+        // Re-trigger cooldown then disable continuous limit -> clears active cooldown immediately.
+        let _ = tracker.evaluate(&cfg, true, 300_000, wall + 300_000);
+        let s6 = tracker.evaluate(&cfg, true, 360_000, wall + 360_000);
+        assert_eq!(s6.state, SupplyBudgetState::ThermalCooldown);
+        let disabled_cont = SupplyBudgetConfig {
+            max_continuous_busy_minutes: 0,
+            ..cfg
+        };
+        let s7 = tracker.evaluate(&disabled_cont, false, 370_000, wall + 370_000);
+        assert_eq!(s7.state, SupplyBudgetState::WithinBudget);
+        assert_eq!(s7.cooldown_remaining_secs, 0);
     }
 }

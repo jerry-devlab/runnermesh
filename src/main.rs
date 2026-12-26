@@ -19,6 +19,10 @@ fn main() {
 
     match execute_cli(&arguments, &transport, env!("CARGO_PKG_VERSION")) {
         Ok(output) => println!("{output}"),
+        Err(runnermesh::CliError::WorkflowAuditFailed(report)) => {
+            println!("{report}");
+            process::exit(2);
+        }
         Err(error) => {
             eprintln!("runnermesh: {error}");
             process::exit(2);

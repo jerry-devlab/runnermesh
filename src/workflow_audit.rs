@@ -13,7 +13,8 @@
 //! - `RM-WF-005` (LOW): Push/PR workflow missing `paths:` / `paths-ignore:` filtering for docs-only edits.
 
 use std::{
-    fs,
+    fs::{self, File},
+    io::Read,
     path::{Path, PathBuf},
 };
 
@@ -71,17 +72,24 @@ pub struct WorkflowAuditReport {
 }
 
 /// Audits either a single workflow YAML file or a directory of `.yml`/`.yaml` files.
+/// Refuses symlinks and reads strictly bounded bytes (`<= 512 KiB`) per file.
 pub fn audit_workflow_path(target: &Path) -> Result<WorkflowAuditReport, String> {
-    if !target.exists() {
+    let target_meta = fs::symlink_metadata(target).map_err(|e| {
+        format!(
+            "workflow path cannot be inspected {}: {e}",
+            target.display()
+        )
+    })?;
+    if target_meta.file_type().is_symlink() {
         return Err(format!(
-            "workflow path does not exist: {}",
+            "refusing to follow symlink workflow path: {}",
             target.display()
         ));
     }
     let mut files: Vec<PathBuf> = Vec::new();
-    if target.is_file() {
+    if target_meta.file_type().is_file() {
         files.push(target.to_path_buf());
-    } else if target.is_dir() {
+    } else if target_meta.file_type().is_dir() {
         let entries = fs::read_dir(target).map_err(|e| {
             format!(
                 "failed to read workflow directory {}: {e}",
@@ -91,12 +99,21 @@ pub fn audit_workflow_path(target: &Path) -> Result<WorkflowAuditReport, String>
         for entry in entries {
             let entry = entry.map_err(|e| format!("failed to iterate workflow directory: {e}"))?;
             let path = entry.path();
-            if path.is_file() {
-                let ext = path
-                    .extension()
-                    .and_then(|s| s.to_str())
-                    .map(str::to_ascii_lowercase);
-                if matches!(ext.as_deref(), Some("yml" | "yaml")) {
+            let ft = entry
+                .file_type()
+                .map_err(|e| format!("failed to inspect entry {}: {e}", path.display()))?;
+            let ext = path
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(str::to_ascii_lowercase);
+            if matches!(ext.as_deref(), Some("yml" | "yaml")) {
+                if ft.is_symlink() {
+                    return Err(format!(
+                        "refusing to follow symlink workflow file: {}",
+                        path.display()
+                    ));
+                }
+                if ft.is_file() {
                     files.push(path);
                 }
             }
@@ -111,16 +128,34 @@ pub fn audit_workflow_path(target: &Path) -> Result<WorkflowAuditReport, String>
 
     let mut findings = Vec::new();
     for file in &files {
-        let meta = fs::metadata(file)
+        let meta = fs::symlink_metadata(file)
             .map_err(|e| format!("failed to stat workflow {}: {e}", file.display()))?;
-        if meta.len() as usize > MAX_WORKFLOW_FILE_BYTES {
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(format!(
+                "refusing non-regular or symlink workflow file: {}",
+                file.display()
+            ));
+        }
+        if meta.len() > MAX_WORKFLOW_FILE_BYTES as u64 {
             return Err(format!(
                 "workflow file exceeds 512 KiB safety bound: {}",
                 file.display()
             ));
         }
-        let content = fs::read_to_string(file)
+        let f = File::open(file)
+            .map_err(|e| format!("failed to open workflow {}: {e}", file.display()))?;
+        let mut buf = Vec::new();
+        f.take((MAX_WORKFLOW_FILE_BYTES + 1) as u64)
+            .read_to_end(&mut buf)
             .map_err(|e| format!("failed to read workflow {}: {e}", file.display()))?;
+        if buf.len() > MAX_WORKFLOW_FILE_BYTES {
+            return Err(format!(
+                "workflow file exceeds 512 KiB safety bound: {}",
+                file.display()
+            ));
+        }
+        let content = String::from_utf8(buf)
+            .map_err(|_| format!("workflow file is not valid UTF-8: {}", file.display()))?;
         let display_name = file
             .file_name()
             .and_then(|s| s.to_str())
@@ -184,19 +219,46 @@ impl ParsedJob {
 
     fn has_explicit_pr_trust_gate(&self) -> bool {
         let joined = self.if_lines.join(" ").to_ascii_lowercase();
-        if joined.trim().is_empty() {
+        let trimmed = joined.trim();
+        if trimmed.is_empty() {
             return false;
         }
-        // Recognizes standard GitHub Actions trust gates protecting self-hosted runners from
-        // arbitrary external fork PR execution.
-        joined.contains("head.repo.full_name == github.repository")
-            || joined.contains("head.repo.full_name == '")
-            || joined.contains("head.repo.fork == false")
-            || joined.contains("!github.event.pull_request.head.repo.fork")
-            || joined.contains("labels.*.name")
-            || joined.contains("github.event_name == 'push'")
-            || joined.contains("github.event_name != 'pull_request'")
-            || joined.contains("github.actor ==")
+        // Every `||` disjunction branch must either exclude `pull_request` (e.g. `event_name == 'push'`)
+        // or explicitly enforce a trust predicate (same-repo, non-fork, explicit approval label, or actor).
+        let branches: Vec<&str> = trimmed
+            .split("||")
+            .map(str::trim)
+            .filter(|b| !b.is_empty())
+            .collect();
+        if branches.is_empty() {
+            return false;
+        }
+        branches.iter().all(|branch| {
+            let excludes_pr = branch.contains("github.event_name == 'push'")
+                || branch.contains("github.event_name == \"push\"")
+                || branch.contains("github.event_name == 'workflow_dispatch'")
+                || branch.contains("github.event_name == 'schedule'")
+                || branch.contains("github.event_name != 'pull_request'")
+                || branch.contains("github.event_name != \"pull_request\"");
+            let trusts_pr = branch.contains("head.repo.full_name == github.repository")
+                || branch.contains("head.repo.full_name == '")
+                || branch.contains("head.repo.full_name == \"")
+                || branch.contains("head.repo.fork == false")
+                || branch.contains("!github.event.pull_request.head.repo.fork")
+                || branch.contains("labels.*.name")
+                || branch.contains("github.actor ==");
+            excludes_pr || trusts_pr
+        })
+    }
+}
+
+fn strip_top_level_key<'a>(trimmed: &'a str, key: &str) -> Option<&'a str> {
+    let (lhs, rhs) = trimmed.split_once(':')?;
+    let unquoted = lhs.trim().trim_matches('"').trim_matches('\'');
+    if unquoted.eq_ignore_ascii_case(key) {
+        Some(rhs)
+    } else {
+        None
     }
 }
 
@@ -221,6 +283,7 @@ pub fn audit_workflow_yaml_str(
     let mut jobs: Vec<ParsedJob> = Vec::new();
     let mut collecting_runs_on_indent: Option<usize> = None;
     let mut collecting_if_indent: Option<usize> = None;
+    let mut in_steps_indent: Option<usize> = None;
 
     for (idx, raw_line) in content.lines().enumerate() {
         let line_no = idx + 1;
@@ -238,11 +301,12 @@ pub fn audit_workflow_yaml_str(
             }
             collecting_runs_on_indent = None;
             collecting_if_indent = None;
+            in_steps_indent = None;
             in_on = false;
             in_concurrency = false;
             in_jobs = false;
 
-            if let Some(rest) = trimmed.strip_prefix("on:") {
+            if let Some(rest) = strip_top_level_key(trimmed, "on") {
                 in_on = true;
                 let lower = rest.to_ascii_lowercase();
                 if lower.contains("pull_request_target") {
@@ -255,9 +319,13 @@ pub fn audit_workflow_yaml_str(
                 if contains_trigger_token(&lower, "push") {
                     has_push = true;
                 }
-            } else if trimmed.starts_with("concurrency:") {
+            } else if let Some(rest) = strip_top_level_key(trimmed, "concurrency") {
                 in_concurrency = true;
-            } else if trimmed.starts_with("jobs:") {
+                let lower = rest.to_ascii_lowercase();
+                if lower.contains("cancel-in-progress") && lower.contains("true") {
+                    has_concurrency_cancel = true;
+                }
+            } else if strip_top_level_key(trimmed, "jobs").is_some() {
                 in_jobs = true;
                 jobs_child_indent = None;
             }
@@ -305,6 +373,7 @@ pub fn audit_workflow_yaml_str(
                 }
                 collecting_runs_on_indent = None;
                 collecting_if_indent = None;
+                in_steps_indent = None;
                 current_job = Some(ParsedJob {
                     name: trimmed.trim_end_matches(':').trim().to_owned(),
                     start_line: line_no,
@@ -314,9 +383,26 @@ pub fn audit_workflow_yaml_str(
             }
 
             if let Some(ref mut job) = current_job {
+                let lower = trimmed.to_ascii_lowercase();
+                if lower.contains("github.event.pull_request.head") || lower.contains("refs/pull/")
+                {
+                    job.checks_out_pr_head = true;
+                }
+
+                // Exit `steps:` block only when indentation returns to or above `steps:` with a non-sequence key.
+                if let Some(steps_indent) = in_steps_indent {
+                    if indent > steps_indent || (indent == steps_indent && trimmed.starts_with('-'))
+                    {
+                        continue;
+                    } else {
+                        in_steps_indent = None;
+                    }
+                }
+
                 if let Some(ro_indent) = collecting_runs_on_indent {
-                    if indent > ro_indent {
+                    if indent > ro_indent || (indent == ro_indent && trimmed.starts_with('-')) {
                         job.runs_on_lines.push(trimmed.to_owned());
+                        continue;
                     } else {
                         collecting_runs_on_indent = None;
                     }
@@ -324,12 +410,13 @@ pub fn audit_workflow_yaml_str(
                 if let Some(if_indent) = collecting_if_indent {
                     if indent > if_indent {
                         job.if_lines.push(trimmed.to_owned());
+                        continue;
                     } else {
                         collecting_if_indent = None;
                     }
                 }
 
-                // Direct job-level properties sit immediately inside the job block.
+                // Direct job-level properties sit immediately inside the job block (outside `steps:`).
                 if indent <= job_indent + 4 {
                     if let Some(rest) = trimmed.strip_prefix("runs-on:") {
                         let rest_t = rest.trim();
@@ -345,13 +432,9 @@ pub fn audit_workflow_yaml_str(
                         collecting_if_indent = Some(indent);
                     } else if trimmed.starts_with("timeout-minutes:") {
                         job.has_timeout = true;
+                    } else if trimmed.starts_with("steps:") {
+                        in_steps_indent = Some(indent);
                     }
-                }
-
-                let lower = trimmed.to_ascii_lowercase();
-                if lower.contains("github.event.pull_request.head") || lower.contains("refs/pull/")
-                {
-                    job.checks_out_pr_head = true;
                 }
             }
         }
@@ -581,6 +664,60 @@ jobs:
         assert!(
             findings.is_empty(),
             "expected zero findings for safe dual-track workflow, got: {findings:?}"
+        );
+    }
+
+    #[test]
+    fn catches_zero_indented_runs_on_quoted_on_step_bleed_and_unguarded_disjunction() {
+        let tricky_yaml = r#"
+name: Tricky YAML
+"on":
+  pull_request:
+    paths-ignore: ['**.md']
+concurrency: { group: ci-tricky, cancel-in-progress: true }
+jobs:
+  build:
+    runs-on:
+    - self-hosted
+    - runnermesh-admit
+    steps:
+    - name: Misleading step
+      if: github.event_name == 'push'
+      timeout-minutes: 10
+      run: echo hi
+"#;
+        let mut findings = Vec::new();
+        audit_workflow_yaml_str("tricky.yml", tricky_yaml, &mut findings);
+        assert!(
+            findings.iter().any(|f| f.rule_id == "RM-WF-002"),
+            "must catch zero-indented runs-on and ignore step-level if: {findings:?}"
+        );
+        assert!(
+            findings.iter().any(|f| f.rule_id == "RM-WF-004"),
+            "must ignore step-level timeout-minutes: {findings:?}"
+        );
+        assert!(
+            !findings.iter().any(|f| f.rule_id == "RM-WF-003"),
+            "must accept inline concurrency cancel-in-progress: true: {findings:?}"
+        );
+
+        let unguarded_or = r#"
+name: Bad Disjunction
+on: [push, pull_request]
+concurrency: { group: x, cancel-in-progress: true }
+jobs:
+  build:
+    if: github.event_name == 'push' || github.event_name == 'pull_request'
+    runs-on: self-hosted
+    timeout-minutes: 15
+    steps:
+      - run: echo hi
+"#;
+        let mut findings2 = Vec::new();
+        audit_workflow_yaml_str("bad-or.yml", unguarded_or, &mut findings2);
+        assert!(
+            findings2.iter().any(|f| f.rule_id == "RM-WF-002"),
+            "must reject unguarded `|| pull_request` disjunction: {findings2:?}"
         );
     }
 }

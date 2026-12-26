@@ -192,6 +192,8 @@ const reasonLabels: Record<UiLocale, Record<string, string>> = {
     'admission-transport-failed': '远端 GitHub API 通信失败，未伪造成功状态',
     'admission-response-superseded': '较早的准入请求已被更新版本取代',
     'admission-readback-mismatch': '远端回读结果与目标意图不一致，已标记待重验',
+    'supply-daily-budget-exhausted': '今日 CI 算力配额已用尽，已优雅撤回新准入（次日自动恢复）',
+    'supply-continuous-busy-cooldown': '已达到连续满载时长上限，正在散热冷却期（暂不接新单）',
   },
   en: {
     'auto-policy-debounce-out-of-range': 'Protect debounce must be between 0 and 60 seconds',
@@ -244,6 +246,8 @@ const reasonLabels: Record<UiLocale, Record<string, string>> = {
     'admission-transport-failed': 'GitHub API transport error; status kept honest',
     'admission-response-superseded': 'Older admission revision superseded by newer intent',
     'admission-readback-mismatch': 'Remote selector readback did not match target intent',
+    'supply-daily-budget-exhausted': 'Daily CI supply budget exhausted; new admission withdrawn until next local day',
+    'supply-continuous-busy-cooldown': 'Continuous busy limit reached; holding new admission during thermal cooldown',
   },
 }
 

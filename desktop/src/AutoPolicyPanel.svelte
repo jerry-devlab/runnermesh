@@ -104,16 +104,20 @@
 
   async function applySupplyBudget() {
     budgetError = ''
-    if (budgetDraft.daily_ci_minutes_budget < 0 || budgetDraft.daily_ci_minutes_budget > 1440) {
-      budgetError = isEn ? 'Daily CI budget must be 0–1440 minutes.' : '每日 CI 配额需在 0–1440 分钟之间。'
+    if (!Number.isInteger(budgetDraft.daily_ci_minutes_budget) || budgetDraft.daily_ci_minutes_budget < 0 || budgetDraft.daily_ci_minutes_budget > 1440) {
+      budgetError = isEn ? 'Daily CI budget must be an integer 0–1440 minutes.' : '每日 CI 配额需为 0–1440 之间的整数分钟。'
       return
     }
-    if (budgetDraft.max_continuous_busy_minutes < 0 || budgetDraft.max_continuous_busy_minutes > 720) {
-      budgetError = isEn ? 'Max continuous busy must be 0–720 minutes.' : '最大连续满载时长需在 0–720 分钟之间。'
+    if (!Number.isInteger(budgetDraft.max_continuous_busy_minutes) || budgetDraft.max_continuous_busy_minutes < 0 || budgetDraft.max_continuous_busy_minutes > 720) {
+      budgetError = isEn ? 'Max continuous busy must be an integer 0–720 minutes.' : '最大连续满载时长需为 0–720 之间的整数分钟。'
       return
     }
-    if (budgetDraft.cooldown_minutes < 1 || budgetDraft.cooldown_minutes > 240) {
-      budgetError = isEn ? 'Cooldown duration must be 1–240 minutes.' : '散热冷却时长需在 1–240 分钟之间。'
+    if (!Number.isInteger(budgetDraft.cooldown_minutes) || budgetDraft.cooldown_minutes < 1 || budgetDraft.cooldown_minutes > 240) {
+      budgetError = isEn ? 'Cooldown duration must be an integer 1–240 minutes.' : '散热冷却时长需为 1–240 之间的整数分钟。'
+      return
+    }
+    if (!Number.isInteger(budgetDraft.reset_utc_offset_minutes) || budgetDraft.reset_utc_offset_minutes < -720 || budgetDraft.reset_utc_offset_minutes > 840) {
+      budgetError = isEn ? 'UTC offset must be an integer between -720 and +840 minutes.' : '每日重置时区偏移需为 -720 至 +840 分钟整数。'
       return
     }
     const accepted = await onRun(
@@ -808,6 +812,7 @@
     <label class="check">
       <input
         type="checkbox"
+        disabled={!connected || busy}
         bind:checked={budgetDraft.enabled}
         onchange={() => { budgetDirty = true }}
       />
@@ -820,6 +825,8 @@
           type="number"
           min="0"
           max="1440"
+          step="1"
+          disabled={!connected || busy}
           bind:value={budgetDraft.daily_ci_minutes_budget}
           oninput={() => { budgetDirty = true }}
         />
@@ -830,6 +837,8 @@
           type="number"
           min="0"
           max="720"
+          step="1"
+          disabled={!connected || busy}
           bind:value={budgetDraft.max_continuous_busy_minutes}
           oninput={() => { budgetDirty = true }}
         />
@@ -840,7 +849,21 @@
           type="number"
           min="1"
           max="240"
+          step="1"
+          disabled={!connected || busy}
           bind:value={budgetDraft.cooldown_minutes}
+          oninput={() => { budgetDirty = true }}
+        />
+      </label>
+      <label>
+        {isEn ? 'Daily reset UTC offset (min, e.g. 480 for UTC+8)' : '每日重置时区偏移（分钟，如 UTC+8 填 480）'}
+        <input
+          type="number"
+          min="-720"
+          max="840"
+          step="1"
+          disabled={!connected || busy}
+          bind:value={budgetDraft.reset_utc_offset_minutes}
           oninput={() => { budgetDirty = true }}
         />
       </label>
