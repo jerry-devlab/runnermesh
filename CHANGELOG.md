@@ -4,7 +4,16 @@ All notable milestones of RunnerMesh are documented here. Qualification states e
 
 ---
 
-## `1.0.0-rc.1` — v1.0 GA Readiness & Contract Freeze (`SOURCE_CI_PASS`, pending Owner live gate & `v1.0.0` Tag)
+## `v1.0.0` — General Availability (Windows Workstation + Managed Linux Hub Live-Qualified)
+
+Promotes the verified `1.0.0-rc.1` baseline (`99286e82181eb0139133747bad7587e5146b7a6d`, PR #96, main CI `51663366119`) to official stable release `v1.0.0` (`channel=stable`) following Owner-authorized live qualification:
+
+- **Live Managed Linux Hub Qualification (`PASS`)**: Upgraded live managed Linux x64 Headless Hub (`0.5.0-rc.1 → 1.0.0-rc.1`) with verified online SQLite backup, lossless `v3 -> v4` migration (`integrity_check=ok`, zero history/credential loss), live HTTPS `/api/v1/health`, `/api/v1/version`, `/api/v1/coordination/status`, strict `401` on unauthenticated `GET /api/v1/metrics`, and authenticated redacted Prometheus scrape (`200`, zero PII/secrets).
+- **Live Windows Workstation Qualification (`PASS`)**: Upgraded live Windows x64 workstation (`0.5.0-rc.1 → 1.0.0-rc.1`) via standard-user `Install.cmd` with `SHA256SUMS` + WebView2 verification, preserved `0.5.0-rc.1` rollback slot, live actionable `doctor` remediation hints, live zero-secret atomic `host-activity-hint.json` emission, live HTTPS Mesh telemetry roundtrip with upgraded Hub, and zero disruption to existing Runner Listener/Workers.
+- **Explicit Scope Boundary (Deferred)**: Live Cloud Linux Node (`linux-server`) and Windows ↔ WSL2 (`linux-wsl2`) field deployments remain `SOURCE_CI_PASS` / `LIVE_UNPROVEN` (intentionally deferred by Owner until a subsequent Linux rollout window).
+- **Full 5-Target Stable Hosted Distribution Matrix**: Windows x64 Desktop paired bundle, Linux x64 & ARM64 Headless Hub, and Linux x64 & ARM64 Headless Node bundles built and provenance-verified (`channel=stable`) from exact `main`.
+
+## `1.0.0-rc.1` — v1.0 GA Readiness & Contract Freeze (`SOURCE_CI_PASS`, promoted to `v1.0.0`)
 
 - **Public v1.0 LTS Contract Freeze (`docs/v1.0-contracts.md`)**: Froze CLI subcommands/flags/exit codes, Local IPC (`IPC_PROTOCOL_VERSION = 2`, legacy read-only `1`), Mesh Protocol v1 (`MESH_PROTOCOL_SCHEMA_VERSION = 1`), persistent config migration (`0.2.0-rc.7` → `1.0`), and Hub SQLite migration (`v1 → v4`).
 - **Golden Compatibility & Migration Test Suites**: Added `tests/v10_contract_freeze.rs` and `hub/tests/v10_migration_matrix.rs` verifying lossless migration across all historical config and SQLite schema versions plus verified online backup/restore roundtrips.

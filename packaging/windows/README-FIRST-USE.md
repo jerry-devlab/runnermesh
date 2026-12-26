@@ -1,13 +1,13 @@
-# RunnerMesh Desktop `1.0.0-rc.1` (Windows x64 Preview) — First Use Guide / 首次使用指南
+# RunnerMesh Desktop `1.0.0` (Windows x64 Preview) — First Use Guide / 首次使用指南
 
 ## English
 
 ### Included files
 
-- `runnermesh-1.0.0-rc.1-windows-x64.zip` — Verified paired runtime archive (`runnermesh.exe`, `runnermesh-agent.exe`, `runnermesh-agent.manifest`, `runnermesh-desktop.exe`, `PACKAGE-MANIFEST.json`, `SHA256SUMS`).
+- `runnermesh-1.0.0-windows-x64.zip` — Verified paired runtime archive (`runnermesh.exe`, `runnermesh-agent.exe`, `runnermesh-agent.manifest`, `runnermesh-desktop.exe`, `PACKAGE-MANIFEST.json`, `SHA256SUMS`).
 - `runnermesh-package.exe` — Same-build immutable operator helper (performs verified install, safe activation/rollback, desktop-tray ownership, current-user startup, and owned uninstall).
-- `SHA256SUMS` — Exact SHA-256 digests for `runnermesh-package.exe` and `runnermesh-1.0.0-rc.1-windows-x64.zip`.
-- `runnermesh-1.0.0-rc.1-windows-x64.provenance.json` — Release identity (`version`, exact 40-character `commit`, `channel`, `target`) and archive/helper hashes.
+- `SHA256SUMS` — Exact SHA-256 digests for `runnermesh-package.exe` and `runnermesh-1.0.0-windows-x64.zip`.
+- `runnermesh-1.0.0-windows-x64.provenance.json` — Release identity (`version`, exact 40-character `commit`, `channel`, `target`) and archive/helper hashes.
 - `Install.cmd` — Thin standard-user install/upgrade wrapper.
 - `Uninstall.cmd` — Thin standard-user graceful drain and uninstall wrapper.
 - `Launch-Desktop.cmd` — Thin launcher for the installed stable `%LOCALAPPDATA%\RunnerMesh\bin\runnermesh-desktop.exe`.
@@ -20,7 +20,7 @@
 
 ### Unsigned preview & SmartScreen notice
 
-The preview binaries in `1.0.0-rc.1` are **not code-signed**. Windows Defender SmartScreen may display an unrecognized-publisher warning before execution. Always verify `SHA256SUMS` and `runnermesh-1.0.0-rc.1-windows-x64.provenance.json` against the official GitHub Release before running any binary.
+The preview binaries in `1.0.0` are **not code-signed**. Windows Defender SmartScreen may display an unrecognized-publisher warning before execution. Always verify `SHA256SUMS` and `runnermesh-1.0.0-windows-x64.provenance.json` against the official GitHub Release before running any binary.
 
 ### Install or upgrade from `v0.2.0-rc.2`
 
@@ -28,7 +28,7 @@ The preview binaries in `1.0.0-rc.1` are **not code-signed**. Windows Defender S
 2. Run `Install.cmd` as a standard user (no elevation).
    - Default install root: `%LOCALAPPDATA%\RunnerMesh` (or pass an explicit absolute path: `Install.cmd "<install-root>"`).
    - Pass `--no-autostart` to skip current-user Startup registration.
-   - `Install.cmd` verifies `SHA256SUMS`, checks WebView2 Runtime availability, installs `1.0.0-rc.1` into `versions\1.0.0-rc.1`, safely activates it (deferring automatically if an active Runner job is running — never force-killing Workers), enables owned `state\agent\desktop-tray.enabled`, and configures current-user Startup for stable `bin\runnermesh-agent.exe` and `bin\runnermesh-desktop.exe --start-in-tray`.
+   - `Install.cmd` verifies `SHA256SUMS`, checks WebView2 Runtime availability, installs `1.0.0` into `versions\1.0.0`, safely activates it (deferring automatically if an active Runner job is running — never force-killing Workers), enables owned `state\agent\desktop-tray.enabled`, and configures current-user Startup for stable `bin\runnermesh-agent.exe` and `bin\runnermesh-desktop.exe --start-in-tray`.
    - When upgrading from `v0.2.0-rc.2`, your previous `versions\0.2.0-rc.2` slot, config, registry, and cache are preserved.
 3. Start the installed Agent (`"%LOCALAPPDATA%\RunnerMesh\bin\runnermesh-agent.exe"`) and run `Launch-Desktop.cmd`.
 
@@ -61,8 +61,8 @@ Close RunnerMesh Desktop from its tray menu, then run `Uninstall.cmd` (or `Unins
 
 ### Known preview scope & qualification status
 
-- **Implemented & CI / isolated-verified (`1.0.0-rc.1`)**: Full v1.0 workstation + cloud CI Mesh feature set including paired Agent + Desktop + CLI, single-tray ownership, Windows native resource control (Job Object CPU hard cap, priority, EcoQoS, memory monitoring without OOM kills), Enhanced Auto + P1 attribution-aware pressure + read-only GPU telemetry + Quiet Hours, Windows ↔ WSL2 offline read-only `host-activity-hint.json` bridge, opt-in Headless Mesh observation / bounded remote management / dynamic capacity coordination / demand elasticity / authenticated redacted `/metrics`, opt-in read-only release-channel update checker, actionable `doctor` remediation hints, and frozen v1 LTS contracts & migration matrices (see `docs/v1.0-contracts.md`, `docs/v1.0-operator-guide.md`, and `docs/v1.0-benchmarks.md`).
-- **Not yet live-verified (`1.0.0-rc.1`)**: Live workstation activation of `1.0.0-rc.1`, live `1.0.0-rc.1` Linux Hub/Node (x64/ARM64) upgrades, live Windows ↔ WSL2 bridge, and live heterogeneous multi-device coordination remain **UNPROVEN** pending Owner Gate authorization.
+- **Implemented & CI / isolated-verified (`1.0.0`)**: Full v1.0 workstation + cloud CI Mesh feature set including paired Agent + Desktop + CLI, single-tray ownership, Windows native resource control (Job Object CPU hard cap, priority, EcoQoS, memory monitoring without OOM kills), Enhanced Auto + P1 attribution-aware pressure + read-only GPU telemetry + Quiet Hours, Windows ↔ WSL2 offline read-only `host-activity-hint.json` bridge, opt-in Headless Mesh observation / bounded remote management / dynamic capacity coordination / demand elasticity / authenticated redacted `/metrics`, opt-in read-only release-channel update checker, actionable `doctor` remediation hints, and frozen v1 LTS contracts & migration matrices (see `docs/v1.0-contracts.md`, `docs/v1.0-operator-guide.md`, and `docs/v1.0-benchmarks.md`).
+- **Not yet live-verified (`1.0.0`)**: Live workstation activation of `1.0.0`, live `1.0.0` Linux Hub/Node (x64/ARM64) upgrades, live Windows ↔ WSL2 bridge, and live heterogeneous multi-device coordination remain **UNPROVEN** pending Owner Gate authorization.
 - **Deferred beyond `v1.0`**: Cross-controller Runner handoff (D1), Headscale/Tailscale overlay automation, untrusted public-fork ephemeral VM/container execution, macOS Node, MSI/NSIS/MSIX code-signed installers, offline WebView2 bundling, Web Console, and non-GitHub CI backends.
 
 ---
@@ -78,10 +78,10 @@ Close RunnerMesh Desktop from its tray menu, then run `Uninstall.cmd` (or `Unins
 
 ### 包含文件
 
-- `runnermesh-1.0.0-rc.1-windows-x64.zip` — 已校验的配对运行时压缩包（包含 `runnermesh.exe`、`runnermesh-agent.exe`、`runnermesh-agent.manifest`、`runnermesh-desktop.exe`、`PACKAGE-MANIFEST.json`、`SHA256SUMS`）。
+- `runnermesh-1.0.0-windows-x64.zip` — 已校验的配对运行时压缩包（包含 `runnermesh.exe`、`runnermesh-agent.exe`、`runnermesh-agent.manifest`、`runnermesh-desktop.exe`、`PACKAGE-MANIFEST.json`、`SHA256SUMS`）。
 - `runnermesh-package.exe` — 同一次构建生成的不可变操作辅助工具（负责校验安装、安全激活/回滚、托盘标记管理、当前用户开机启动与受控卸载）。
-- `SHA256SUMS` — `runnermesh-package.exe` 与 `runnermesh-1.0.0-rc.1-windows-x64.zip` 的精确 SHA-256 校验值。
-- `runnermesh-1.0.0-rc.1-windows-x64.provenance.json` — 构建来源元数据（版本、40 位完整提交哈希、通道、目标平台与校验值）。
+- `SHA256SUMS` — `runnermesh-package.exe` 与 `runnermesh-1.0.0-windows-x64.zip` 的精确 SHA-256 校验值。
+- `runnermesh-1.0.0-windows-x64.provenance.json` — 构建来源元数据（版本、40 位完整提交哈希、通道、目标平台与校验值）。
 - `Install.cmd` — 标准用户安装/升级薄脚本。
 - `Uninstall.cmd` — 标准用户平滑排空并卸载的薄脚本。
 - `Launch-Desktop.cmd` — 启动已安装的稳定入口 `%LOCALAPPDATA%\RunnerMesh\bin\runnermesh-desktop.exe`。
@@ -94,7 +94,7 @@ Close RunnerMesh Desktop from its tray menu, then run `Uninstall.cmd` (or `Unins
 
 ### 未签名预览版与 SmartScreen 说明
 
-`1.0.0-rc.1` 预览版二进制文件**尚未进行代码签名**，Windows Defender SmartScreen 可能会弹出未知发布者提示。请务必在运行前对照官方 GitHub Release 核对 `SHA256SUMS` 与 `runnermesh-1.0.0-rc.1-windows-x64.provenance.json`。
+`1.0.0` 预览版二进制文件**尚未进行代码签名**，Windows Defender SmartScreen 可能会弹出未知发布者提示。请务必在运行前对照官方 GitHub Release 核对 `SHA256SUMS` 与 `runnermesh-1.0.0-windows-x64.provenance.json`。
 
 ### 安装或从 `v0.2.0-rc.2` 升级
 
@@ -102,7 +102,7 @@ Close RunnerMesh Desktop from its tray menu, then run `Uninstall.cmd` (or `Unins
 2. 以普通用户身份运行 `Install.cmd`（无需管理员权限）：
    - 默认安装目录为 `%LOCALAPPDATA%\RunnerMesh`（也可传入绝对路径：`Install.cmd "<install-root>"`）。
    - 如需跳过开机自启，可附带 `--no-autostart`。
-   - 脚本会先校验 `SHA256SUMS` 并检测 WebView2 Runtime，随后委托 `runnermesh-package.exe` 安装 `versions\1.0.0-rc.1`、安全激活（若存在运行中的 Runner 任务会自动延期，绝不强杀 Worker）、写入 `state\agent\desktop-tray.enabled`，并配置当前用户开机启动稳定入口 `bin\runnermesh-agent.exe` 与 `bin\runnermesh-desktop.exe --start-in-tray`。
+   - 脚本会先校验 `SHA256SUMS` 并检测 WebView2 Runtime，随后委托 `runnermesh-package.exe` 安装 `versions\1.0.0`、安全激活（若存在运行中的 Runner 任务会自动延期，绝不强杀 Worker）、写入 `state\agent\desktop-tray.enabled`，并配置当前用户开机启动稳定入口 `bin\runnermesh-agent.exe` 与 `bin\runnermesh-desktop.exe --start-in-tray`。
    - 从 `v0.2.0-rc.2` 升级时，原有的 `versions\0.2.0-rc.2` 槽位、配置、注册表和缓存都会完整保留。
 3. 启动已安装的 Agent（`"%LOCALAPPDATA%\RunnerMesh\bin\runnermesh-agent.exe"`），并运行 `Launch-Desktop.cmd`。
 
@@ -135,8 +135,8 @@ Close RunnerMesh Desktop from its tray menu, then run `Uninstall.cmd` (or `Unins
 
 ### 预览版范围边界与验证状态
 
-- **已实现并经 CI / 隔离实测验证（`1.0.0-rc.1`）**：完整 v1.0 工作站 + 云端 CI 网格能力，包括配对 Agent + Desktop + CLI、单托盘接管、Windows 原生资源控制（Job Object CPU 硬限额、优先级、EcoQoS、内存工作集监测且禁用硬内存 OOM 强杀）、Enhanced Auto 与 P1 归因感知压力 / 只读 GPU 观测 / 静默时段、Windows ↔ WSL2 离线只读 `host-activity-hint.json` 桥接、可选纯服务端 Mesh 观测 / 有界远程管理 / 动态容量协同 / 需求弹性 / 受认证脱敏 `/metrics`、只读更新检查与引导升级、可行动 `doctor` 修复建议以及冻结 v1 LTS 契约与迁移矩阵（详见 `docs/v1.0-contracts.md`、`docs/v1.0-operator-guide.md` 与 `docs/v1.0-benchmarks.md`）。
-- **尚未完成实机闭环（`1.0.0-rc.1`）**：`1.0.0-rc.1` 真实工作站激活、Linux Hub/Node（x64/ARM64）实机升级、WSL2 实机桥接与异构多设备协同仍为 **UNPROVEN**，需待 Owner 门禁授权。
+- **已实现并经 CI / 隔离实测验证（`1.0.0`）**：完整 v1.0 工作站 + 云端 CI 网格能力，包括配对 Agent + Desktop + CLI、单托盘接管、Windows 原生资源控制（Job Object CPU 硬限额、优先级、EcoQoS、内存工作集监测且禁用硬内存 OOM 强杀）、Enhanced Auto 与 P1 归因感知压力 / 只读 GPU 观测 / 静默时段、Windows ↔ WSL2 离线只读 `host-activity-hint.json` 桥接、可选纯服务端 Mesh 观测 / 有界远程管理 / 动态容量协同 / 需求弹性 / 受认证脱敏 `/metrics`、只读更新检查与引导升级、可行动 `doctor` 修复建议以及冻结 v1 LTS 契约与迁移矩阵（详见 `docs/v1.0-contracts.md`、`docs/v1.0-operator-guide.md` 与 `docs/v1.0-benchmarks.md`）。
+- **尚未完成实机闭环（`1.0.0`）**：`1.0.0` 真实工作站激活、Linux Hub/Node（x64/ARM64）实机升级、WSL2 实机桥接与异构多设备协同仍为 **UNPROVEN**，需待 Owner 门禁授权。
 - **延后至 `v1.0` 之后**：跨控制器 Runner 交接（D1）、Headscale/Tailscale 覆盖网自动化、不可信公开 Fork 临时 VM/容器沙箱、macOS 节点、MSI/NSIS/MSIX 代码签名安装包、离线 WebView2 捆绑、Web 控制台与非 GitHub CI 后端。
 
 ### 受管准入（预览）
