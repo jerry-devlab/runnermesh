@@ -135,6 +135,9 @@ pub struct AgentConfig {
     /// Opt-in read-only release-channel update checker configuration (default disabled).
     #[serde(default)]
     pub update_channel: crate::UpdateCheckConfig,
+    /// Opt-in local Supply Budget & Thermal Cooldown guard configuration (default disabled).
+    #[serde(default)]
+    pub supply_budget: crate::SupplyBudgetConfig,
 }
 
 impl Default for AgentConfig {
@@ -155,6 +158,7 @@ impl Default for AgentConfig {
             server_guard: crate::ServerGuardConfig::default(),
             wsl_host_bridge: crate::WslHostBridgeConfig::default(),
             update_channel: crate::UpdateCheckConfig::default(),
+            supply_budget: crate::SupplyBudgetConfig::default(),
         }
     }
 }
@@ -2268,6 +2272,7 @@ pub struct AgentCore<O, R, S> {
     host_hint_output_path: Option<std::path::PathBuf>,
     last_host_hint_written: Option<(crate::HostActivityHint, std::time::Instant)>,
     last_wsl_bridge_eval: crate::WslHostBridgeEvaluation,
+    supply_budget_tracker: crate::SupplyBudgetTracker,
 }
 
 impl<O, R, S> AgentCore<O, R, S>
@@ -2370,6 +2375,7 @@ where
             host_hint_output_path: None,
             last_host_hint_written: None,
             last_wsl_bridge_eval: crate::WslHostBridgeEvaluation::inactive(),
+            supply_budget_tracker: crate::SupplyBudgetTracker::new(),
         };
         core.reconfigure_mesh_connector();
         Ok(core)
@@ -3918,6 +3924,8 @@ where
             } else {
                 None
             },
+            supply_budget: self.config.supply_budget.clone(),
+            supply_budget_status: self.supply_budget_tracker.last_status(),
         }
     }
 
@@ -4199,6 +4207,37 @@ where
                 }
             }
         }
+        // v1.1 Supply Budget & Thermal Cooldown guard:
+        // Tracks cumulative daily busy CI time & continuous busy stretches; withdraws new
+        // `runnermesh-admit` capacity non-destructively when Auto mode is active (never killing
+        // Workers and always subordinate to HardSafety > Zen > Manual/ForceCI).
+        let is_ci_busy = self.observation.runner_phase == RunnerPhase::Busy
+            || self
+                .resource_controller
+                .statuses()
+                .iter()
+                .any(|s| s.tracked_worker_pid.is_some());
+        let budget_status = self.supply_budget_tracker.evaluate(
+            &self.config.supply_budget,
+            is_ci_busy,
+            now_ms,
+            wall_unix_ms,
+        );
+        if self.config.user_mode == UserMode::Auto
+            && self.config.zen == ZenOverride::Disabled
+            && self.observation.hard_safety == HardSafetyState::Clear
+            && budget_status.protecting
+            && decision.allow_new_work
+        {
+            decision.allow_new_work = false;
+            decision.drain_requested = true;
+            decision.desired_node_state = crate::NodeState::Drained;
+            decision.reason_code = budget_status
+                .reason_code
+                .clone()
+                .unwrap_or_else(|| static_reason("supply-daily-budget-exhausted"));
+        }
+
         // v0.5 local coordination lease expiry & strict local sovereignty:
         // - Expire lease automatically on monotonic clock (partition safety).
         // - Clear lease if user leaves Auto, enables Zen, hits HardSafety, or opts out.
@@ -4379,6 +4418,28 @@ where
                     cfg.mesh = config;
                 })?;
                 self.reconfigure_mesh_connector();
+                self.accept_after_reconcile()
+            }
+            AgentCommand::SetSupplyBudget { budget } => {
+                if let Err(code) = budget.validate() {
+                    return Ok(AgentResponse::Rejected {
+                        reason_code: static_reason(code),
+                    });
+                }
+                self.update_config(|cfg| {
+                    cfg.supply_budget = budget;
+                })?;
+                self.accept_after_reconcile()
+            }
+            AgentCommand::ResetSupplyBudgetCounters => {
+                let wall_unix_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                self.supply_budget_tracker.reset_counters(
+                    wall_unix_ms,
+                    self.config.supply_budget.reset_utc_offset_minutes,
+                );
                 self.accept_after_reconcile()
             }
             AgentCommand::ResetMeshConfig => {
@@ -5425,6 +5486,11 @@ fn validate_schema(config: &AgentConfig) -> Result<(), ConfigStoreError> {
     config.update_channel.validate().map_err(|code| {
         ConfigStoreError::InvalidConfig(
             ReasonCode::new(code).expect("static update channel reason code"),
+        )
+    })?;
+    config.supply_budget.validate().map_err(|code| {
+        ConfigStoreError::InvalidConfig(
+            ReasonCode::new(code).expect("static supply budget reason code"),
         )
     })?;
     Ok(())

@@ -3,7 +3,7 @@
 use runnermesh::{
     AgentCommand, AgentResponse, AutoPolicyConfig, AutoPolicySimulationInput, InventorySource,
     IpcClient, IpcEndpoint, IpcRequest, IpcResponseBody, MeshConnectorConfig, ProbeId,
-    ResourcePolicyConfig, UiPreferences, UserMode, ZenOverride,
+    ResourcePolicyConfig, SupplyBudgetConfig, UiPreferences, UserMode, ZenOverride,
 };
 use serde::Deserialize;
 use std::{path::PathBuf, time::Duration};
@@ -100,6 +100,10 @@ enum DesktopAction {
         config: MeshConnectorConfig,
     },
     ResetMeshConfig,
+    SetSupplyBudget {
+        budget: SupplyBudgetConfig,
+    },
+    ResetSupplyBudgetCounters,
     CheckUpdates,
     OpenConfig,
     OpenData,
@@ -231,6 +235,8 @@ impl DesktopAction {
             DesktopAction::NodeSnapshot => AgentCommand::GetNodeSnapshot,
             DesktopAction::SetMeshConfig { config } => AgentCommand::SetMeshConfig { config },
             DesktopAction::ResetMeshConfig => AgentCommand::ResetMeshConfig,
+            DesktopAction::SetSupplyBudget { budget } => AgentCommand::SetSupplyBudget { budget },
+            DesktopAction::ResetSupplyBudgetCounters => AgentCommand::ResetSupplyBudgetCounters,
             DesktopAction::CheckUpdates => AgentCommand::CheckForUpdates,
             DesktopAction::OpenConfig => AgentCommand::OpenConfig,
             DesktopAction::OpenData => AgentCommand::OpenDataDirectory,

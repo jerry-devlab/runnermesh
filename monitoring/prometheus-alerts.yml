@@ -1,0 +1,48 @@
+groups:
+  - name: runnermesh-hub
+    interval: 30s
+    rules:
+      - alert: RunnerMeshHubDown
+        expr: up{job="runnermesh-hub"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "RunnerMesh Headless Hub scrape target is unreachable"
+          description: "Prometheus failed to scrape GET /api/v1/metrics from RunnerMesh Hub for > 2 minutes."
+
+      - alert: RunnerMeshAllNodesOffline
+        expr: sum(runnermesh_hub_nodes_total{presence="online"}) == 0 and sum(runnermesh_hub_nodes_total) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Zero RunnerMesh nodes are currently online"
+          description: "All registered RunnerMesh nodes are STALE or OFFLINE for > 5 minutes."
+
+      - alert: RunnerMeshSustainedWarmDeficit
+        expr: runnermesh_hub_coordination_warm_gap > 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "RunnerMesh fleet has a sustained warm-capacity deficit"
+          description: "Warm gap remained > 0 for 15 minutes; check workstation Zen/work/budget status or add standby supply."
+
+      - alert: RunnerMeshCoordinationRateLimited
+        expr: increase(runnermesh_hub_coordination_rate_limited_total[1h]) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "RunnerMesh Hub coordination hit hourly command rate limit"
+          description: "Coordination evaluations were rate-limited within the past hour; inspect cooldown or flapping policies."
+
+      - alert: RunnerMeshSqliteHistoryHigh
+        expr: runnermesh_hub_db_history_rows > 100000
+        for: 15m
+        labels:
+          severity: info
+        annotations:
+          summary: "RunnerMesh Hub SQLite history rows exceeded 100k"
+          description: "Verify retention bounds and run `runnermesh-hub doctor` + `backup` during a maintenance window."

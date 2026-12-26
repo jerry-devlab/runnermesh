@@ -95,6 +95,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         host_environment: None,
         parent_node_id: None,
         wsl_bridge_status: None,
+        supply_budget: runnermesh::SupplyBudgetConfig::default(),
+        supply_budget_status: runnermesh::SupplyBudgetStatus::default(),
     };
 
     let server = IpcServer::bind(IpcEndpoint::for_test_scope(format!(

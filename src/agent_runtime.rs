@@ -2522,6 +2522,8 @@ mod tests {
             host_environment: None,
             parent_node_id: None,
             wsl_bridge_status: None,
+            supply_budget: crate::SupplyBudgetConfig::default(),
+            supply_budget_status: crate::SupplyBudgetStatus::default(),
         };
         assert!(is_exit_after_drain_ready(&make(
             AdmissionLifecycleState::Drained,

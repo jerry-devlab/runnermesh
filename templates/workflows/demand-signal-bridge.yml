@@ -1,0 +1,54 @@
+# RunnerMesh Queue Demand-Signal Bridge Template (v1.1)
+#
+# Pushes ONLY redacted queue depth `{ queued_jobs, source_id, ttl_secs, capability_tags }`
+# to your RunnerMesh Headless Hub (`POST /api/v1/coordination/demand-signal`) using a
+# scoped `rmm_` manager token stored in GitHub Actions Secrets (`RUNNERMESH_HUB_MANAGER_TOKEN`).
+#
+# Security guarantees:
+# - ZERO GitHub PATs or workflow payloads ever touch RunnerMesh Hub.
+# - Runs exclusively on `ubuntu-latest` (never consumes your local workstation capacity).
+# - Hub enforces bounded `min_warm..max_warm`, cooldown hysteresis, and automatic TTL expiry.
+
+name: RunnerMesh Demand Signal Bridge
+
+on:
+  workflow_run:
+    workflows: ['Dual-Track OSS CI']
+    types: [requested, completed]
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: runnermesh-demand-bridge
+  cancel-in-progress: true
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  publish-demand-signal:
+    name: Publish Redacted Queue Depth to RunnerMesh Hub
+    if: vars.RUNNERMESH_HUB_URL != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Query queued repository runs and publish redacted count
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HUB_URL: ${{ vars.RUNNERMESH_HUB_URL }}
+          HUB_TOKEN: ${{ secrets.RUNNERMESH_HUB_MANAGER_TOKEN }}
+          SOURCE_ID: ${{ vars.RUNNERMESH_DEMAND_SOURCE_ID || 'github-actions-queue' }}
+        run: |
+          set -euo pipefail
+          QUEUED=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs?status=queued&per_page=50" --jq '.total_count')
+          IN_PROGRESS=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs?status=in_progress&per_page=50" --jq '.total_count')
+          echo "Observed queued=${QUEUED} in_progress=${IN_PROGRESS}"
+          PAYLOAD=$(printf '{"queued_jobs":%s,"source_id":"%s","ttl_secs":360,"capability_tags":["windows"]}' "$QUEUED" "$SOURCE_ID")
+          curl -fsS --max-time 10 \
+            -X POST "${HUB_URL%/}/api/v1/coordination/demand-signal" \
+            -H "Authorization: Bearer ${HUB_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -d "$PAYLOAD" >/dev/null
+          echo "Published redacted demand signal cleanly."

@@ -14,6 +14,7 @@
     QuietHoursRule,
     Runner,
     Snapshot,
+    SupplyBudgetConfig,
     WorkstationSessionState,
   } from './bridge'
   import {
@@ -81,6 +82,60 @@
   const status = $derived(snapshot.auto_policy_status)
   const history = $derived([...(snapshot.policy_history ?? [])].reverse())
   const syncStatuses = $derived(snapshot.admission_sync_statuses ?? [])
+
+  let budgetDraft = $state<SupplyBudgetConfig>({
+    enabled: false,
+    daily_ci_minutes_budget: 180,
+    max_continuous_busy_minutes: 45,
+    cooldown_minutes: 15,
+    reset_utc_offset_minutes: -new Date().getTimezoneOffset(),
+  })
+  let budgetDirty = $state(false)
+  let budgetError = $state('')
+  const budgetStatus = $derived(snapshot.supply_budget_status)
+
+  $effect(() => {
+    const incomingBudget = snapshot.supply_budget
+    if (incomingBudget && !budgetDirty) {
+      budgetDraft = { ...incomingBudget }
+      budgetError = ''
+    }
+  })
+
+  async function applySupplyBudget() {
+    budgetError = ''
+    if (budgetDraft.daily_ci_minutes_budget < 0 || budgetDraft.daily_ci_minutes_budget > 1440) {
+      budgetError = isEn ? 'Daily CI budget must be 0–1440 minutes.' : '每日 CI 配额需在 0–1440 分钟之间。'
+      return
+    }
+    if (budgetDraft.max_continuous_busy_minutes < 0 || budgetDraft.max_continuous_busy_minutes > 720) {
+      budgetError = isEn ? 'Max continuous busy must be 0–720 minutes.' : '最大连续满载时长需在 0–720 分钟之间。'
+      return
+    }
+    if (budgetDraft.cooldown_minutes < 1 || budgetDraft.cooldown_minutes > 240) {
+      budgetError = isEn ? 'Cooldown duration must be 1–240 minutes.' : '散热冷却时长需在 1–240 分钟之间。'
+      return
+    }
+    const accepted = await onRun(
+      { action: 'set-supply-budget', budget: { ...budgetDraft } },
+      isEn ? 'Save Supply Budget' : '保存算力配额与冷却策略',
+      'accepted',
+    )
+    if (accepted) {
+      budgetDirty = false
+    } else {
+      budgetError = isEn ? 'Agent rejected budget update.' : 'Agent 拒绝了本次配额更新。'
+    }
+  }
+
+  async function resetSupplyBudgetCounters() {
+    budgetError = ''
+    await onRun(
+      { action: 'reset-supply-budget-counters' },
+      isEn ? 'Reset Budget Counters' : '重置今日已用配额与冷却',
+      'accepted',
+    )
+  }
 
   $effect(() => {
     const incoming = snapshot.auto_policy
@@ -720,6 +775,87 @@
     </div>
   </section>
 </div>
+
+<section class="card policy-section" aria-label={isEn ? 'Supply Budget and Thermal Cooldown' : '每日算力配额与散热冷却'}>
+  <header class="card-head">
+    <h2>{isEn ? 'Supply Budget & Thermal Cooldown (v1.1)' : '本机每日算力配额与连续满载散热冷却（v1.1）'}</h2>
+    <span class="status" data-state={budgetStatus?.protecting ? 'DEGRADED' : budgetStatus?.enabled ? 'SUPPORTED' : 'UNKNOWN'}>
+      {budgetStatus?.state ?? 'DISABLED'}
+    </span>
+  </header>
+  <p class="hint">
+    {isEn
+      ? 'Prevents personal laptops from running CI non-stop during PR floods. Withdraws runnermesh-admit non-destructively (never kills active Workers); ForceCI overrides budget manually.'
+      : '防止连续 PR 洪峰让笔记本全天满载耗电发热。触发后仅优雅撤回 runnermesh-admit（绝不强杀活跃 Worker），手动 ForceCI 可临时覆盖。'}
+  </p>
+  {#if budgetStatus}
+    <dl class="facts">
+      <div>
+        <dt>{isEn ? 'Daily Used / Cap' : '今日已用 / 配额'}</dt>
+        <dd>{Math.floor(budgetStatus.daily_used_secs / 60)}m / {Math.floor(budgetStatus.daily_budget_secs / 60)}m</dd>
+      </div>
+      <div>
+        <dt>{isEn ? 'Continuous Busy / Cap' : '连续满载 / 阈值'}</dt>
+        <dd>{Math.floor(budgetStatus.continuous_busy_secs / 60)}m / {Math.floor(budgetStatus.max_continuous_busy_secs / 60)}m</dd>
+      </div>
+      <div>
+        <dt>{isEn ? 'Cooldown Remaining' : '剩余冷却时间'}</dt>
+        <dd>{budgetStatus.cooldown_remaining_secs}s</dd>
+      </div>
+    </dl>
+  {/if}
+  <div class="form">
+    <label class="check">
+      <input
+        type="checkbox"
+        bind:checked={budgetDraft.enabled}
+        onchange={() => { budgetDirty = true }}
+      />
+      {isEn ? 'Enable daily CI budget & continuous busy thermal cooldown' : '启用每日 CI 配额与连续满载冷却保护'}
+    </label>
+    <div class="split">
+      <label>
+        {isEn ? 'Daily CI budget (min, 0=unlimited)' : '每日 CI 总时长上限（分钟，0=不限）'}
+        <input
+          type="number"
+          min="0"
+          max="1440"
+          bind:value={budgetDraft.daily_ci_minutes_budget}
+          oninput={() => { budgetDirty = true }}
+        />
+      </label>
+      <label>
+        {isEn ? 'Max continuous busy (min, 0=off)' : '最大连续满载时长（分钟，0=关闭）'}
+        <input
+          type="number"
+          min="0"
+          max="720"
+          bind:value={budgetDraft.max_continuous_busy_minutes}
+          oninput={() => { budgetDirty = true }}
+        />
+      </label>
+      <label>
+        {isEn ? 'Cooldown duration (min, 1–240)' : '冷却休息时长（分钟，1–240）'}
+        <input
+          type="number"
+          min="1"
+          max="240"
+          bind:value={budgetDraft.cooldown_minutes}
+          oninput={() => { budgetDirty = true }}
+        />
+      </label>
+    </div>
+    {#if budgetError}<p class="notice" role="alert">{budgetError}</p>{/if}
+    <div class="actions">
+      <button type="button" disabled={!connected || busy} onclick={applySupplyBudget}>
+        {isEn ? 'Save Budget Policy' : '保存配额策略'}
+      </button>
+      <button type="button" class="secondary" disabled={!connected || busy} onclick={resetSupplyBudgetCounters}>
+        {isEn ? 'Reset Counters' : '重置今日计数与冷却'}
+      </button>
+    </div>
+  </div>
+</section>
 
 <section class="card policy-section" aria-label={isEn ? 'Redacted Policy Transition History' : '脱敏策略变更记录'}>
   <header class="card-head">

@@ -625,6 +625,29 @@ export type NodeSnapshot = {
   }[]
 }
 
+export type SupplyBudgetState = 'DISABLED' | 'WITHIN_BUDGET' | 'THERMAL_COOLDOWN' | 'BUDGET_EXHAUSTED'
+
+export type SupplyBudgetConfig = {
+  enabled: boolean
+  daily_ci_minutes_budget: number
+  max_continuous_busy_minutes: number
+  cooldown_minutes: number
+  reset_utc_offset_minutes: number
+}
+
+export type SupplyBudgetStatus = {
+  enabled: boolean
+  state: SupplyBudgetState
+  protecting: boolean
+  daily_used_secs: number
+  daily_budget_secs: number
+  continuous_busy_secs: number
+  max_continuous_busy_secs: number
+  cooldown_remaining_secs: number
+  day_key: number
+  reason_code?: string | null
+}
+
 export type UiPreferences = { theme: 'system' | 'light' | 'dark'; language: 'system' | 'zh-CN' | 'en-US'; menu_hints_enabled: boolean }
 export type Snapshot = {
   build: { version: string; commit: string }
@@ -654,6 +677,8 @@ export type Snapshot = {
   mesh_config?: MeshConnectorConfig
   mesh_status?: MeshConnectorStatus
   policy_revision?: number
+  supply_budget?: SupplyBudgetConfig
+  supply_budget_status?: SupplyBudgetStatus
 }
 
 export type ResourceSample = {
@@ -792,6 +817,8 @@ export type Action =
   | { action: 'reset-auto-policy' | 'node-snapshot' | 'reset-mesh-config' }
   | { action: 'simulate-auto-policy'; input: AutoPolicySimulationInput }
   | { action: 'set-mesh-config'; config: MeshConnectorConfig }
+  | { action: 'set-supply-budget'; budget: SupplyBudgetConfig }
+  | { action: 'reset-supply-budget-counters' }
 
 export async function call<Key extends keyof Replies>(action: Action, expected: Key): Promise<Replies[Key]> {
   const reply = await invoke<Reply>('agent', { action })

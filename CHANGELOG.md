@@ -4,6 +4,13 @@ All notable milestones of RunnerMesh are documented here. Qualification states e
 
 ---
 
+## `v1.1.0` — Supply Budget & Thermal Cooldown, Offline `workflow audit`, Official Templates & Monitoring Pack (`SOURCE_CI_PASS`)
+
+- **Opt-In Local Supply Budget & Thermal Cooldown (`src/budget_guard.rs`, Desktop Auto Policy UI & `runnermesh budget`)**: Added deterministic daily CI minutes budget (`daily_ci_minutes_budget`) and continuous busy thermal cooldown (`max_continuous_busy_minutes` + `cooldown_minutes`) with local calendar-day rollover. Withdraws `runnermesh-admit` non-destructively (never kills active Workers) and preserves strict `HardSafety > Zen > Manual (ForceCI) > Auto` precedence.
+- **Offline GitHub Actions Workflow Security & Flood Auditor (`src/workflow_audit.rs`, `runnermesh workflow audit`)**: Pure read-only static YAML scanner detecting `pull_request_target` self-hosted RCE (`RM-WF-001`), unguarded `pull_request` routing to `self-hosted`/`runnermesh-admit` (`RM-WF-002`), missing `concurrency.cancel-in-progress` (`RM-WF-003`), missing `timeout-minutes` (`RM-WF-004`), and missing `paths-ignore` (`RM-WF-005`).
+- **Official OSS Dual-Track & Demand-Signal Templates**: Added `templates/workflows/oss-dual-track-ci.yml` and `templates/workflows/demand-signal-bridge.yml` (zero PAT on Hub, passing `workflow audit` cleanly).
+- **Monitoring & Stable Release Channel Pack**: Added `monitoring/grafana-dashboard.json`, `monitoring/prometheus-alerts.yml`, and `packaging/channel/stable.json` validated against `src/update_check.rs`.
+
 ## `v1.0.0` — General Availability (Windows Workstation + Managed Linux Hub Live-Qualified)
 
 Promotes the verified `1.0.0-rc.1` baseline (`99286e82181eb0139133747bad7587e5146b7a6d`, PR #96, main CI `51663366119`) to official stable release `v1.0.0` (`channel=stable`) following Owner-authorized live qualification:

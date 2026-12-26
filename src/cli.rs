@@ -47,6 +47,24 @@ pub enum CliCommand {
         allow_insecure_loopback: bool,
         json: bool,
     },
+    BudgetStatus {
+        json: bool,
+    },
+    BudgetSet {
+        enabled: Option<bool>,
+        daily_minutes: Option<u32>,
+        max_continuous_minutes: Option<u32>,
+        cooldown_minutes: Option<u32>,
+        utc_offset_minutes: Option<i16>,
+        json: bool,
+    },
+    BudgetReset {
+        json: bool,
+    },
+    WorkflowAudit {
+        path: Option<std::path::PathBuf>,
+        json: bool,
+    },
 }
 
 /// Explicit Mesh Hub observation & first-use onboarding subcommands (v0.4-A).
@@ -197,8 +215,114 @@ pub fn parse_cli(arguments: &[String]) -> Result<CliCommand, CliError> {
         args if args.first().map(String::as_str) == Some("runners") => parse_runners_cli(args),
         args if args.first().map(String::as_str) == Some("mesh") => parse_mesh_cli(args),
         args if args.first().map(String::as_str) == Some("update") => parse_update_cli(args),
+        args if args.first().map(String::as_str) == Some("budget") => parse_budget_cli(args),
+        args if args.first().map(String::as_str) == Some("workflow") => parse_workflow_cli(args),
         _ => Err(CliError::Usage),
     }
+}
+
+fn parse_budget_cli(arguments: &[String]) -> Result<CliCommand, CliError> {
+    let sub = arguments
+        .get(1)
+        .map(String::as_str)
+        .ok_or(CliError::Usage)?;
+    let mut json = false;
+    match sub {
+        "status" => {
+            for arg in &arguments[2..] {
+                if arg == "--json" {
+                    json = true;
+                } else {
+                    return Err(CliError::Usage);
+                }
+            }
+            Ok(CliCommand::BudgetStatus { json })
+        }
+        "reset" => {
+            for arg in &arguments[2..] {
+                if arg == "--json" {
+                    json = true;
+                } else {
+                    return Err(CliError::Usage);
+                }
+            }
+            Ok(CliCommand::BudgetReset { json })
+        }
+        "set" => {
+            let mut enabled = None;
+            let mut daily_minutes = None;
+            let mut max_continuous_minutes = None;
+            let mut cooldown_minutes = None;
+            let mut utc_offset_minutes = None;
+            let mut i = 2;
+            while i < arguments.len() {
+                match arguments[i].as_str() {
+                    "--json" => {
+                        json = true;
+                        i += 1;
+                    }
+                    "--enabled" => {
+                        let raw = arguments.get(i + 1).ok_or(CliError::Usage)?;
+                        enabled = Some(match raw.as_str() {
+                            "true" | "on" => true,
+                            "false" | "off" => false,
+                            _ => return Err(CliError::Usage),
+                        });
+                        i += 2;
+                    }
+                    "--daily-minutes" => {
+                        let raw = arguments.get(i + 1).ok_or(CliError::Usage)?;
+                        daily_minutes = Some(raw.parse::<u32>().map_err(|_| CliError::Usage)?);
+                        i += 2;
+                    }
+                    "--max-continuous-minutes" => {
+                        let raw = arguments.get(i + 1).ok_or(CliError::Usage)?;
+                        max_continuous_minutes =
+                            Some(raw.parse::<u32>().map_err(|_| CliError::Usage)?);
+                        i += 2;
+                    }
+                    "--cooldown-minutes" => {
+                        let raw = arguments.get(i + 1).ok_or(CliError::Usage)?;
+                        cooldown_minutes = Some(raw.parse::<u32>().map_err(|_| CliError::Usage)?);
+                        i += 2;
+                    }
+                    "--utc-offset-minutes" => {
+                        let raw = arguments.get(i + 1).ok_or(CliError::Usage)?;
+                        utc_offset_minutes = Some(raw.parse::<i16>().map_err(|_| CliError::Usage)?);
+                        i += 2;
+                    }
+                    _ => return Err(CliError::Usage),
+                }
+            }
+            Ok(CliCommand::BudgetSet {
+                enabled,
+                daily_minutes,
+                max_continuous_minutes,
+                cooldown_minutes,
+                utc_offset_minutes,
+                json,
+            })
+        }
+        _ => Err(CliError::Usage),
+    }
+}
+
+fn parse_workflow_cli(arguments: &[String]) -> Result<CliCommand, CliError> {
+    if arguments.get(1).map(String::as_str) != Some("audit") {
+        return Err(CliError::Usage);
+    }
+    let mut path: Option<std::path::PathBuf> = None;
+    let mut json = false;
+    for arg in &arguments[2..] {
+        if arg == "--json" {
+            json = true;
+        } else if arg.starts_with('-') || path.is_some() {
+            return Err(CliError::Usage);
+        } else {
+            path = Some(std::path::PathBuf::from(arg));
+        }
+    }
+    Ok(CliCommand::WorkflowAudit { path, json })
 }
 
 fn parse_update_cli(arguments: &[String]) -> Result<CliCommand, CliError> {
@@ -858,6 +982,95 @@ pub fn execute_cli(
                     lines.push(format!("guided_upgrade={cmd}"));
                 }
                 Ok(lines.join("\n"))
+            }
+        }
+        CliCommand::BudgetStatus { json } => {
+            let snapshot = request_snapshot(transport, AgentCommand::GetSnapshot)?;
+            if json {
+                render_json(&serde_json::json!({
+                    "config": snapshot.supply_budget,
+                    "status": snapshot.supply_budget_status,
+                }))
+            } else {
+                let s = &snapshot.supply_budget_status;
+                Ok(format!(
+                    "Supply budget: {:?} (enabled={})\nDaily used: {}m / {}m\nContinuous busy: {}m / {}m (cooldown remaining: {}s)",
+                    s.state,
+                    s.enabled,
+                    s.daily_used_secs / 60,
+                    s.daily_budget_secs / 60,
+                    s.continuous_busy_secs / 60,
+                    s.max_continuous_busy_secs / 60,
+                    s.cooldown_remaining_secs
+                ))
+            }
+        }
+        CliCommand::BudgetSet {
+            enabled,
+            daily_minutes,
+            max_continuous_minutes,
+            cooldown_minutes,
+            utc_offset_minutes,
+            json,
+        } => {
+            let snapshot = request_snapshot(transport, AgentCommand::GetSnapshot)?;
+            let mut next = snapshot.supply_budget;
+            if let Some(v) = enabled {
+                next.enabled = v;
+            }
+            if let Some(v) = daily_minutes {
+                next.daily_ci_minutes_budget = v;
+            }
+            if let Some(v) = max_continuous_minutes {
+                next.max_continuous_busy_minutes = v;
+            }
+            if let Some(v) = cooldown_minutes {
+                next.cooldown_minutes = v;
+            }
+            if let Some(v) = utc_offset_minutes {
+                next.reset_utc_offset_minutes = v;
+            }
+            let updated =
+                request_snapshot(transport, AgentCommand::SetSupplyBudget { budget: next })?;
+            if json {
+                render_json(&serde_json::json!({
+                    "config": updated.supply_budget,
+                    "status": updated.supply_budget_status,
+                }))
+            } else {
+                Ok(format!(
+                    "Updated supply budget: enabled={} daily={}m max_continuous={}m cooldown={}m",
+                    updated.supply_budget.enabled,
+                    updated.supply_budget.daily_ci_minutes_budget,
+                    updated.supply_budget.max_continuous_busy_minutes,
+                    updated.supply_budget.cooldown_minutes
+                ))
+            }
+        }
+        CliCommand::BudgetReset { json } => {
+            let updated = request_snapshot(transport, AgentCommand::ResetSupplyBudgetCounters)?;
+            if json {
+                render_json(&updated.supply_budget_status)
+            } else {
+                Ok(format!(
+                    "Reset supply budget counters: state={:?} daily_used={}s",
+                    updated.supply_budget_status.state,
+                    updated.supply_budget_status.daily_used_secs
+                ))
+            }
+        }
+        CliCommand::WorkflowAudit { path, json } => {
+            let target = path.unwrap_or_else(|| std::path::PathBuf::from(".github/workflows"));
+            let report = crate::audit_workflow_path(&target).map_err(CliError::WorkflowAudit)?;
+            let rendered = if json {
+                render_json(&report)?
+            } else {
+                crate::render_workflow_audit_text(&report)
+            };
+            if report.passed {
+                Ok(rendered)
+            } else {
+                Err(CliError::WorkflowAuditFailed(rendered))
             }
         }
     }
@@ -1598,6 +1811,8 @@ pub enum CliError {
     Json(serde_json::Error),
     Mesh(crate::MeshClientError),
     Onboarding(crate::MeshOnboardingError),
+    WorkflowAudit(String),
+    WorkflowAuditFailed(String),
 }
 
 impl fmt::Display for CliError {
@@ -1617,6 +1832,8 @@ impl fmt::Display for CliError {
             Self::Json(error) => write!(formatter, "could not render JSON: {error}"),
             Self::Mesh(error) => write!(formatter, "Mesh Hub request failed: {error}"),
             Self::Onboarding(error) => write!(formatter, "Mesh onboarding failed: {error}"),
+            Self::WorkflowAudit(error) => write!(formatter, "workflow audit failed: {error}"),
+            Self::WorkflowAuditFailed(report) => write!(formatter, "{report}"),
         }
     }
 }
@@ -1633,7 +1850,9 @@ impl std::error::Error for CliError {
             | Self::InvalidProbeId(_)
             | Self::AgentRejected(_)
             | Self::ResponseCorrelation { .. }
-            | Self::UnexpectedResponse(_) => None,
+            | Self::UnexpectedResponse(_)
+            | Self::WorkflowAudit(_)
+            | Self::WorkflowAuditFailed(_) => None,
         }
     }
 }
@@ -2308,6 +2527,8 @@ mod tests {
             host_environment: None,
             parent_node_id: None,
             wsl_bridge_status: None,
+            supply_budget: crate::SupplyBudgetConfig::default(),
+            supply_budget_status: crate::SupplyBudgetStatus::default(),
         }
     }
 
