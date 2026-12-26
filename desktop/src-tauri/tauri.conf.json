@@ -1,6 +1,6 @@
 {
   "productName": "RunnerMesh",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "identifier": "dev.jerry.runnermesh.desktop",
   "build": { "frontendDist": "../dist" },
   "app": {

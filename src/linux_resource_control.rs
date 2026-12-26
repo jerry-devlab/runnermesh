@@ -261,7 +261,7 @@ impl LinuxResourceController {
             logical_cpu_count,
             cgroup_root: PathBuf::from("/sys/fs/cgroup"),
             self_rel_path,
-            apply_os_nice: cfg!(target_os = "linux"),
+            apply_os_nice: cfg!(any(target_os = "linux", target_os = "macos")),
             mutations: BTreeMap::new(),
         }
     }
@@ -510,21 +510,34 @@ impl LinuxResourceController {
         let prio_satisfied =
             !prio_wanted || effective_priority == Some(target_policy.priority_class);
 
+        let macos_live_default =
+            cfg!(target_os = "macos") && self.cgroup_root == Path::new("/sys/fs/cgroup");
+        let fallback_reason = if macos_live_default {
+            static_reason("macos-cpu-quota-unsupported")
+        } else {
+            probe
+                .reason_code
+                .clone()
+                .unwrap_or_else(|| static_reason("cgroup-delegation-missing"))
+        };
+
         let (effective_state, reason_code) = if cpu_satisfied && prio_satisfied {
             (ResourceEnforcementState::Enforced, None)
         } else if effective_cpu_pct.is_some() || effective_priority.is_some() {
             (
                 ResourceEnforcementState::PartiallyEnforced,
-                probe
-                    .reason_code
-                    .or_else(|| Some(static_reason("cgroup-delegation-missing"))),
+                Some(fallback_reason),
             )
         } else {
             (
                 ResourceEnforcementState::ObserveOnly,
-                probe
-                    .reason_code
-                    .or_else(|| Some(static_reason("cgroup-v2-unavailable"))),
+                if macos_live_default {
+                    Some(static_reason("macos-cpu-quota-unsupported"))
+                } else {
+                    probe
+                        .reason_code
+                        .or_else(|| Some(static_reason("cgroup-v2-unavailable")))
+                },
             )
         };
 
@@ -647,7 +660,22 @@ fn verify_pid_start_ticks_matches(pid: u32, expected_start_ticks: u64) -> bool {
         crate::linux_runner_observer::parse_proc_stat_start_ticks(&stat)
             == Some(expected_start_ticks)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        let pid_str = pid.to_string();
+        let Some(text) = crate::linux_runner_observer::run_bounded_command_stdout(
+            "/bin/ps",
+            &["-p", &pid_str, "-o", "lstart="],
+            std::time::Duration::from_millis(500),
+            4096,
+        ) else {
+            return false;
+        };
+        let trimmed = text.trim();
+        !trimmed.is_empty()
+            && crate::linux_runner_observer::hash_macos_lstart(trimmed) == expected_start_ticks
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = (pid, expected_start_ticks);
         true
@@ -679,16 +707,28 @@ fn compute_soft_exceeded(mem_bytes: Option<u64>, soft_mib: Option<u64>) -> Optio
     Some(bytes > budget.saturating_mul(1024 * 1024))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn unix_errno_ptr() -> *mut libc::c_int {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libc::__errno_location()
+    }
+    #[cfg(target_os = "macos")]
+    unsafe {
+        libc::__error()
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn apply_linux_nice(
     pid: u32,
     desired_nice: i32,
     recorded_orig: &mut Option<i32>,
 ) -> Option<ResourcePriorityClass> {
     let current = unsafe {
-        *libc::__errno_location() = 0;
-        let val = libc::getpriority(libc::PRIO_PROCESS, pid);
-        if val == -1 && *libc::__errno_location() != 0 {
+        *unix_errno_ptr() = 0;
+        let val = libc::getpriority(libc::PRIO_PROCESS, pid as libc::id_t);
+        if val == -1 && *unix_errno_ptr() != 0 {
             return None;
         }
         val
@@ -697,15 +737,15 @@ fn apply_linux_nice(
         *recorded_orig = Some(current);
     }
     if current != desired_nice {
-        let rc = unsafe { libc::setpriority(libc::PRIO_PROCESS, pid, desired_nice) };
+        let rc = unsafe { libc::setpriority(libc::PRIO_PROCESS, pid as libc::id_t, desired_nice) };
         if rc != 0 {
             return None;
         }
     }
     let readback = unsafe {
-        *libc::__errno_location() = 0;
-        let val = libc::getpriority(libc::PRIO_PROCESS, pid);
-        if val == -1 && *libc::__errno_location() != 0 {
+        *unix_errno_ptr() = 0;
+        let val = libc::getpriority(libc::PRIO_PROCESS, pid as libc::id_t);
+        if val == -1 && *unix_errno_ptr() != 0 {
             return None;
         }
         val
@@ -719,14 +759,14 @@ fn apply_linux_nice(
     })
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn restore_linux_nice(pid: u32, orig_nice: i32) {
     unsafe {
-        let _ = libc::setpriority(libc::PRIO_PROCESS, pid, orig_nice);
+        let _ = libc::setpriority(libc::PRIO_PROCESS, pid as libc::id_t, orig_nice);
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn apply_linux_nice(
     _pid: u32,
     _desired_nice: i32,
@@ -735,7 +775,7 @@ fn apply_linux_nice(
     None
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn restore_linux_nice(_pid: u32, _orig_nice: i32) {}
 
 fn static_reason(code: &'static str) -> ReasonCode {

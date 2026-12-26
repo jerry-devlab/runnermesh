@@ -186,9 +186,9 @@ jobs:
 
           $pkgOut = Join-Path $PWD 'target\artifacts\lrm-rc'
           New-Item -ItemType Directory -Force -Path $pkgOut | Out-Null
-          Remove-Item -Force (Join-Path $pkgOut 'runnermesh-1.1.0-windows-x64.zip') -ErrorAction SilentlyContinue
-          Remove-Item -Force (Join-Path $pkgOut 'runnermesh-desktop-1.1.0-windows-x64-dist.zip') -ErrorAction SilentlyContinue
-          Remove-Item -Force (Join-Path $pkgOut 'runnermesh-desktop-1.1.0-windows-x64-dist.zip.sha256') -ErrorAction SilentlyContinue
+          Remove-Item -Force (Join-Path $pkgOut 'runnermesh-1.2.0-windows-x64.zip') -ErrorAction SilentlyContinue
+          Remove-Item -Force (Join-Path $pkgOut 'runnermesh-desktop-1.2.0-windows-x64-dist.zip') -ErrorAction SilentlyContinue
+          Remove-Item -Force (Join-Path $pkgOut 'runnermesh-desktop-1.2.0-windows-x64-dist.zip.sha256') -ErrorAction SilentlyContinue
           $pkgExe = Join-Path $binaryRoot 'runnermesh-package.exe'
           $cliExe = Join-Path $binaryRoot 'runnermesh.exe'
           $agentExe = Join-Path $binaryRoot 'runnermesh-agent.exe'
@@ -196,19 +196,19 @@ jobs:
           $channel = $env:RUNNERMESH_BUILD_CHANNEL
           $operatorIdentity = (& $pkgExe identity | ConvertFrom-Json)
           if ($LASTEXITCODE -ne 0 `
-              -or $operatorIdentity.provenance.version -cne '1.1.0' `
+              -or $operatorIdentity.provenance.version -cne '1.2.0' `
               -or $operatorIdentity.provenance.commit -cne '${{ needs.classify.outputs.head_sha }}' `
               -or $operatorIdentity.provenance.channel -cne $channel `
               -or $operatorIdentity.provenance.target -cne 'x86_64-pc-windows-msvc') {
-            throw 'operator helper provenance does not match unified 1.1.0 build identity'
+            throw 'operator helper provenance does not match unified 1.2.0 build identity'
           }
-          & $pkgExe create $pkgOut '1.1.0' '${{ needs.classify.outputs.head_sha }}' $channel `
+          & $pkgExe create $pkgOut '1.2.0' '${{ needs.classify.outputs.head_sha }}' $channel `
             $cliExe $agentExe $manifest $desktopExe
           if ($LASTEXITCODE -ne 0) { throw 'LRM paired package creation failed' }
-          $zipPathRc5 = Join-Path $pkgOut 'runnermesh-1.1.0-windows-x64.zip'
+          $zipPathRc5 = Join-Path $pkgOut 'runnermesh-1.2.0-windows-x64.zip'
           $verified = & $pkgExe verify $zipPathRc5 | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0) { throw 'LRM paired package verification failed' }
-          if ($verified.provenance.version -cne '1.1.0' `
+          if ($verified.provenance.version -cne '1.2.0' `
               -or $verified.provenance.commit -cne '${{ needs.classify.outputs.head_sha }}' `
               -or $verified.provenance.channel -cne $channel `
               -or $verified.provenance.target -cne 'x86_64-pc-windows-msvc') {
@@ -223,7 +223,7 @@ jobs:
           if ($env:TRUSTED_RC -eq 'true') {
             $distStage = Join-Path $env:RUNNER_TEMP ("runnermesh-dist-stage-" + [guid]::NewGuid().ToString('N'))
             New-Item -ItemType Directory -Force -Path $distStage | Out-Null
-            Copy-Item -LiteralPath $zipPathRc5 -Destination (Join-Path $distStage 'runnermesh-1.1.0-windows-x64.zip')
+            Copy-Item -LiteralPath $zipPathRc5 -Destination (Join-Path $distStage 'runnermesh-1.2.0-windows-x64.zip')
             Copy-Item -LiteralPath $pkgExe -Destination (Join-Path $distStage 'runnermesh-package.exe')
             foreach ($scriptFile in @('Install.cmd', 'Uninstall.cmd', 'Launch-Desktop.cmd', 'README-FIRST-USE.md')) {
               $srcFile = Join-Path $PWD (Join-Path 'packaging\windows' $scriptFile)
@@ -234,27 +234,27 @@ jobs:
             }
 
             $utf8NoBom = [Text.UTF8Encoding]::new($false)
-            $sumsContent = "$archiveSha  runnermesh-1.1.0-windows-x64.zip`n$helperSha  runnermesh-package.exe`n"
+            $sumsContent = "$archiveSha  runnermesh-1.2.0-windows-x64.zip`n$helperSha  runnermesh-package.exe`n"
             [IO.File]::WriteAllText((Join-Path $distStage 'SHA256SUMS'), $sumsContent, $utf8NoBom)
             [IO.File]::WriteAllText((Join-Path $pkgOut 'SHA256SUMS'), $sumsContent, $utf8NoBom)
             Copy-Item -LiteralPath $pkgExe -Destination (Join-Path $pkgOut 'runnermesh-package.exe') -Force
 
             $provenanceObj = [ordered]@{
               schema_version = 1
-              archive = 'runnermesh-1.1.0-windows-x64.zip'
+              archive = 'runnermesh-1.2.0-windows-x64.zip'
               archive_sha256 = $archiveSha
               operator_helper = 'runnermesh-package.exe'
               operator_helper_sha256 = $helperSha
               provenance = $verified.provenance
             } | ConvertTo-Json -Depth 5
             $provenanceText = ($provenanceObj -replace "`r`n", "`n") + "`n"
-            [IO.File]::WriteAllText((Join-Path $distStage 'runnermesh-1.1.0-windows-x64.provenance.json'), $provenanceText, $utf8NoBom)
-            [IO.File]::WriteAllText((Join-Path $pkgOut 'runnermesh-1.1.0-windows-x64.provenance.json'), $provenanceText, $utf8NoBom)
+            [IO.File]::WriteAllText((Join-Path $distStage 'runnermesh-1.2.0-windows-x64.provenance.json'), $provenanceText, $utf8NoBom)
+            [IO.File]::WriteAllText((Join-Path $pkgOut 'runnermesh-1.2.0-windows-x64.provenance.json'), $provenanceText, $utf8NoBom)
 
-            $distZip = Join-Path $pkgOut 'runnermesh-desktop-1.1.0-windows-x64-dist.zip'
+            $distZip = Join-Path $pkgOut 'runnermesh-desktop-1.2.0-windows-x64-dist.zip'
             Compress-Archive -Path (Join-Path $distStage '*') -DestinationPath $distZip -CompressionLevel Optimal
             $distSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $distZip).Hash.ToLowerInvariant()
-            [IO.File]::WriteAllText("$distZip.sha256", "$distSha  runnermesh-desktop-1.1.0-windows-x64-dist.zip`n", $utf8NoBom)
+            [IO.File]::WriteAllText("$distZip.sha256", "$distSha  runnermesh-desktop-1.2.0-windows-x64-dist.zip`n", $utf8NoBom)
             Remove-Item -LiteralPath $distStage -Recurse -Force -ErrorAction SilentlyContinue
           }
 
@@ -287,7 +287,7 @@ jobs:
           python3 -c '
           import json, os, sys
           d = json.loads(sys.argv[1])
-          assert d["version"] == "1.1.0", d
+          assert d["version"] == "1.2.0", d
           assert d["commit"] == os.environ["RUNNERMESH_BUILD_COMMIT"], d
           assert d["channel"] == os.environ["RUNNERMESH_BUILD_CHANNEL"], d
           assert d["target"] == "x86_64-unknown-linux-gnu", d
@@ -387,12 +387,12 @@ jobs:
               cp "$PWD/packaging/linux-hub/$f" "$stage_dir/$f"
             done
 
-            archive_name="runnermesh-hub-1.1.0-linux-x64.tar.gz"
+            archive_name="runnermesh-hub-1.2.0-linux-x64.tar.gz"
             archive_path="$pkg_out/$archive_name"
             tar -C "$stage_dir" -czf "$archive_path" runnermesh-hub runnermesh-hub.service hub.example.json README-HUB.md
 
             # Assert headless boundary: tarball contains exact 4 expected files and zero Web/Windows assets
-            members="$(tar -tzf "$archive_path" | sort)"
+            members="$(tar -tzf "$archive_path" | LC_ALL=C sort)"
             expected_members="$(printf 'README-HUB.md\nhub.example.json\nrunnermesh-hub\nrunnermesh-hub.service')"
             if [[ "$members" != "$expected_members" ]]; then
               echo "Unexpected Linux Hub tarball members: $members" >&2
@@ -411,7 +411,7 @@ jobs:
               "binary": "runnermesh-hub",
               "binary_sha256": sys.argv[3],
               "provenance": {
-                  "version": "1.1.0",
+                  "version": "1.2.0",
                   "commit": os.environ["RUNNERMESH_BUILD_COMMIT"],
                   "channel": os.environ["RUNNERMESH_BUILD_CHANNEL"],
                   "target": "x86_64-unknown-linux-gnu",
@@ -420,7 +420,7 @@ jobs:
           with open(sys.argv[4], "w", encoding="utf-8", newline="\n") as fh:
               json.dump(obj, fh, indent=2)
               fh.write("\n")
-          ' "$archive_name" "$archive_sha" "$binary_sha" "$pkg_out/runnermesh-hub-1.1.0-linux-x64.provenance.json"
+          ' "$archive_name" "$archive_sha" "$binary_sha" "$pkg_out/runnermesh-hub-1.2.0-linux-x64.provenance.json"
             rm -rf "$stage_dir"
           fi
       - name: Build, smoke, and package Linux x64 headless Node
@@ -451,7 +451,7 @@ jobs:
           python3 -c '
           import json, os, sys
           d = json.loads(sys.argv[1])
-          assert d["version"] == "1.1.0", d
+          assert d["version"] == "1.2.0", d
           assert d["commit"] == os.environ["RUNNERMESH_BUILD_COMMIT"], d
           assert d["channel"] == os.environ["RUNNERMESH_BUILD_CHANNEL"], d
           assert d["target"] == "x86_64-unknown-linux-gnu", d
@@ -459,7 +459,7 @@ jobs:
 
           cli_ver="$("$cli_bin" --version)"
           echo "$cli_ver"
-          [[ "$cli_ver" == *"1.1.0"* ]]
+          [[ "$cli_ver" == *"1.2.0"* ]]
 
           # Isolated Linux UDS loopback smoke + SIGTERM graceful shutdown
           smoke_dir="$(mktemp -d "${RUNNER_TEMP}/runnermesh-node-smoke-XXXXXX")"
@@ -483,7 +483,7 @@ jobs:
           python3 -c '
           import json, sys
           d = json.loads(sys.argv[1])
-          assert d["build"]["version"] == "1.1.0", d
+          assert d["build"]["version"] == "1.2.0", d
           assert d["host_environment"] == "linux-server", d
           assert d["mesh_config"]["enabled"] is False, d
           ' "$status_json"
@@ -510,12 +510,12 @@ jobs:
               cp "$PWD/packaging/linux-node/$f" "$stage_dir/$f"
             done
 
-            archive_name="runnermesh-node-1.1.0-linux-x64.tar.gz"
+            archive_name="runnermesh-node-1.2.0-linux-x64.tar.gz"
             archive_path="$pkg_out/$archive_name"
             tar -C "$stage_dir" -czf "$archive_path" \
               runnermesh-agent runnermesh runnermesh-node.service runnermesh-runners.slice config.example.json README-LINUX-NODE.md
 
-            members="$(tar -tzf "$archive_path" | sort)"
+            members="$(tar -tzf "$archive_path" | LC_ALL=C sort)"
             expected_members="$(printf 'README-LINUX-NODE.md\nconfig.example.json\nrunnermesh\nrunnermesh-agent\nrunnermesh-node.service\nrunnermesh-runners.slice')"
             if [[ "$members" != "$expected_members" ]]; then
               echo "Unexpected Linux Node tarball members: $members" >&2
@@ -537,7 +537,7 @@ jobs:
                   "runnermesh": sys.argv[4],
               },
               "provenance": {
-                  "version": "1.1.0",
+                  "version": "1.2.0",
                   "commit": os.environ["RUNNERMESH_BUILD_COMMIT"],
                   "channel": os.environ["RUNNERMESH_BUILD_CHANNEL"],
                   "target": "x86_64-unknown-linux-gnu",
@@ -546,7 +546,7 @@ jobs:
           with open(sys.argv[5], "w", encoding="utf-8", newline="\n") as fh:
               json.dump(obj, fh, indent=2)
               fh.write("\n")
-          ' "$archive_name" "$archive_sha" "$agent_sha" "$cli_sha" "$pkg_out/runnermesh-node-1.1.0-linux-x64.provenance.json"
+          ' "$archive_name" "$archive_sha" "$agent_sha" "$cli_sha" "$pkg_out/runnermesh-node-1.2.0-linux-x64.provenance.json"
             rm -rf "$stage_dir"
           fi
       - name: Cross-compile, verify ELF, and package Linux ARM64 (aarch64) Hub and Node
@@ -597,7 +597,7 @@ jobs:
             for f in runnermesh-hub.service hub.example.json README-HUB.md; do
               cp "$PWD/packaging/linux-hub/$f" "$hub_stage/$f"
             done
-            hub_archive="runnermesh-hub-1.1.0-linux-arm64.tar.gz"
+            hub_archive="runnermesh-hub-1.2.0-linux-arm64.tar.gz"
             hub_archive_path="$hub_out/$hub_archive"
             tar -C "$hub_stage" -czf "$hub_archive_path" runnermesh-hub runnermesh-hub.service hub.example.json README-HUB.md
             hub_members="$(tar -tzf "$hub_archive_path" | sort)"
@@ -618,7 +618,7 @@ jobs:
               "binary": "runnermesh-hub",
               "binary_sha256": sys.argv[3],
               "provenance": {
-                  "version": "1.1.0",
+                  "version": "1.2.0",
                   "commit": os.environ["RUNNERMESH_BUILD_COMMIT"],
                   "channel": os.environ["RUNNERMESH_BUILD_CHANNEL"],
                   "target": "aarch64-unknown-linux-gnu",
@@ -627,7 +627,7 @@ jobs:
           with open(sys.argv[4], "w", encoding="utf-8", newline="\n") as fh:
               json.dump(obj, fh, indent=2)
               fh.write("\n")
-          ' "$hub_archive" "$hub_archive_sha" "$hub_bin_sha" "$hub_out/runnermesh-hub-1.1.0-linux-arm64.provenance.json"
+          ' "$hub_archive" "$hub_archive_sha" "$hub_bin_sha" "$hub_out/runnermesh-hub-1.2.0-linux-arm64.provenance.json"
             rm -rf "$hub_stage"
 
             node_out="$PWD/target/artifacts/linux-node-arm64-rc"
@@ -639,7 +639,7 @@ jobs:
             for f in runnermesh-node.service runnermesh-runners.slice config.example.json README-LINUX-NODE.md; do
               cp "$PWD/packaging/linux-node/$f" "$node_stage/$f"
             done
-            node_archive="runnermesh-node-1.1.0-linux-arm64.tar.gz"
+            node_archive="runnermesh-node-1.2.0-linux-arm64.tar.gz"
             node_archive_path="$node_out/$node_archive"
             tar -C "$node_stage" -czf "$node_archive_path" \
               runnermesh-agent runnermesh runnermesh-node.service runnermesh-runners.slice config.example.json README-LINUX-NODE.md
@@ -664,7 +664,7 @@ jobs:
                   "runnermesh": sys.argv[4],
               },
               "provenance": {
-                  "version": "1.1.0",
+                  "version": "1.2.0",
                   "commit": os.environ["RUNNERMESH_BUILD_COMMIT"],
                   "channel": os.environ["RUNNERMESH_BUILD_CHANNEL"],
                   "target": "aarch64-unknown-linux-gnu",
@@ -673,7 +673,7 @@ jobs:
           with open(sys.argv[5], "w", encoding="utf-8", newline="\n") as fh:
               json.dump(obj, fh, indent=2)
               fh.write("\n")
-          ' "$node_archive" "$node_archive_sha" "$agent_bin_sha" "$cli_bin_sha" "$node_out/runnermesh-node-1.1.0-linux-arm64.provenance.json"
+          ' "$node_archive" "$node_archive_sha" "$agent_bin_sha" "$cli_bin_sha" "$node_out/runnermesh-node-1.2.0-linux-arm64.provenance.json"
             rm -rf "$node_stage"
           fi
       - run: cargo test --all-targets
@@ -705,12 +705,12 @@ jobs:
           )
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: runnermesh-desktop-1.1.0-windows-x64-${{ needs.classify.outputs.head_sha }}
+          name: runnermesh-desktop-1.2.0-windows-x64-${{ needs.classify.outputs.head_sha }}
           path: |
-            target/artifacts/lrm-rc/runnermesh-desktop-1.1.0-windows-x64-dist.zip
-            target/artifacts/lrm-rc/runnermesh-desktop-1.1.0-windows-x64-dist.zip.sha256
-            target/artifacts/lrm-rc/runnermesh-1.1.0-windows-x64.zip
-            target/artifacts/lrm-rc/runnermesh-1.1.0-windows-x64.provenance.json
+            target/artifacts/lrm-rc/runnermesh-desktop-1.2.0-windows-x64-dist.zip
+            target/artifacts/lrm-rc/runnermesh-desktop-1.2.0-windows-x64-dist.zip.sha256
+            target/artifacts/lrm-rc/runnermesh-1.2.0-windows-x64.zip
+            target/artifacts/lrm-rc/runnermesh-1.2.0-windows-x64.provenance.json
             target/artifacts/lrm-rc/runnermesh-package.exe
             target/artifacts/lrm-rc/SHA256SUMS
           if-no-files-found: error
@@ -725,10 +725,10 @@ jobs:
           )
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: runnermesh-hub-1.1.0-linux-x64-${{ needs.classify.outputs.head_sha }}
+          name: runnermesh-hub-1.2.0-linux-x64-${{ needs.classify.outputs.head_sha }}
           path: |
-            target/artifacts/linux-hub-rc/runnermesh-hub-1.1.0-linux-x64.tar.gz
-            target/artifacts/linux-hub-rc/runnermesh-hub-1.1.0-linux-x64.provenance.json
+            target/artifacts/linux-hub-rc/runnermesh-hub-1.2.0-linux-x64.tar.gz
+            target/artifacts/linux-hub-rc/runnermesh-hub-1.2.0-linux-x64.provenance.json
             target/artifacts/linux-hub-rc/SHA256SUMS
           if-no-files-found: error
           retention-days: 30
@@ -742,10 +742,10 @@ jobs:
           )
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: runnermesh-node-1.1.0-linux-x64-${{ needs.classify.outputs.head_sha }}
+          name: runnermesh-node-1.2.0-linux-x64-${{ needs.classify.outputs.head_sha }}
           path: |
-            target/artifacts/linux-node-rc/runnermesh-node-1.1.0-linux-x64.tar.gz
-            target/artifacts/linux-node-rc/runnermesh-node-1.1.0-linux-x64.provenance.json
+            target/artifacts/linux-node-rc/runnermesh-node-1.2.0-linux-x64.tar.gz
+            target/artifacts/linux-node-rc/runnermesh-node-1.2.0-linux-x64.provenance.json
             target/artifacts/linux-node-rc/SHA256SUMS
           if-no-files-found: error
           retention-days: 30
@@ -759,10 +759,10 @@ jobs:
           )
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: runnermesh-hub-1.1.0-linux-arm64-${{ needs.classify.outputs.head_sha }}
+          name: runnermesh-hub-1.2.0-linux-arm64-${{ needs.classify.outputs.head_sha }}
           path: |
-            target/artifacts/linux-hub-arm64-rc/runnermesh-hub-1.1.0-linux-arm64.tar.gz
-            target/artifacts/linux-hub-arm64-rc/runnermesh-hub-1.1.0-linux-arm64.provenance.json
+            target/artifacts/linux-hub-arm64-rc/runnermesh-hub-1.2.0-linux-arm64.tar.gz
+            target/artifacts/linux-hub-arm64-rc/runnermesh-hub-1.2.0-linux-arm64.provenance.json
             target/artifacts/linux-hub-arm64-rc/SHA256SUMS
           if-no-files-found: error
           retention-days: 30
@@ -776,10 +776,10 @@ jobs:
           )
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: runnermesh-node-1.1.0-linux-arm64-${{ needs.classify.outputs.head_sha }}
+          name: runnermesh-node-1.2.0-linux-arm64-${{ needs.classify.outputs.head_sha }}
           path: |
-            target/artifacts/linux-node-arm64-rc/runnermesh-node-1.1.0-linux-arm64.tar.gz
-            target/artifacts/linux-node-arm64-rc/runnermesh-node-1.1.0-linux-arm64.provenance.json
+            target/artifacts/linux-node-arm64-rc/runnermesh-node-1.2.0-linux-arm64.tar.gz
+            target/artifacts/linux-node-arm64-rc/runnermesh-node-1.2.0-linux-arm64.provenance.json
             target/artifacts/linux-node-arm64-rc/SHA256SUMS
           if-no-files-found: error
           retention-days: 30

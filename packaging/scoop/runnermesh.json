@@ -1,0 +1,33 @@
+{
+  "version": "1.0.0",
+  "description": "Workstation-friendly GitHub Actions self-hosted runner governor and mesh controller (unsigned binaries; verify SHA256SUMS)",
+  "homepage": "https://github.com/jerry-devlab/runnermesh",
+  "license": "MIT",
+  "architecture": {
+    "64bit": {
+      "url": "https://github.com/jerry-devlab/runnermesh/releases/download/v1.0.0/runnermesh-desktop-1.0.0-windows-x64-dist.zip",
+      "hash": "ee397290421e3026b45fccdbd7b3d7fc0450397234322cd548c651e2d37ac451"
+    }
+  },
+  "bin": [
+    "Install.cmd",
+    "Uninstall.cmd",
+    "Launch-Desktop.cmd",
+    "runnermesh-package.exe"
+  ],
+  "notes": [
+    "Run `Install.cmd` to perform a transactional user-level installation into %LOCALAPPDATA%\\RunnerMesh with automatic rollback support.",
+    "Binaries are currently unsigned; Windows SmartScreen may prompt until code signing is enabled."
+  ],
+  "checkver": "github",
+  "autoupdate": {
+    "architecture": {
+      "64bit": {
+        "url": "https://github.com/jerry-devlab/runnermesh/releases/download/v$version/runnermesh-desktop-$version-windows-x64-dist.zip",
+        "hash": {
+          "url": "$url.sha256"
+        }
+      }
+    }
+  }
+}

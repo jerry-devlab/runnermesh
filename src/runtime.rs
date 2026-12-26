@@ -740,6 +740,8 @@ pub enum AgentCommand {
     RunnersStatus {
         local_runner_key: Option<String>,
     },
+    /// Read-only clean user-session runner onboarding & preflight guidance (v1.2).
+    GetRunnerOnboarding,
     AuthorizeOwnerMutation {
         request: crate::windows_scm_executor::TrustedOwnerAuthorizationRequest,
     },
@@ -782,6 +784,7 @@ pub enum AgentResponse {
     OwnerAuthorization(OwnerAuthorizationReport),
     AutoPolicySimulation(crate::AutoPolicySimulationResult),
     NodeSnapshot(crate::NodeSnapshot),
+    RunnerOnboarding(crate::RunnerOnboardingReport),
 }
 
 #[cfg(test)]

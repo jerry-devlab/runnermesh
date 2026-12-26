@@ -273,13 +273,17 @@ fn unix_uds_ipc_roundtrip_enforces_same_uid_permissions_and_single_instance_lock
     use std::os::unix::fs::PermissionsExt;
     use std::time::Duration;
 
-    let base = std::env::temp_dir().join(format!(
-        "runnermesh-v06a-uds-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let tmp_root = if cfg!(target_os = "macos") {
+        std::path::PathBuf::from("/private/tmp")
+    } else {
+        std::env::temp_dir()
+    };
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos()
+        % 1_000_000_000;
+    let base = tmp_root.join(format!("rm-v06a-{}-{nonce}", std::process::id()));
     let sock = base.join("run").join("agent.sock");
     let ep = IpcEndpoint::for_unix_socket_path(sock.clone());
 

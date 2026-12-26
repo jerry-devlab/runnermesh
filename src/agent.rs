@@ -4491,6 +4491,20 @@ where
             AgentCommand::RunnersConfigureAdmission { .. } => {
                 self.handle_configure_admission(command)
             }
+            AgentCommand::GetRunnerOnboarding => {
+                let snapshot = self.snapshot();
+                let records = match self.handle_runners_command(AgentCommand::RunnersList)? {
+                    AgentResponse::Runners(report) => report.records,
+                    _ => Vec::new(),
+                };
+                Ok(AgentResponse::RunnerOnboarding(
+                    crate::build_runner_onboarding_report(
+                        &snapshot,
+                        &records,
+                        std::env::consts::OS,
+                    ),
+                ))
+            }
             AgentCommand::AuthorizeOwnerMutation { request } => {
                 self.handle_authorize_owner_mutation(request)
             }

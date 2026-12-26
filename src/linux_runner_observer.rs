@@ -262,7 +262,135 @@ pub fn scan_linux_proc_entries() -> Result<Vec<LinuxProcEntry>, &'static str> {
     Ok(out)
 }
 
-/// Read-only `RunnerSource` implementation for Linux `/proc` + `.runner` observation.
+/// Computes a deterministic 64-bit FNV-1a hash of a BSD `ps` `lstart` timestamp string
+/// for PID-reuse verification on macOS.
+pub fn hash_macos_lstart(lstart: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for token in lstart.split_whitespace() {
+        for b in token.as_bytes() {
+            hash ^= u64::from(*b);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash ^= u64::from(b' ');
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Parses read-only macOS `/bin/ps -axo pid=,ppid=,uid=,rss=,lstart=,args=` output into `LinuxProcEntry`.
+pub fn parse_macos_ps_output(output: &str) -> Vec<LinuxProcEntry> {
+    let mut entries = Vec::new();
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut iter = trimmed.split_whitespace();
+        let (Some(pid_s), Some(ppid_s), Some(uid_s), Some(rss_s)) =
+            (iter.next(), iter.next(), iter.next(), iter.next())
+        else {
+            continue;
+        };
+        let (Ok(pid), Ok(ppid), Ok(uid), Ok(rss_kib)) = (
+            pid_s.parse::<u32>(),
+            ppid_s.parse::<u32>(),
+            uid_s.parse::<u32>(),
+            rss_s.parse::<u64>(),
+        ) else {
+            continue;
+        };
+        // BSD `lstart` emits 5 whitespace-separated fields: Day Mon DD HH:MM:SS YYYY.
+        let mut lstart_parts = Vec::with_capacity(5);
+        for _ in 0..5 {
+            let Some(tok) = iter.next() else {
+                break;
+            };
+            lstart_parts.push(tok);
+        }
+        if lstart_parts.len() != 5 {
+            continue;
+        }
+        let start_ticks = hash_macos_lstart(&lstart_parts.join(" "));
+        let cmdline: Vec<String> = iter.map(str::to_owned).collect();
+        if cmdline.is_empty() {
+            continue;
+        }
+        entries.push(LinuxProcEntry {
+            pid,
+            ppid,
+            uid,
+            start_ticks,
+            vm_rss_bytes: Some(rss_kib.saturating_mul(1024)),
+            cmdline,
+            cwd: None,
+        });
+    }
+    entries
+}
+
+/// Executes a read-only subprocess with `LC_ALL=C`, `stderr(null)`, concurrent bounded stdout
+/// draining (preventing OS pipe-buffer deadlock on large output), and a strict wall-clock timeout.
+#[cfg(target_os = "macos")]
+pub(crate) fn run_bounded_command_stdout(
+    program: &str,
+    args: &[&str],
+    timeout: std::time::Duration,
+    max_bytes: usize,
+) -> Option<String> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new(program)
+        .args(args)
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let stdout = child.stdout.take()?;
+    // Drain stdout concurrently on a helper thread so the child can never deadlock on a full pipe.
+    let reader_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut limited = stdout.take(max_bytes as u64);
+        let _ = limited.read_to_end(&mut buf);
+        buf
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let bytes = reader_handle.join().ok()?;
+    if !status.is_some_and(|s| s.success()) {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Scans read-only macOS process table via `/bin/ps` (bounded timeout, concurrent stdout drain, zero elevation).
+#[cfg(target_os = "macos")]
+pub fn scan_macos_proc_entries() -> Result<Vec<LinuxProcEntry>, &'static str> {
+    let stdout = run_bounded_command_stdout(
+        "/bin/ps",
+        &["-axo", "pid=,ppid=,uid=,rss=,lstart=,args="],
+        std::time::Duration::from_millis(800),
+        2 * 1024 * 1024,
+    )
+    .ok_or("macos-ps-unreadable")?;
+    Ok(parse_macos_ps_output(&stdout))
+}
+
+/// Read-only `RunnerSource` implementation for Linux `/proc` & macOS `ps` + `.runner` observation.
 #[derive(Clone, Debug)]
 pub struct LinuxRunnerSource {
     runner_home: Option<PathBuf>,
@@ -295,7 +423,27 @@ impl LinuxRunnerSource {
                 &entries,
             ))
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        {
+            let canonical_home = std::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
+            let entries = scan_macos_proc_entries().ok()?;
+            let current_uid = unsafe { libc::geteuid() };
+            let home_owned = crate::verify_path_and_ancestor_ownership(&canonical_home);
+            let work_owned = std::fs::read_to_string(canonical_home.join(".runner"))
+                .ok()
+                .and_then(|raw| parse_runner_metadata_json(&raw).ok())
+                .map(|m| {
+                    crate::verify_path_and_ancestor_ownership(&canonical_home.join(&m.work_folder))
+                })
+                .unwrap_or(false);
+            Some(classify_linux_runner_processes(
+                &canonical_home,
+                current_uid,
+                home_owned && work_owned,
+                &entries,
+            ))
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = home;
             None

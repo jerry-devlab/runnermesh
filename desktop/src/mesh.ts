@@ -209,9 +209,12 @@ export function environmentBadgeLabel(
       return locale === 'en' ? 'Linux Workstation' : 'Linux 工作站'
     case 'windows-workstation':
       return 'Windows'
+    case 'macos-workstation':
+      return 'macOS'
     default:
       if (os === 'windows') return 'Windows'
       if (os === 'linux') return 'Linux'
+      if (os === 'macos') return 'macOS'
       return locale === 'en' ? 'Unknown OS' : '未知系统'
   }
 }

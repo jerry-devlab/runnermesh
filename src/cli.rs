@@ -35,6 +35,9 @@ pub enum CliCommand {
         command: AgentCommand,
         json: bool,
     },
+    RunnersOnboarding {
+        json: bool,
+    },
     Mesh {
         subcommand: MeshCliSubcommand,
         hub_url: Option<String>,
@@ -728,6 +731,12 @@ fn parse_runners_cli(arguments: &[String]) -> Result<CliCommand, CliError> {
         .map(String::as_str)
         .filter(|argument| !matches!(*argument, "--json" | "--prepare" | "--when-idle" | "--all"))
         .collect();
+    if positional.as_slice() == ["runners", "onboarding"] {
+        if prepare_only || when_idle || all {
+            return Err(CliError::Usage);
+        }
+        return Ok(CliCommand::RunnersOnboarding { json });
+    }
     let command = match positional.as_slice() {
         ["runners", "list"] => AgentCommand::RunnersList,
         ["runners", "discover"] => AgentCommand::RunnersDiscover,
@@ -941,6 +950,14 @@ pub fn execute_cli(
                 render_json(&report)
             } else {
                 Ok(render_runners_text(&report))
+            }
+        }
+        CliCommand::RunnersOnboarding { json } => {
+            let report = request_runner_onboarding(transport)?;
+            if json {
+                render_json(&report)
+            } else {
+                Ok(crate::render_runner_onboarding_text(&report))
             }
         }
         CliCommand::Mesh {
@@ -1819,7 +1836,7 @@ impl fmt::Display for CliError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Usage => formatter.write_str(
-                "usage: status [--json] | doctor [--json] | mode <mode> | zen <on|off> | probe <list|enable|disable> | runner status | runners <list|discover|inspect|enroll|enable|disable|reconcile|forget|status> | budget <status|set|reset> [--json] | workflow audit [path] [--json] | update check [--channel-url <url>] [--json] | mesh <init-identity|register|viewer-setup|manager-setup|enable|disable|remote-control <enable|disable>|coordination <enable|disable|status|dry-run|evaluate|set-policy>|demand-signal|metrics|delete-credential|health|version|nodes|node|history|command|commands> [--hub-url <url>] [--credential-key <key>] [--json] | version",
+                "usage: status [--json] | doctor [--json] | mode <mode> | zen <on|off> | probe <list|enable|disable> | runner status | runners <list|discover|inspect|enroll|enable|disable|reconcile|forget|status|onboarding> | budget <status|set|reset> [--json] | workflow audit [path] [--json] | update check [--channel-url <url>] [--json] | mesh <init-identity|register|viewer-setup|manager-setup|enable|disable|remote-control <enable|disable>|coordination <enable|disable|status|dry-run|evaluate|set-policy>|demand-signal|metrics|delete-credential|health|version|nodes|node|history|command|commands> [--hub-url <url>] [--credential-key <key>] [--json] | version",
             ),
             Self::InvalidMode(error) => write!(formatter, "invalid mode: {error}"),
             Self::InvalidProbeId(error) => write!(formatter, "invalid probe ID: {error}"),
@@ -1872,7 +1889,8 @@ fn request_snapshot(
         | AgentResponse::InventoryStatuses(_)
         | AgentResponse::OwnerAuthorization(_)
         | AgentResponse::AutoPolicySimulation(_)
-        | AgentResponse::NodeSnapshot(_) => Err(CliError::UnexpectedResponse(
+        | AgentResponse::NodeSnapshot(_)
+        | AgentResponse::RunnerOnboarding(_) => Err(CliError::UnexpectedResponse(
             "a doctor/runners/owner-auth response for a snapshot command",
         )),
     }
@@ -1893,8 +1911,30 @@ fn request_runners(
         | AgentResponse::InventoryStatuses(_)
         | AgentResponse::OwnerAuthorization(_)
         | AgentResponse::AutoPolicySimulation(_)
-        | AgentResponse::NodeSnapshot(_) => Err(CliError::UnexpectedResponse(
+        | AgentResponse::NodeSnapshot(_)
+        | AgentResponse::RunnerOnboarding(_) => Err(CliError::UnexpectedResponse(
             "a non-runners response for a runners command",
+        )),
+    }
+}
+
+fn request_runner_onboarding(
+    transport: &impl AgentTransport,
+) -> Result<crate::RunnerOnboardingReport, CliError> {
+    match send(transport, AgentCommand::GetRunnerOnboarding)? {
+        AgentResponse::RunnerOnboarding(report) => Ok(report),
+        AgentResponse::Rejected { reason_code } => Err(CliError::AgentRejected(reason_code)),
+        AgentResponse::Snapshot(_)
+        | AgentResponse::Accepted { .. }
+        | AgentResponse::Doctor(_)
+        | AgentResponse::Runners(_)
+        | AgentResponse::RunnerLocations(_)
+        | AgentResponse::RunnerInventory(_)
+        | AgentResponse::InventoryStatuses(_)
+        | AgentResponse::OwnerAuthorization(_)
+        | AgentResponse::AutoPolicySimulation(_)
+        | AgentResponse::NodeSnapshot(_) => Err(CliError::UnexpectedResponse(
+            "a non-onboarding response for a runners onboarding command",
         )),
     }
 }
@@ -1912,7 +1952,8 @@ fn request_doctor(transport: &impl AgentTransport) -> Result<DoctorReport, CliEr
         | AgentResponse::InventoryStatuses(_)
         | AgentResponse::OwnerAuthorization(_)
         | AgentResponse::AutoPolicySimulation(_)
-        | AgentResponse::NodeSnapshot(_) => Err(CliError::UnexpectedResponse(
+        | AgentResponse::NodeSnapshot(_)
+        | AgentResponse::RunnerOnboarding(_) => Err(CliError::UnexpectedResponse(
             "a snapshot/runners/owner-auth response for a doctor command",
         )),
     }

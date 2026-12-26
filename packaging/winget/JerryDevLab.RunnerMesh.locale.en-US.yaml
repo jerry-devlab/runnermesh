@@ -1,0 +1,29 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+PackageIdentifier: JerryDevLab.RunnerMesh
+PackageVersion: 1.0.0
+PackageLocale: en-US
+Publisher: JerryDevLab
+PublisherUrl: https://github.com/jerry-devlab
+PublisherSupportUrl: https://github.com/jerry-devlab/runnermesh/issues
+PackageName: RunnerMesh
+PackageUrl: https://github.com/jerry-devlab/runnermesh
+License: MIT
+LicenseUrl: https://github.com/jerry-devlab/runnermesh/blob/main/LICENSE
+ShortDescription: Workstation-friendly GitHub Actions self-hosted runner governor and mesh controller
+Description: >-
+  RunnerMesh is a local-first GitHub Actions self-hosted runner governor and optional
+  multi-node mesh controller. It protects interactive work and gaming with automatic
+  admission withdrawal, non-destructive Windows Job Object CPU/EcoQoS throttling,
+  supply budgets, and offline workflow security auditing without ever force-killing
+  active CI jobs. Release binaries are currently unsigned (SmartScreen prompt expected
+  until EV code signing is added); always verify SHA256SUMS against the GitHub Release.
+Moniker: runnermesh
+Tags:
+  - github-actions
+  - self-hosted-runner
+  - ci-cd
+  - devops
+  - workstation
+ReleaseNotesUrl: https://github.com/jerry-devlab/runnermesh/releases/tag/v1.0.0
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0
