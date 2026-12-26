@@ -89,7 +89,7 @@ jobs:
     strategy:
       fail-fast: true
       matrix:
-        os: [windows-latest, ubuntu-latest, macos-15]
+        os: [windows-latest, ubuntu-latest, macos-latest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -677,7 +677,7 @@ jobs:
             rm -rf "$node_stage"
           fi
       - name: Build, smoke, and package macOS ARM64 headless Node
-        if: matrix.os == 'macos-15'
+        if: matrix.os == 'macos-latest'
         shell: bash
         env:
           RUNNERMESH_BUILD_COMMIT: ${{ needs.classify.outputs.head_sha }}
@@ -919,7 +919,7 @@ jobs:
           compression-level: 0
       - name: Upload verified one-build macOS ARM64 headless Node RC bundle
         if: >-
-          matrix.os == 'macos-15' && (
+          matrix.os == 'macos-latest' && (
             (github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/feat/lrm-productization')) ||
             (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (github.base_ref == 'main' || github.base_ref == 'feat/lrm-productization')) ||
             (github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/feat/lrm-productization'))

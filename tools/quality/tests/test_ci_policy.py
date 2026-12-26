@@ -20,7 +20,7 @@ class CiPolicyTests(unittest.TestCase):
         )
         self.assertTrue(decision.code_ci_required)
         workflow = Path(".github/workflows/ci.yml").read_text(encoding="utf-8")
-        self.assertIn("os: [windows-latest, ubuntu-latest, macos-15]", workflow)
+        self.assertIn("os: [windows-latest, ubuntu-latest, macos-latest]", workflow)
 
     def test_code_main_push_runs_both_matrix_operating_systems(self) -> None:
         decision = decide_ci_jobs("push", ChangeClass.RUST_OR_RUNTIME_CHANGE)

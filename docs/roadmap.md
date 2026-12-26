@@ -157,7 +157,7 @@ Executable Goal: [RM-V10-GA-READINESS-AND-CONTRACT-FREEZE-001](../goals/RM-V10-G
 ## v1.1 & v1.2 — Friction Reduction, OSS CI Safety & macOS Apple Silicon Node (`SOURCE_CI_PASS`)
 
 - [x] **v1.1.0**: Opt-in local Supply Budget & Thermal Cooldown (`src/budget_guard.rs`, `runnermesh budget`, Desktop UI), offline GitHub Actions static security & PR-flood auditor (`runnermesh workflow audit`), official dual-track OSS CI & demand-signal bridge workflow templates (`templates/workflows/`), Grafana/Prometheus monitoring pack (`monitoring/`), and verified release catalog (`packaging/channel/stable.json`).
-- [x] **v1.2.0**: Read-only User-Session Runner Guided Onboarding (`src/runner_onboarding.rs`, `runnermesh runners onboarding`, Desktop guide), macOS Apple Silicon (`aarch64-apple-darwin`) headless Node (`macos-workstation`, `packaging/macos-node/`, native `macos-15` CI build/smoke/package), and WinGet / Scoop package manager manifests (`packaging/winget/`, `packaging/scoop/`).
+- [x] **v1.2.0**: Read-only User-Session Runner Guided Onboarding (`src/runner_onboarding.rs`, `runnermesh runners onboarding`, Desktop guide), macOS Apple Silicon (`aarch64-apple-darwin`) headless Node (`macos-workstation`, `packaging/macos-node/`, native `macos-latest` CI build/smoke/package), and WinGet / Scoop package manager manifests (`packaging/winget/`, `packaging/scoop/`).
 - [ ] Explicitly deferred beyond `v1.2`: D1 cross-controller handoff, Headscale/Tailscale overlay automation, untrusted public-fork ephemeral VM/container execution, macOS Desktop GUI / Apple notarization, Windows EV code signing, Web Console, and non-GitHub CI backends.
 
 ## Engineering governance and estimates
