@@ -789,7 +789,15 @@ fn path_kind_state(path: &Path, directory: bool) -> EvidenceState {
     let mut leaf = None;
     for (index, ancestor) in path.ancestors().enumerate() {
         match ancestor.symlink_metadata() {
-            Ok(metadata) if metadata_is_link_or_reparse(&metadata) => return EvidenceState::Fail,
+            Ok(metadata)
+                if metadata_is_link_or_reparse(&metadata)
+                    && !(index > 0
+                        && crate::installation::is_macos_sealed_root_symlink(
+                            ancestor, &metadata,
+                        )) =>
+            {
+                return EvidenceState::Fail
+            }
             Ok(metadata) if index == 0 => leaf = Some(metadata),
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {

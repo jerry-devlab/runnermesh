@@ -2938,6 +2938,38 @@ fn replace_file(temporary: &Path, destination: &Path) -> io::Result<()> {
     fs::rename(temporary, destination)
 }
 
+/// Returns `true` strictly for Apple's immutable root-owned Darwin Sealed System Volume
+/// root compatibility symlinks (`/var -> private/var`, `/tmp -> private/tmp`, `/etc -> private/etc`)
+/// so standard macOS paths (including `$TMPDIR` under `/var/folders/...`) do not false-positive
+/// as user-writable ownership drift, while every user-created symlink still fails closed.
+#[cfg(target_os = "macos")]
+pub(crate) fn is_macos_sealed_root_symlink(path: &Path, metadata: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    if !metadata.file_type().is_symlink() || metadata.uid() != 0 {
+        return false;
+    }
+    let expected = if path == Path::new("/var") {
+        "private/var"
+    } else if path == Path::new("/tmp") {
+        "private/tmp"
+    } else if path == Path::new("/etc") {
+        "private/etc"
+    } else {
+        return false;
+    };
+    let Ok(target) = fs::read_link(path) else {
+        return false;
+    };
+    let target_str = target.to_string_lossy();
+    let normalized = target_str.trim_start_matches('/');
+    normalized == expected
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn is_macos_sealed_root_symlink(_path: &Path, _metadata: &fs::Metadata) -> bool {
+    false
+}
+
 pub(crate) fn is_reparse_point(path: &Path) -> Result<bool, InstallError> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => {
@@ -2947,7 +2979,7 @@ pub(crate) fn is_reparse_point(path: &Path) -> Result<bool, InstallError> {
                 Ok(metadata.file_type().is_symlink() || metadata.file_attributes() & 0x400 != 0)
             }
             #[cfg(not(windows))]
-            Ok(metadata.file_type().is_symlink())
+            Ok(metadata.file_type().is_symlink() && !is_macos_sealed_root_symlink(path, &metadata))
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(InstallError::io(error)),
