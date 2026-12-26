@@ -89,7 +89,7 @@ jobs:
     strategy:
       fail-fast: true
       matrix:
-        os: [windows-latest, ubuntu-latest, macos-latest]
+        os: [windows-latest, ubuntu-latest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -676,139 +676,6 @@ jobs:
           ' "$node_archive" "$node_archive_sha" "$agent_bin_sha" "$cli_bin_sha" "$node_out/runnermesh-node-1.2.0-linux-arm64.provenance.json"
             rm -rf "$node_stage"
           fi
-      - name: Build, smoke, and package macOS ARM64 headless Node
-        if: matrix.os == 'macos-latest'
-        shell: bash
-        env:
-          RUNNERMESH_BUILD_COMMIT: ${{ needs.classify.outputs.head_sha }}
-          RUNNERMESH_BUILD_CHANNEL: ${{ steps.rc-eligibility.outputs.channel }}
-          TRUSTED_RC: ${{ steps.rc-eligibility.outputs.trusted }}
-        run: |
-          set -euo pipefail
-          cargo build --locked --release --bins
-
-          agent_bin="$PWD/target/release/runnermesh-agent"
-          cli_bin="$PWD/target/release/runnermesh"
-          test -x "$agent_bin"
-          test -x "$cli_bin"
-
-          # Verify Mach-O arm64 architecture and zero dynamic OpenSSL ABI linkage.
-          for bin in "$agent_bin" "$cli_bin"; do
-            file_out="$(file "$bin")"
-            echo "$file_out"
-            echo "$file_out" | grep -qi 'arm64'
-            if otool -L "$bin" | grep -E 'libssl|libcrypto' >/dev/null 2>&1; then
-              echo "Unexpected OpenSSL linkage in macOS binary: $bin" >&2
-              otool -L "$bin" >&2
-              exit 1
-            fi
-          done
-
-          ver_json="$("$agent_bin" --version)"
-          echo "$ver_json"
-          python3 -c '
-          import json, os, sys
-          d = json.loads(sys.argv[1])
-          assert d["version"] == "1.2.0", d
-          assert d["commit"] == os.environ["RUNNERMESH_BUILD_COMMIT"], d
-          assert d["channel"] == os.environ["RUNNERMESH_BUILD_CHANNEL"], d
-          assert d["target"] == "aarch64-apple-darwin", d
-          ' "$ver_json"
-
-          cli_ver="$("$cli_bin" --version)"
-          echo "$cli_ver"
-          [[ "$cli_ver" == *"1.2.0"* ]]
-
-          # Isolated macOS UDS loopback smoke + onboarding preflight + SIGTERM graceful exit
-          smoke_dir="$(mktemp -d "/private/tmp/rm-mac-XXXXXX")"
-          trap 'rm -rf "$smoke_dir"' EXIT
-          smoke_cfg="$smoke_dir/agent.json"
-          smoke_state="$smoke_dir/st"
-          smoke_sock="$smoke_dir/run/a.sock"
-          cp "$PWD/packaging/macos-node/config.example.json" "$smoke_cfg"
-
-          "$agent_bin" --config "$smoke_cfg" --state-dir "$smoke_state" --socket "$smoke_sock" --node-profile macos-workstation &
-          agent_pid=$!
-          for _ in $(seq 1 40); do
-            if [[ -S "$smoke_sock" ]]; then
-              break
-            fi
-            sleep 0.1
-          done
-          test -S "$smoke_sock"
-
-          status_json="$("$cli_bin" --socket "$smoke_sock" status --json)"
-          python3 -c '
-          import json, sys
-          d = json.loads(sys.argv[1])
-          assert d["build"]["version"] == "1.2.0", d
-          assert d["host_environment"] == "macos-workstation", d
-          assert d["mesh_config"]["enabled"] is False, d
-          ' "$status_json"
-
-          onboard_json="$("$cli_bin" --socket "$smoke_sock" runners onboarding --json)"
-          python3 -c '
-          import json, sys
-          d = json.loads(sys.argv[1])
-          assert d["host_os"] == "macos", d
-          assert d["readiness"] == "NEEDS_USER_SESSION_RUNNER", d
-          assert len(d["steps"]) >= 3, d
-          ' "$onboard_json"
-
-          kill -TERM "$agent_pid"
-          wait "$agent_pid"
-          test ! -e "$smoke_sock"
-
-          if [[ "$TRUSTED_RC" == "true" ]]; then
-            pkg_out="$PWD/target/artifacts/macos-node-arm64-rc"
-            stage_dir="$(mktemp -d "${RUNNER_TEMP}/runnermesh-mac-stage-XXXXXX")"
-            mkdir -p "$pkg_out"
-            cp "$agent_bin" "$stage_dir/runnermesh-agent"
-            cp "$cli_bin" "$stage_dir/runnermesh"
-            chmod 0755 "$stage_dir/runnermesh-agent" "$stage_dir/runnermesh"
-            for f in com.runnermesh.agent.plist config.example.json README-MACOS-NODE.md; do
-              cp "$PWD/packaging/macos-node/$f" "$stage_dir/$f"
-            done
-
-            archive_name="runnermesh-node-1.2.0-macos-arm64.tar.gz"
-            archive_path="$pkg_out/$archive_name"
-            tar -C "$stage_dir" -czf "$archive_path" \
-              runnermesh-agent runnermesh com.runnermesh.agent.plist config.example.json README-MACOS-NODE.md
-
-            members="$(tar -tzf "$archive_path" | LC_ALL=C sort)"
-            expected_members="$(printf 'README-MACOS-NODE.md\ncom.runnermesh.agent.plist\nconfig.example.json\nrunnermesh\nrunnermesh-agent')"
-            if [[ "$members" != "$expected_members" ]]; then
-              echo "Unexpected macOS ARM64 Node tarball members: $members" >&2
-              exit 1
-            fi
-
-            archive_sha="$(shasum -a 256 "$archive_path" | awk '{print $1}')"
-            agent_sha="$(shasum -a 256 "$agent_bin" | awk '{print $1}')"
-            cli_sha="$(shasum -a 256 "$cli_bin" | awk '{print $1}')"
-            printf '%s  %s\n' "$archive_sha" "$archive_name" > "$pkg_out/SHA256SUMS"
-            python3 -c '
-          import json, os, sys
-          obj = {
-              "schema_version": 1,
-              "archive": sys.argv[1],
-              "archive_sha256": sys.argv[2],
-              "binaries": {
-                  "runnermesh-agent": sys.argv[3],
-                  "runnermesh": sys.argv[4],
-              },
-              "provenance": {
-                  "version": "1.2.0",
-                  "commit": os.environ["RUNNERMESH_BUILD_COMMIT"],
-                  "channel": os.environ["RUNNERMESH_BUILD_CHANNEL"],
-                  "target": "aarch64-apple-darwin",
-              },
-          }
-          with open(sys.argv[5], "w", encoding="utf-8", newline="\n") as fh:
-              json.dump(obj, fh, indent=2)
-              fh.write("\n")
-          ' "$archive_name" "$archive_sha" "$agent_sha" "$cli_sha" "$pkg_out/runnermesh-node-1.2.0-macos-arm64.provenance.json"
-            rm -rf "$stage_dir"
-          fi
       - run: cargo test --all-targets
       - run: cargo clippy --all-targets --all-features -- -D warnings
       - name: Build and execute installed Windows release smoke
@@ -914,23 +781,6 @@ jobs:
             target/artifacts/linux-node-arm64-rc/runnermesh-node-1.2.0-linux-arm64.tar.gz
             target/artifacts/linux-node-arm64-rc/runnermesh-node-1.2.0-linux-arm64.provenance.json
             target/artifacts/linux-node-arm64-rc/SHA256SUMS
-          if-no-files-found: error
-          retention-days: 30
-          compression-level: 0
-      - name: Upload verified one-build macOS ARM64 headless Node RC bundle
-        if: >-
-          matrix.os == 'macos-latest' && (
-            (github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/feat/lrm-productization')) ||
-            (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (github.base_ref == 'main' || github.base_ref == 'feat/lrm-productization')) ||
-            (github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/feat/lrm-productization'))
-          )
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: runnermesh-node-1.2.0-macos-arm64-${{ needs.classify.outputs.head_sha }}
-          path: |
-            target/artifacts/macos-node-arm64-rc/runnermesh-node-1.2.0-macos-arm64.tar.gz
-            target/artifacts/macos-node-arm64-rc/runnermesh-node-1.2.0-macos-arm64.provenance.json
-            target/artifacts/macos-node-arm64-rc/SHA256SUMS
           if-no-files-found: error
           retention-days: 30
           compression-level: 0

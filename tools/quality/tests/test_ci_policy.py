@@ -20,7 +20,11 @@ class CiPolicyTests(unittest.TestCase):
         )
         self.assertTrue(decision.code_ci_required)
         workflow = Path(".github/workflows/ci.yml").read_text(encoding="utf-8")
-        self.assertIn("os: [windows-latest, ubuntu-latest, macos-latest]", workflow)
+        self.assertIn("os: [windows-latest, ubuntu-latest]", workflow)
+        macos_wf = Path(".github/workflows/macos-node.yml").read_text(encoding="utf-8")
+        self.assertIn("runs-on: macos-latest", macos_wf)
+        self.assertIn("aarch64-apple-darwin", macos_wf)
+        self.assertIn("LC_ALL=C sort", macos_wf)
 
     def test_code_main_push_runs_both_matrix_operating_systems(self) -> None:
         decision = decide_ci_jobs("push", ChangeClass.RUST_OR_RUNTIME_CHANGE)
