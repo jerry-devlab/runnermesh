@@ -1622,7 +1622,11 @@ impl MeshNodeSnapshotUpload {
         if let Some(env) = self.host.environment.as_deref() {
             if !matches!(
                 env,
-                "windows-workstation" | "linux-server" | "linux-wsl2" | "linux-workstation"
+                "windows-workstation"
+                    | "linux-server"
+                    | "linux-wsl2"
+                    | "linux-workstation"
+                    | "macos-workstation"
             ) {
                 return Err("mesh-host-field-invalid");
             }
@@ -2047,6 +2051,14 @@ mod tests {
         v06.resource_capabilities.cgroup_v2_memory_high = Some("SUPPORTED".to_owned());
         v06.resource_capabilities.cgroup_v2_delegation = Some("SUPPORTED".to_owned());
         assert!(v06.validate().is_ok());
+
+        // 2b. A 1.2.1 macOS Apple Silicon payload validates cleanly.
+        let mut mac = v06.clone();
+        mac.agent_version = "1.2.1".to_owned();
+        mac.host.os = "macos".to_owned();
+        mac.host.arch = "aarch64".to_owned();
+        mac.host.environment = Some("macos-workstation".to_owned());
+        assert!(mac.validate().is_ok());
 
         // Reject invalid environment token.
         let mut bad_env = v06.clone();

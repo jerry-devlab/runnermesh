@@ -288,6 +288,7 @@ fn sanitize_environment_label(raw: Option<&str>) -> &'static str {
         Some("linux-server") => "linux-server",
         Some("linux-wsl2") => "linux-wsl2",
         Some("linux-workstation") => "linux-workstation",
+        Some("macos-workstation") => "macos-workstation",
         _ => "unknown",
     }
 }

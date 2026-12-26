@@ -4,6 +4,10 @@ All notable milestones of RunnerMesh are documented here. Qualification states e
 
 ---
 
+## `v1.2.1` — Full 6-Platform Release (`macos-workstation` Protocol Allowlist & Hub Metrics Fix)
+
+- **macOS Apple Silicon Mesh Protocol & Hub `/metrics` Completion**: Added `"macos-workstation"` to `MeshHostSummary::validate()` in `crates/protocol` and `sanitize_environment_label()` in `hub/src/db.rs`, completing full `macOS ARM64 Node` CI verification and enabling 6-platform verified hosted release assets (Windows x64 Desktop, Linux x64/ARM64 Hub, Linux x64/ARM64 Node, macOS ARM64 Node).
+
 ## `v1.2.0` — User-Session Runner Onboarding, macOS Apple Silicon Node & Package Manager Manifests (`SOURCE_CI_PASS`)
 
 - **Clean User-Session Runner Guided Onboarding & Preflight (`src/runner_onboarding.rs`, `runnermesh runners onboarding`, Desktop Runners UI)**: Strictly read-only preflight analyzer classifying `READY_USER_SESSION` / `NEEDS_USER_SESSION_RUNNER` / `EXTERNAL_SERVICE_OBSERVE_ONLY` / `MIXED_OBSERVE_ONLY_AND_MANAGED` and generating OS-tailored, reversible, zero-PAT setup steps for adding standard user-session runners without touching existing Windows Services.
