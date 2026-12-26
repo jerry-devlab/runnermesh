@@ -662,16 +662,15 @@ fn verify_pid_start_ticks_matches(pid: u32, expected_start_ticks: u64) -> bool {
     }
     #[cfg(target_os = "macos")]
     {
-        let Ok(output) = std::process::Command::new("/bin/ps")
-            .args(["-p", &pid.to_string(), "-o", "lstart="])
-            .output()
-        else {
+        let pid_str = pid.to_string();
+        let Some(text) = crate::linux_runner_observer::run_bounded_command_stdout(
+            "/bin/ps",
+            &["-p", &pid_str, "-o", "lstart="],
+            std::time::Duration::from_millis(500),
+            4096,
+        ) else {
             return false;
         };
-        if !output.status.success() {
-            return false;
-        }
-        let text = String::from_utf8_lossy(&output.stdout);
         let trimmed = text.trim();
         !trimmed.is_empty()
             && crate::linux_runner_observer::hash_macos_lstart(trimmed) == expected_start_ticks

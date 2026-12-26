@@ -328,16 +328,35 @@ pub fn parse_macos_ps_output(output: &str) -> Vec<LinuxProcEntry> {
     entries
 }
 
-/// Scans read-only macOS process table via `/bin/ps` (bounded timeout, zero elevation).
+/// Executes a read-only subprocess with `LC_ALL=C`, `stderr(null)`, concurrent bounded stdout
+/// draining (preventing OS pipe-buffer deadlock on large output), and a strict wall-clock timeout.
 #[cfg(target_os = "macos")]
-pub fn scan_macos_proc_entries() -> Result<Vec<LinuxProcEntry>, &'static str> {
-    let mut child = std::process::Command::new("/bin/ps")
-        .args(["-axo", "pid=,ppid=,uid=,rss=,lstart=,args="])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
+pub(crate) fn run_bounded_command_stdout(
+    program: &str,
+    args: &[&str],
+    timeout: std::time::Duration,
+    max_bytes: usize,
+) -> Option<String> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new(program)
+        .args(args)
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
         .spawn()
-        .map_err(|_| "macos-ps-unreadable")?;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(800);
+        .ok()?;
+    let stdout = child.stdout.take()?;
+    // Drain stdout concurrently on a helper thread so the child can never deadlock on a full pipe.
+    let reader_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut limited = stdout.take(max_bytes as u64);
+        let _ = limited.read_to_end(&mut buf);
+        buf
+    });
+    let deadline = std::time::Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break Some(st),
@@ -351,15 +370,23 @@ pub fn scan_macos_proc_entries() -> Result<Vec<LinuxProcEntry>, &'static str> {
             }
         }
     };
-    let Some(st) = status.filter(|s| s.success()) else {
-        return Err("macos-ps-unreadable");
-    };
-    let _ = st;
-    let mut stdout = String::new();
-    if let Some(out) = child.stdout.take() {
-        use std::io::Read;
-        let _ = out.take(2 * 1024 * 1024).read_to_string(&mut stdout);
+    let bytes = reader_handle.join().ok()?;
+    if !status.is_some_and(|s| s.success()) {
+        return None;
     }
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Scans read-only macOS process table via `/bin/ps` (bounded timeout, concurrent stdout drain, zero elevation).
+#[cfg(target_os = "macos")]
+pub fn scan_macos_proc_entries() -> Result<Vec<LinuxProcEntry>, &'static str> {
+    let stdout = run_bounded_command_stdout(
+        "/bin/ps",
+        &["-axo", "pid=,ppid=,uid=,rss=,lstart=,args="],
+        std::time::Duration::from_millis(800),
+        2 * 1024 * 1024,
+    )
+    .ok_or("macos-ps-unreadable")?;
     Ok(parse_macos_ps_output(&stdout))
 }
 

@@ -7,7 +7,7 @@ This bundle provides the headless `runnermesh-agent` and `runnermesh` CLI for **
 - **Standard-user execution (zero root)**: runs inside your normal macOS user session (`LaunchAgent` or foreground shell).
 - **Zero OpenSSL ABI dependency**: uses pure-Rust `rustls` HTTPS for both RunnerMesh Hub communication and GitHub `runnermesh-admit` admission control.
 - **IPC security**: Unix Domain Socket (`0700`/`0600`) authenticated via `getpeereid()` matching your exact effective UID.
-- **Credential security**: protected `0700`/`0600` non-symlink credential store under `~/.config/runnermesh/credentials` (never prints or logs raw tokens).
+- **Credential security**: protected `0700`/`0600` non-symlink credential store under `~/.local/state/runnermesh/credentials` (or `$XDG_STATE_HOME/runnermesh/credentials`; never prints or logs raw tokens).
 - **Read-only host probes**: `getloadavg()`, `hw.memsize` / `vm_stat`, AC/Battery power via `pmset -g batt`, and read-only `ps` + `.runner` runner process observation.
 - **Resource coexistence**: supports non-destructive POSIX `nice`/`setpriority` priority lowering on same-UID `Runner.Worker` processes without ever killing active CI jobs. Hard OS-level CPU percentage caps are honestly reported as `UNSUPPORTED` on macOS (unlike Windows Job Objects and Linux cgroup v2).
 - **Unsigned binary notice**: release binaries are currently not Apple Developer notarized. After verifying `SHA256SUMS` against the official GitHub Release, remove the macOS quarantine attribute only if you trust the verified artifact (`xattr -d com.apple.quarantine ./runnermesh-agent ./runnermesh`).

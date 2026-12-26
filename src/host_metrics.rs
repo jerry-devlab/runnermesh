@@ -361,22 +361,34 @@ pub fn parse_macos_vm_stat_available_mib(output: &str) -> Option<u64> {
 }
 
 #[cfg(target_os = "macos")]
+fn read_macos_total_memory_mib() -> Option<u64> {
+    let mut memsize: u64 = 0;
+    let mut size = std::mem::size_of::<u64>();
+    let rc = unsafe {
+        libc::sysctlbyname(
+            c"hw.memsize".as_ptr(),
+            (&mut memsize as *mut u64).cast::<libc::c_void>(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 || size != std::mem::size_of::<u64>() || memsize == 0 {
+        return None;
+    }
+    Some(memsize / (1024 * 1024))
+}
+
+#[cfg(target_os = "macos")]
 fn read_host_memory_mib() -> (Option<u64>, Option<u64>) {
-    let total_mib = std::process::Command::new("/usr/sbin/sysctl")
-        .args(["-n", "hw.memsize"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .map(|bytes| bytes / (1024 * 1024))
-        .filter(|&mib| mib > 0);
-    let avail_mib = std::process::Command::new("/usr/bin/vm_stat")
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .and_then(|s| parse_macos_vm_stat_available_mib(&s));
+    let total_mib = read_macos_total_memory_mib();
+    let avail_mib = crate::linux_runner_observer::run_bounded_command_stdout(
+        "/usr/bin/vm_stat",
+        &[],
+        std::time::Duration::from_millis(500),
+        64 * 1024,
+    )
+    .and_then(|s| parse_macos_vm_stat_available_mib(&s));
     match (total_mib, avail_mib) {
         (Some(t), Some(a)) => (Some(t), Some(a.min(t))),
         (total, avail) => (total, avail),

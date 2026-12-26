@@ -213,12 +213,12 @@ pub fn probe_linux_workstation_power(now_ms: u64) -> PowerEvidence {
     }
     #[cfg(target_os = "macos")]
     {
-        let Ok(mut child) = std::process::Command::new("/usr/bin/pmset")
-            .args(["-g", "batt"])
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-        else {
+        let Some(stdout) = crate::linux_runner_observer::run_bounded_command_stdout(
+            "/usr/bin/pmset",
+            &["-g", "batt"],
+            std::time::Duration::from_millis(500),
+            8 * 1024,
+        ) else {
             return PowerEvidence {
                 validity: ObservationValidity::Unavailable,
                 source: PowerSourceState::Unavailable,
@@ -227,34 +227,6 @@ pub fn probe_linux_workstation_power(now_ms: u64) -> PowerEvidence {
                 reason_code: Some(static_reason("macos-power-probe-unavailable")),
             };
         };
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(st)) => break Some(st),
-                Ok(None) if std::time::Instant::now() < deadline => {
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-                _ => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break None;
-                }
-            }
-        };
-        let Some(status) = status.filter(|st| st.success()) else {
-            return PowerEvidence {
-                validity: ObservationValidity::Unavailable,
-                source: PowerSourceState::Unavailable,
-                battery_percent: None,
-                observed_at_ms: now_ms,
-                reason_code: Some(static_reason("macos-power-probe-unavailable")),
-            };
-        };
-        let mut stdout = String::new();
-        if let Some(out) = child.stdout.take() {
-            use std::io::Read;
-            let _ = out.take(4096).read_to_string(&mut stdout);
-        }
         parse_macos_pmset_batt(&stdout, now_ms)
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]

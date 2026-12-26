@@ -191,7 +191,7 @@ fn build_windows_steps(readiness: OnboardingReadiness, root: &str) -> Vec<Onboar
             description_en: "Save a fine-grained PAT (`Administration: Read & Write` on target repo) into Windows Credential Manager and pass only the opaque key name to RunnerMesh. Raw PATs never enter config files or Desktop UI.".to_owned(),
             description_zh: "将细粒度 PAT（目标仓库 Administration 读写权限）存入 Windows 凭据管理器，仅向 RunnerMesh 传递凭据键名；明文 PAT 绝不写入配置文件或前端界面。".to_owned(),
             command: Some(format!(
-                "cmdkey /generic:{DEFAULT_SUGGESTED_ADMISSION_CREDENTIAL_KEY} /user:github-pat /pass:<FINE_GRAINED_PAT> && runnermesh runners configure-admission <RUNNER_KEY> --managed --credential-key {DEFAULT_SUGGESTED_ADMISSION_CREDENTIAL_KEY}"
+                "cmdkey /generic:{DEFAULT_SUGGESTED_ADMISSION_CREDENTIAL_KEY} /user:github-pat /pass && runnermesh runners configure-admission <RUNNER_KEY> --managed-admission on --credential-key {DEFAULT_SUGGESTED_ADMISSION_CREDENTIAL_KEY}"
             )),
             reversible_note_en: Some(format!("Remove anytime with `cmdkey /delete:{DEFAULT_SUGGESTED_ADMISSION_CREDENTIAL_KEY}`.")),
             reversible_note_zh: Some(format!("随时可执行 `cmdkey /delete:{DEFAULT_SUGGESTED_ADMISSION_CREDENTIAL_KEY}` 清除凭据。")),
@@ -497,5 +497,28 @@ mod tests {
         assert!(text.contains("EXTERNAL_SERVICE_OBSERVE_ONLY"));
         assert!(!text.contains("ghp_"));
         assert!(!text.contains("github_pat_"));
+        assert!(!text.contains("/pass:<"));
+
+        // Verify the generated `runnermesh runners configure-admission ...` subcommand parses cleanly via parse_cli().
+        let bind_step = ext_only
+            .steps
+            .iter()
+            .find(|s| s.step_id == "bind-credential-ref")
+            .expect("bind-credential-ref step");
+        let cmd_str = bind_step.command.as_deref().expect("command present");
+        let rm_part = cmd_str
+            .split("&&")
+            .nth(1)
+            .expect("runnermesh subcommand after &&")
+            .trim();
+        let cli_args: Vec<String> = rm_part
+            .split_whitespace()
+            .skip(1) // drop `runnermesh`
+            .map(str::to_owned)
+            .collect();
+        assert!(
+            crate::parse_cli(&cli_args).is_ok(),
+            "generated onboarding CLI command must parse cleanly: {cli_args:?}"
+        );
     }
 }
