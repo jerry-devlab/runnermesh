@@ -1,4 +1,4 @@
-# RunnerMesh Headless Hub `1.0.0-rc.1` (Linux x64 / ARM64)
+# RunnerMesh Headless Hub `1.0.0` (Linux x64 / ARM64)
 
 Pure server-side headless observation, opt-in bounded remote management, capacity coordination, demand elasticity, and authenticated redacted Prometheus `/metrics` Hub for RunnerMesh `v1.0`.
 
@@ -13,18 +13,18 @@ Pure server-side headless observation, opt-in bounded remote management, capacit
 - `hub.example.json` — Default loopback configuration (`127.0.0.1:8787`, `/var/lib/runnermesh-hub`).
 - `README-HUB.md` — Operator setup, TLS boundary, provisioning, backup/restore, and upgrade guide.
 
-Outer release distribution also includes `SHA256SUMS` and `runnermesh-hub-1.0.0-rc.1-linux-x64.provenance.json`.
+Outer release distribution also includes `SHA256SUMS` and `runnermesh-hub-1.0.0-linux-x64.provenance.json`.
 
 ## 1. Verify Checksums and Provenance
 
 ```bash
 sha256sum -c SHA256SUMS
-cat runnermesh-hub-1.0.0-rc.1-linux-x64.provenance.json
-tar -xzf runnermesh-hub-1.0.0-rc.1-linux-x64.tar.gz
+cat runnermesh-hub-1.0.0-linux-x64.provenance.json
+tar -xzf runnermesh-hub-1.0.0-linux-x64.tar.gz
 ./runnermesh-hub version
 ```
 
-Confirm that `version`, `commit` (40-character SHA), `channel`, and `target` (`x86_64-unknown-linux-gnu`) match `runnermesh-hub-1.0.0-rc.1-linux-x64.provenance.json`.
+Confirm that `version`, `commit` (40-character SHA), `channel`, and `target` (`x86_64-unknown-linux-gnu`) match `runnermesh-hub-1.0.0-linux-x64.provenance.json`.
 
 ## 2. TLS and Network Boundary
 
