@@ -392,7 +392,7 @@ jobs:
             tar -C "$stage_dir" -czf "$archive_path" runnermesh-hub runnermesh-hub.service hub.example.json README-HUB.md
 
             # Assert headless boundary: tarball contains exact 4 expected files and zero Web/Windows assets
-            members="$(tar -tzf "$archive_path" | sort)"
+            members="$(tar -tzf "$archive_path" | LC_ALL=C sort)"
             expected_members="$(printf 'README-HUB.md\nhub.example.json\nrunnermesh-hub\nrunnermesh-hub.service')"
             if [[ "$members" != "$expected_members" ]]; then
               echo "Unexpected Linux Hub tarball members: $members" >&2
@@ -515,7 +515,7 @@ jobs:
             tar -C "$stage_dir" -czf "$archive_path" \
               runnermesh-agent runnermesh runnermesh-node.service runnermesh-runners.slice config.example.json README-LINUX-NODE.md
 
-            members="$(tar -tzf "$archive_path" | sort)"
+            members="$(tar -tzf "$archive_path" | LC_ALL=C sort)"
             expected_members="$(printf 'README-LINUX-NODE.md\nconfig.example.json\nrunnermesh\nrunnermesh-agent\nrunnermesh-node.service\nrunnermesh-runners.slice')"
             if [[ "$members" != "$expected_members" ]]; then
               echo "Unexpected Linux Node tarball members: $members" >&2
@@ -775,7 +775,7 @@ jobs:
             tar -C "$stage_dir" -czf "$archive_path" \
               runnermesh-agent runnermesh com.runnermesh.agent.plist config.example.json README-MACOS-NODE.md
 
-            members="$(tar -tzf "$archive_path" | sort)"
+            members="$(tar -tzf "$archive_path" | LC_ALL=C sort)"
             expected_members="$(printf 'README-MACOS-NODE.md\ncom.runnermesh.agent.plist\nconfig.example.json\nrunnermesh\nrunnermesh-agent')"
             if [[ "$members" != "$expected_members" ]]; then
               echo "Unexpected macOS ARM64 Node tarball members: $members" >&2
