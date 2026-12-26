@@ -1,0 +1,58 @@
+# RunnerMesh Official Open-Source Dual-Track CI Template (v1.1)
+#
+# Safety & flood-control model:
+# 1. External Fork PRs ALWAYS run on free GitHub-hosted runners (zero risk to your laptop).
+# 2. Only trusted branches (`main`, same-repo branches) or maintainer-labeled PRs
+#    (`self-hosted-ok`) route heavy jobs to `[self-hosted, Windows, X64, runnermesh-admit]`.
+# 3. `concurrency.cancel-in-progress: true` cancels superseded runs on rapid pushes.
+# 4. `paths-ignore` prevents docs-only edits from waking self-hosted workstations.
+# 5. `timeout-minutes` bounds runaway builds; RunnerMesh enforces local CPU/budget/Zen limits.
+#
+# Audit this file anytime with: `runnermesh workflow audit .github/workflows`
+
+name: Dual-Track OSS CI
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'LICENSE'
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'LICENSE'
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  public-fast-checks:
+    name: Fast Lint & Unit Tests (GitHub-Hosted)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run fast checks safely on GitHub-hosted runner
+        run: echo "Replace with your fast fmt/lint/unit-test commands"
+
+  heavy-self-hosted-build:
+    name: Heavy Native Build (Trusted Self-Hosted via RunnerMesh)
+    if: >-
+      github.event_name == 'push' ||
+      github.event.pull_request.head.repo.full_name == github.repository ||
+      contains(github.event.pull_request.labels.*.name, 'self-hosted-ok')
+    runs-on:
+      - self-hosted
+      - Windows
+      - X64
+      - runnermesh-admit
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run heavy native build / integration tests
+        run: echo "Replace with your heavy build or cached integration test commands"

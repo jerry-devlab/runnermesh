@@ -490,6 +490,12 @@ pub struct AgentSnapshot {
     /// Optional sanitized WSL2 read-only host bridge status (v0.6-B).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wsl_bridge_status: Option<crate::WslHostBridgeStatus>,
+    /// Opt-in local Supply Budget & Thermal Cooldown configuration (v1.1).
+    #[serde(default)]
+    pub supply_budget: crate::SupplyBudgetConfig,
+    /// Current sanitized Supply Budget & Thermal Cooldown status (v1.1).
+    #[serde(default)]
+    pub supply_budget_status: crate::SupplyBudgetStatus,
 }
 
 /// A machine-readable doctor check result.
@@ -649,6 +655,12 @@ pub enum AgentCommand {
     },
     /// Resets outbound Mesh connector settings back to safe disabled defaults.
     ResetMeshConfig,
+    /// Persists and applies opt-in local Supply Budget & Thermal Cooldown configuration (v1.1).
+    SetSupplyBudget {
+        budget: crate::SupplyBudgetConfig,
+    },
+    /// Manually resets daily usage, continuous busy streak, and active cool-down counters (v1.1).
+    ResetSupplyBudgetCounters,
     CheckForUpdates,
     OpenConfig,
     OpenDataDirectory,
@@ -1020,6 +1032,8 @@ mod tests {
             host_environment: None,
             parent_node_id: None,
             wsl_bridge_status: None,
+            supply_budget: crate::SupplyBudgetConfig::default(),
+            supply_budget_status: crate::SupplyBudgetStatus::default(),
         }
     }
 

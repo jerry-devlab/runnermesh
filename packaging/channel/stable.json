@@ -1,0 +1,45 @@
+{
+  "schema_version": 1,
+  "channel": "stable",
+  "version": "1.0.0",
+  "commit": "9a984353b3addaf9b56429cd198492ab808f2997",
+  "published_at": "2026-12-26T15:55:00Z",
+  "release_notes_url": "https://github.com/jerry-devlab/runnermesh/releases/tag/v1.0.0",
+  "artifacts": [
+    {
+      "target": "x86_64-pc-windows-msvc",
+      "kind": "windows-desktop",
+      "archive": "runnermesh-desktop-1.0.0-windows-x64-dist.zip",
+      "sha256": "ee397290421e3026b45fccdbd7b3d7fc0450397234322cd548c651e2d37ac451",
+      "provenance_sha256": "cf67e4b2f5cb5c0a074b778d8bb4086067c77a4b7637e549e55eeff2e5779dec"
+    },
+    {
+      "target": "x86_64-unknown-linux-gnu",
+      "kind": "linux-hub",
+      "archive": "runnermesh-hub-1.0.0-linux-x64.tar.gz",
+      "sha256": "70b5b00f5c1f29fb3450420e334ef74cfd1918648afbd579aed472b54390b096",
+      "provenance_sha256": "f2b2157e94f85c07d8eeb8c4551045e0eedbe24a6859bb892b3b2bdb8ec2b34b"
+    },
+    {
+      "target": "x86_64-unknown-linux-gnu",
+      "kind": "linux-node",
+      "archive": "runnermesh-node-1.0.0-linux-x64.tar.gz",
+      "sha256": "ab3893f751ba7d86cd06706daa6208b59ef46dca754a7a7c2219f7e81dd4d373",
+      "provenance_sha256": "358da19cee8db356c6e02bd0effc826e2edb7eb88bc50419561aa6889e4ecd77"
+    },
+    {
+      "target": "aarch64-unknown-linux-gnu",
+      "kind": "linux-hub",
+      "archive": "runnermesh-hub-1.0.0-linux-arm64.tar.gz",
+      "sha256": "a73ff5efb975ccd49598e28a55d0484a48647328affae87dc2b2c9161b312ee7",
+      "provenance_sha256": "a2f71df2628d130fcb87faf3dd3d2ca318d11fff5eaee47d8f8a91ce61ecbd02"
+    },
+    {
+      "target": "aarch64-unknown-linux-gnu",
+      "kind": "linux-node",
+      "archive": "runnermesh-node-1.0.0-linux-arm64.tar.gz",
+      "sha256": "9f7015478e04c4937281a938882075fe3291bcf4f5a18738f4b02f22fb737a78",
+      "provenance_sha256": "0734e943ec1813d3476e3bf0237b168ae3e06dc4d21004c9a97610a38a1c1b21"
+    }
+  ]
+}

@@ -6,6 +6,7 @@ mod agent;
 pub mod agent_runtime;
 mod async_admission;
 mod auto_policy;
+pub mod budget_guard;
 mod cli;
 mod credential;
 mod github_transport;
@@ -77,6 +78,7 @@ mod windows_scm_executor;
 pub mod windows_supervisor;
 #[cfg(windows)]
 pub mod windows_tray_theme;
+pub mod workflow_audit;
 
 pub use admission::{
     looks_like_secret_token, AdmissionAgentReconciler, AdmissionBackendError, AdmissionBinding,
@@ -119,6 +121,11 @@ pub use auto_policy::{
     MAX_PROTECT_DEBOUNCE_SECONDS, MAX_RESUME_REVERIFY_SECONDS, MIN_EVIDENCE_STALE_SECONDS,
     MIN_GAME_EXIT_COOLDOWN_SECONDS, MIN_IDLE_ADMISSION_SECONDS, MIN_LOW_BATTERY_PERCENT,
     MIN_PRESSURE_THRESHOLD_PERCENT, MIN_PROTECT_DEBOUNCE_SECONDS, MIN_RESUME_REVERIFY_SECONDS,
+};
+pub use budget_guard::{
+    SupplyBudgetConfig, SupplyBudgetState, SupplyBudgetStatus, SupplyBudgetTracker,
+    DEFAULT_COOLDOWN_MINUTES, DEFAULT_DAILY_CI_MINUTES_BUDGET, DEFAULT_MAX_CONTINUOUS_BUSY_MINUTES,
+    MAX_CONTINUOUS_BUSY_MINUTES, MAX_COOLDOWN_MINUTES, MAX_DAILY_CI_MINUTES_BUDGET,
 };
 pub use cli::{execute_cli, parse_cli, AgentTransport, CliCommand, CliError, LocalAgentTransport};
 #[cfg(windows)]
@@ -413,6 +420,10 @@ pub use windows_scm_executor::{
 pub use windows_supervisor::{
     PreparedWindowsSupervisorAction, UserSessionLaunch, WindowsSupervisorReadiness,
     WindowsUserSessionSupervisorAdapter,
+};
+pub use workflow_audit::{
+    audit_workflow_path, audit_workflow_yaml_str, render_workflow_audit_text, WorkflowAuditFinding,
+    WorkflowAuditReport, WorkflowAuditSeverity, WORKFLOW_AUDIT_SCHEMA_VERSION,
 };
 
 #[cfg(test)]

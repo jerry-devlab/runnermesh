@@ -545,6 +545,8 @@ mod tests {
             host_environment: Some("windows-workstation".to_owned()),
             parent_node_id: None,
             wsl_bridge_status: None,
+            supply_budget: crate::SupplyBudgetConfig::default(),
+            supply_budget_status: crate::SupplyBudgetStatus::default(),
         };
 
         let record = RunnerRecord {

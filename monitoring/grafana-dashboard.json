@@ -1,0 +1,129 @@
+{
+  "schemaVersion": 39,
+  "title": "RunnerMesh Headless Hub (v1.1)",
+  "uid": "runnermesh-hub-v1",
+  "editable": true,
+  "refresh": "30s",
+  "tags": ["runnermesh", "github-actions", "ci"],
+  "time": { "from": "now-6h", "to": "now" },
+  "templating": {
+    "list": [
+      {
+        "name": "datasource",
+        "type": "datasource",
+        "query": "prometheus",
+        "current": {}
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Online Nodes",
+      "gridPos": { "h": 6, "w": 6, "x": 0, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [
+        {
+          "expr": "sum(runnermesh_hub_nodes_total{presence=\"online\"}) or vector(0)",
+          "legendFormat": "Online"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Warm Gap (+Deficit / -Surplus)",
+      "gridPos": { "h": 6, "w": 6, "x": 6, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [
+        {
+          "expr": "runnermesh_hub_coordination_warm_gap",
+          "legendFormat": "Warm Gap"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "SQLite Schema Version",
+      "gridPos": { "h": 6, "w": 6, "x": 12, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [
+        {
+          "expr": "runnermesh_hub_sqlite_schema_version",
+          "legendFormat": "Schema"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Hub Uptime (s)",
+      "gridPos": { "h": 6, "w": 6, "x": 18, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [
+        {
+          "expr": "runnermesh_hub_uptime_seconds",
+          "legendFormat": "Uptime"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Nodes by Presence & Environment",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 6 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [
+        {
+          "expr": "runnermesh_hub_nodes_total",
+          "legendFormat": "{{presence}} / {{environment}}"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Runners by Sanitized Admission State",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 6 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [
+        {
+          "expr": "runnermesh_hub_runners_total",
+          "legendFormat": "{{state}}"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Coordination Commands & Rate-Limit Counters",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 14 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [
+        {
+          "expr": "runnermesh_hub_coordination_commands_emitted_total",
+          "legendFormat": "Commands Emitted"
+        },
+        {
+          "expr": "runnermesh_hub_coordination_rate_limited_total",
+          "legendFormat": "Rate Limited"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Retained SQLite History Rows",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 14 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [
+        {
+          "expr": "runnermesh_hub_db_history_rows",
+          "legendFormat": "History Rows"
+        }
+      ]
+    }
+  ]
+}
