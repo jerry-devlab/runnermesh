@@ -31,54 +31,98 @@ RunnerMesh has consolidated its Local Runner Manager (LRM) product line onto `ma
 
 ## Quick start
 
-Use a Windows 10/11 x64 workstation in an ordinary standard-user session (no permanent elevation required) with one or more already-configured official GitHub Actions self-hosted runners.
+Use a Windows 10/11 x64 workstation in an ordinary standard-user session (no permanent administrator elevation required), or deploy the Linux x64/ARM64 Headless Hub and Headless Node bundles.
 
-- **Official `v1.0.0` Release (paired Windows Desktop, Linux x64/ARM64 headless Hub & Linux x64/ARM64 headless Node)**: download verified hosted bundles from [GitHub Releases (`v1.0.0`)](https://github.com/jerry-devlab/runnermesh/releases/tag/v1.0.0) and follow the [v1.0 Operator Guide](docs/v1.0-operator-guide.md), [`packaging/windows/README-FIRST-USE.md`](packaging/windows/README-FIRST-USE.md), [`packaging/linux-hub/README-HUB.md`](packaging/linux-hub/README-HUB.md), and [`packaging/linux-node/README-LINUX-NODE.md`](packaging/linux-node/README-LINUX-NODE.md).
-- **Latest published GitHub pre-release (`v0.2.0-rc.2`, Agent + Tray + CLI only)**:
+### Option 1: Guided install with an AI Agent (Recommended)
 
-1. Download `runnermesh-0.2.0-rc.2-windows-x64.zip`, `runnermesh-package.exe`, and `SHA256SUMS` from the [v0.2.0-rc.2 pre-release page](https://github.com/jerry-devlab/runnermesh/releases/tag/v0.2.0-rc.2).
-2. In PowerShell, verify `SHA256SUMS` for both files and run `& $helper verify $archive`:
+Copy and paste the prompt below into your local coding agent (`Antigravity`, `Claude Code`, `Codex`, `Cursor`, etc.). It enforces full cryptographic verification (`SHA256SUMS` + `*.provenance.json`), zero plaintext secrets, standard-user execution, and post-install `doctor` checks.
 
-```powershell
-$zipName = 'runnermesh-0.2.0-rc.2-windows-x64.zip'
-$helperName = 'runnermesh-package.exe'
-$sums = Get-Content -LiteralPath '.\SHA256SUMS' -ErrorAction Stop
-$hashes = @{}
-foreach ($name in @($zipName, $helperName)) {
-    $pattern = '^[0-9a-f]{64}\s+\*?' + [regex]::Escape($name) + '$'
-    $entries = @($sums | Where-Object { $_ -match $pattern })
-    if ($entries.Count -ne 1) { throw "Missing or ambiguous checksum for $name" }
-    $hashes[$name] = ($entries[0] -split '\s+', 2)[0]
-    $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $name -ErrorAction Stop).Hash
-    if ($actual -ine $hashes[$name]) { throw "SHA-256 mismatch for $name" }
-}
-$archive = (Resolve-Path -LiteralPath $zipName).Path
-$helper = (Resolve-Path -LiteralPath $helperName).Path
-& $helper verify $archive
-if ($LASTEXITCODE -ne 0) { throw 'Package verification failed' }
+#### Windows 10/11 x64 Workstation (Agent + Desktop + CLI)
+
+```text
+Please install or upgrade RunnerMesh v1.0.0 on this Windows x64 workstation in my standard user account (do NOT request administrator/UAC elevation):
+
+1. Preflight (read-only):
+   - Check whether any `Runner.Worker` process is currently running. If an active Runner job is running, STOP and tell me instead of killing any Worker.
+   - Do NOT modify any existing official GitHub Actions Runner registration, service, or work directory.
+2. Download & cryptographically verify from the official GitHub Release:
+   - Source: https://github.com/jerry-devlab/runnermesh/releases/tag/v1.0.0
+   - Download `runnermesh-desktop-1.0.0-windows-x64-dist.zip`, `SHA256SUMS`, and `runnermesh-1.0.0-windows-x64.provenance.json` into a temporary folder.
+   - Verify the exact SHA-256 of `runnermesh-desktop-1.0.0-windows-x64-dist.zip` against `SHA256SUMS` and confirm `provenance.version == "1.0.0"` and `provenance.channel == "stable"`. Abort immediately on any mismatch.
+3. Install / upgrade cleanly:
+   - Extract `runnermesh-desktop-1.0.0-windows-x64-dist.zip` into a temporary directory.
+   - If an older RunnerMesh Desktop/Agent is running, close Desktop gracefully and stop Agent via `runnermesh-package.exe stop-after-drain "%LOCALAPPDATA%\RunnerMesh"` (or `--allow-observe-only-external-services` only if no `Runner.Worker` is active). Never force-kill `Runner.Listener` or `Runner.Worker`.
+   - Run `Install.cmd` as a standard user (it re-verifies internal `SHA256SUMS`, checks WebView2 Runtime, activates `%LOCALAPPDATA%\RunnerMesh\versions\1.0.0`, preserves older rollback slots, and enables single-tray mode).
+4. Start & verify:
+   - Start `%LOCALAPPDATA%\RunnerMesh\bin\runnermesh-agent.exe` and `%LOCALAPPDATA%\RunnerMesh\bin\runnermesh-desktop.exe --start-in-tray`.
+   - Run `"%LOCALAPPDATA%\RunnerMesh\versions\1.0.0\runnermesh.exe" version`, `status`, and `doctor` and report the summary.
+5. Security boundary:
+   - NEVER ask me to paste a raw GitHub PAT or Mesh Hub token into chat, CLI arguments, or config files. If I later want to connect a Mesh Hub or managed admission, guide me to use the native OS credential prompt or `--bootstrap-stdin` / `--token-stdin`.
 ```
 
-3. Install into `%LOCALAPPDATA%\RunnerMesh`, enable current-user login startup, and start the installed Agent. For an existing installation, review the [activation and recovery model](docs/windows-workstation.md#autostart-and-recovery) first.
+<details>
+<summary><strong>Linux x64 / ARM64 Headless Hub prompt</strong> (click to expand)</summary>
+
+```text
+Please install or upgrade RunnerMesh Headless Hub v1.0.0 on this Linux host (detect `uname -m` for `linux-x64` or `linux-arm64`):
+
+1. Download `runnermesh-hub-1.0.0-<arch>.tar.gz`, `SHA256SUMS`, and `runnermesh-hub-1.0.0-<arch>.provenance.json` from https://github.com/jerry-devlab/runnermesh/releases/tag/v1.0.0.
+2. Verify `sha256sum` against `SHA256SUMS` and confirm `version == "1.0.0"` and `channel == "stable"`. Abort on mismatch.
+3. If upgrading an existing Hub, run `runnermesh-hub backup --config <config> --output <backup.db> --json` and keep a copy of the previous binary first.
+4. Keep `runnermesh-hub` bound strictly to loopback (`127.0.0.1`) behind an externally managed HTTPS reverse proxy; follow `packaging/linux-hub/README-HUB.md` for systemd setup.
+5. Run `runnermesh-hub doctor --config <config> --json`, confirm `GET /api/v1/health` returns `200`, and confirm unauthenticated `GET /api/v1/metrics` returns `401`.
+6. Never print or persist raw admin/bootstrap/node/viewer/manager tokens in logs or chat.
+```
+
+</details>
+
+<details>
+<summary><strong>Linux x64 / ARM64 Headless Node or WSL2 prompt</strong> (click to expand)</summary>
+
+```text
+Please install RunnerMesh Headless Linux Node v1.0.0 on this Linux host or WSL2 instance (detect `uname -m` for `linux-x64` or `linux-arm64`):
+
+1. Download `runnermesh-node-1.0.0-<arch>.tar.gz`, `SHA256SUMS`, and `runnermesh-node-1.0.0-<arch>.provenance.json` from https://github.com/jerry-devlab/runnermesh/releases/tag/v1.0.0.
+2. Verify `sha256sum` against `SHA256SUMS` and confirm `version == "1.0.0"` and `channel == "stable"`. Abort on mismatch.
+3. Follow `packaging/linux-node/README-LINUX-NODE.md`: use a non-root user, keep credential vault permissions `0700`/`0600` (or systemd `LoadCredential`), delegate `Delegate=cpu memory`, and NEVER set `MemoryMax` or kill active `Runner.Worker` processes.
+4. For WSL2 opt-in host bridge, point `wsl_host_bridge.hint_file_path` to `/mnt/c/Users/<user>/AppData/Local/RunnerMesh/state/agent/host-activity-hint.json`.
+5. Run `runnermesh doctor` and `runnermesh status --json`. Never ask for raw PATs or Hub tokens in chat or CLI arguments (use `--bootstrap-stdin`).
+```
+
+</details>
+
+### Option 2: Manual verified install (`v1.0.0`)
+
+1. Download `runnermesh-desktop-1.0.0-windows-x64-dist.zip` and `SHA256SUMS` from the [v1.0.0 Release page](https://github.com/jerry-devlab/runnermesh/releases/tag/v1.0.0).
+2. In PowerShell, verify the distribution archive SHA-256, extract, and run `Install.cmd` as a standard user:
+
+```powershell
+$dist = 'runnermesh-desktop-1.0.0-windows-x64-dist.zip'
+$line = (Get-Content -LiteralPath '.\SHA256SUMS' -ErrorAction Stop) | Where-Object { $_ -match ('^[0-9a-f]{64}\s+\*?' + [regex]::Escape($dist) + '$') }
+if ($line.Count -ne 1) { throw "Missing or ambiguous checksum for $dist" }
+$expected = ($line -split '\s+', 2)[0]
+$actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $dist -ErrorAction Stop).Hash
+if ($actual -ine $expected) { throw "SHA-256 mismatch for $dist" }
+
+Expand-Archive -LiteralPath $dist -DestinationPath '.\runnermesh-1.0.0' -Force
+& '.\runnermesh-1.0.0\Install.cmd'
+```
+
+3. Start the installed Agent and Desktop, then verify health with the installed CLI:
 
 ```powershell
 $root = Join-Path $env:LOCALAPPDATA 'RunnerMesh'
-$stage = Join-Path $env:TEMP ('runnermesh-stage-' + [guid]::NewGuid().ToString('N'))
-& $helper install $archive $hashes[$zipName] $stage $root
-if ($LASTEXITCODE -ne 0) { throw 'Installation failed' }
+Start-Process -FilePath (Join-Path $root 'bin\runnermesh-agent.exe') -WindowStyle Hidden
+Start-Process -FilePath (Join-Path $root 'bin\runnermesh-desktop.exe') -ArgumentList '--start-in-tray'
 
-& $helper autostart enable $root
-if ($LASTEXITCODE -ne 0) { throw 'Autostart setup failed' }
-Start-Process -FilePath (Join-Path $root 'bin\runnermesh-agent.exe')
-```
-
-4. Confirm the active build using the installed CLI:
-
-```powershell
-$cli = Join-Path $root 'versions\0.2.0-rc.2\runnermesh.exe'
+$cli = Join-Path $root 'versions\1.0.0\runnermesh.exe'
+& $cli doctor
 & $cli status --json
 ```
 
-Runner control requires separately configured, authorized runners. Never paste PAT values into RunnerMesh config or UI; managed admission stores only an opaque Windows Credential Manager target name. See the [Windows workstation guide](docs/windows-workstation.md) and [GitHub integration guide](docs/github-integration.md).
+For Linux Headless Hub, Linux Headless Node, WSL2 bridge, and full operational procedures, see the [v1.0 Operator Guide](docs/v1.0-operator-guide.md), [`packaging/windows/README-FIRST-USE.md`](packaging/windows/README-FIRST-USE.md), [`packaging/linux-hub/README-HUB.md`](packaging/linux-hub/README-HUB.md), and [`packaging/linux-node/README-LINUX-NODE.md`](packaging/linux-node/README-LINUX-NODE.md).
+
+Runner control requires separately configured, authorized runners. Never paste PAT values into RunnerMesh config or UI; managed admission stores only an opaque OS credential target name. See the [Windows workstation guide](docs/windows-workstation.md) and [GitHub integration guide](docs/github-integration.md).
 
 ## How RunnerMesh works
 

@@ -31,54 +31,98 @@ RunnerMesh 已结束历史双轨开发，将 Local Runner Manager（LRM）产品
 
 ## 快速开始
 
-请在 Windows 10/11 x64 工作站的普通标准用户会话中使用（无需永久管理员权限），并提前配置好一个或多个官方 GitHub Actions 自托管 Runner。
+支持在 Windows 10/11 x64 工作站的普通标准用户会话中安装使用（无需永久管理员权限），也支持部署 Linux x64/ARM64 纯服务端 Hub 与无头节点包。
 
-- **正式版 `v1.0.0`（配对 Windows 桌面版、Linux x64/ARM64 纯服务端 Hub 与 Linux x64/ARM64 无头节点）**：从 [GitHub Releases (`v1.0.0`)](https://github.com/jerry-devlab/runnermesh/releases/tag/v1.0.0) 下载已校验托管制品，按 [v1.0 运维手册](docs/v1.0-operator-guide.md)、[`packaging/windows/README-FIRST-USE.md`](packaging/windows/README-FIRST-USE.md)、[`packaging/linux-hub/README-HUB.md`](packaging/linux-hub/README-HUB.md) 与 [`packaging/linux-node/README-LINUX-NODE.md`](packaging/linux-node/README-LINUX-NODE.md) 安装/升级。
-- **使用当前公开 GitHub 预发布版（`v0.2.0-rc.2`，仅 Agent + 托盘 + CLI）**：
+### 方式一：使用 AI Agent 引导安装（推荐）
 
-1. 从 [v0.2.0-rc.2 预发布页面](https://github.com/jerry-devlab/runnermesh/releases/tag/v0.2.0-rc.2)下载 `runnermesh-0.2.0-rc.2-windows-x64.zip`、`runnermesh-package.exe` 和 `SHA256SUMS`。
-2. 在 PowerShell 中校验两个文件的 `SHA256SUMS` 并验证压缩包：
+将下方提示词复制发送给你的本地编程 Agent（`Antigravity`、`Claude Code`、`Codex`、`Cursor` 等）。提示词内置完整安全护栏：强制核验 `SHA256SUMS` 与 `*.provenance.json`、禁止明文凭据落盘或进入聊天、坚持普通用户运行且绝不强杀活跃 Worker，并在安装后自动执行 `doctor` 验收。
 
-```powershell
-$zipName = 'runnermesh-0.2.0-rc.2-windows-x64.zip'
-$helperName = 'runnermesh-package.exe'
-$sums = Get-Content -LiteralPath '.\SHA256SUMS' -ErrorAction Stop
-$hashes = @{}
-foreach ($name in @($zipName, $helperName)) {
-    $pattern = '^[0-9a-f]{64}\s+\*?' + [regex]::Escape($name) + '$'
-    $entries = @($sums | Where-Object { $_ -match $pattern })
-    if ($entries.Count -ne 1) { throw "Missing or ambiguous checksum for $name" }
-    $hashes[$name] = ($entries[0] -split '\s+', 2)[0]
-    $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $name -ErrorAction Stop).Hash
-    if ($actual -ine $hashes[$name]) { throw "SHA-256 mismatch for $name" }
-}
-$archive = (Resolve-Path -LiteralPath $zipName).Path
-$helper = (Resolve-Path -LiteralPath $helperName).Path
-& $helper verify $archive
-if ($LASTEXITCODE -ne 0) { throw 'Package verification failed' }
+#### Windows 10/11 x64 工作站（Agent + Desktop + CLI）
+
+```text
+请在本台 Windows x64 工作站的当前普通用户会话中为我安装或升级 RunnerMesh v1.0.0（严禁请求管理员 / UAC 提权）：
+
+1. 只读预检：
+   - 检查是否存在正在运行的 `Runner.Worker` 进程。若存在活跃 CI 任务，请立刻停止并告知我，绝不强杀任何 Worker。
+   - 严禁修改任何已有的官方 GitHub Actions Runner 注册、Windows 服务或工作目录。
+2. 从官方 GitHub Release 下载并校验完整性：
+   - 官方发布页：https://github.com/jerry-devlab/runnermesh/releases/tag/v1.0.0
+   - 下载 `runnermesh-desktop-1.0.0-windows-x64-dist.zip`、`SHA256SUMS` 与 `runnermesh-1.0.0-windows-x64.provenance.json` 到临时目录。
+   - 校验 `runnermesh-desktop-1.0.0-windows-x64-dist.zip` 的精确 SHA-256 与 `SHA256SUMS` 一致，并确认 `provenance.version == "1.0.0"`、`provenance.channel == "stable"`；任意不匹配立即中止。
+3. 安全安装 / 升级：
+   - 解压 `runnermesh-desktop-1.0.0-windows-x64-dist.zip` 到临时目录。
+   - 若本机已运行旧版 RunnerMesh Desktop / Agent，先平滑关闭 Desktop，再使用 `runnermesh-package.exe stop-after-drain "%LOCALAPPDATA%\RunnerMesh"` 平滑停止 Agent（确认无活跃 `Runner.Worker` 且受跨身份外部服务阻断时才附加 `--allow-observe-only-external-services`）；绝不强杀 `Runner.Listener` 或 `Runner.Worker`。
+   - 以普通用户身份运行 `Install.cmd`（会自动二次校验内部 `SHA256SUMS`、检测 WebView2 Runtime、激活 `%LOCALAPPDATA%\RunnerMesh\versions\1.0.0`、保留旧版回滚槽并启用单托盘模式）。
+4. 启动与验收：
+   - 启动 `%LOCALAPPDATA%\RunnerMesh\bin\runnermesh-agent.exe` 与 `%LOCALAPPDATA%\RunnerMesh\bin\runnermesh-desktop.exe --start-in-tray`。
+   - 运行 `"%LOCALAPPDATA%\RunnerMesh\versions\1.0.0\runnermesh.exe" version`、`status` 和 `doctor`，向我汇报结果摘要。
+5. 安全红线：
+   - 严禁向我索要 GitHub PAT 或 Mesh Hub Token 明文，严禁将任何令牌写入配置文件或命令行参数。后续如需接入 Mesh Hub 或受管准入，请引导我通过系统原生凭据弹窗或 `--bootstrap-stdin` / `--token-stdin` 完成。
 ```
 
-3. 安装到 `%LOCALAPPDATA%\RunnerMesh`，启用当前用户登录自启并启动 Agent。如已有旧版安装，请先阅读[激活与恢复说明](docs/windows-workstation.md#autostart-and-recovery)。
+<details>
+<summary><strong>Linux x64 / ARM64 纯服务端 Hub 部署提示词</strong>（点击展开）</summary>
+
+```text
+请在这台 Linux 主机上为我安装或升级 RunnerMesh Headless Hub v1.0.0（根据 `uname -m` 自动选择 `linux-x64` 或 `linux-arm64`）：
+
+1. 从 https://github.com/jerry-devlab/runnermesh/releases/tag/v1.0.0 下载 `runnermesh-hub-1.0.0-<arch>.tar.gz`、`SHA256SUMS` 与 `runnermesh-hub-1.0.0-<arch>.provenance.json`。
+2. 核对 `sha256sum` 与 `SHA256SUMS` 一致，并确认 `version == "1.0.0"`、`channel == "stable"`；不匹配立即中止。
+3. 若为原地升级，先执行 `runnermesh-hub backup --config <config> --output <backup.db> --json` 做在线 SQLite 备份并备份旧版二进制。
+4. 保持 `runnermesh-hub` 仅监听本机回环（`127.0.0.1`），由外部 HTTPS 反向代理终结 TLS；按 `packaging/linux-hub/README-HUB.md` 配置 systemd 服务。
+5. 执行 `runnermesh-hub doctor --config <config> --json`，确认 `GET /api/v1/health` 返回 `200` 且未认证的 `GET /api/v1/metrics` 返回 `401`。
+6. 严禁在日志或对话中打印或留存任何原始令牌明文。
+```
+
+</details>
+
+<details>
+<summary><strong>Linux x64 / ARM64 无头节点 / WSL2 接入提示词</strong>（点击展开）</summary>
+
+```text
+请在这台 Linux 主机或 WSL2 实例中为我安装 RunnerMesh 无头 Linux 节点 v1.0.0（根据 `uname -m` 自动选择 `linux-x64` 或 `linux-arm64`）：
+
+1. 从 https://github.com/jerry-devlab/runnermesh/releases/tag/v1.0.0 下载 `runnermesh-node-1.0.0-<arch>.tar.gz`、`SHA256SUMS` 与 `runnermesh-node-1.0.0-<arch>.provenance.json`。
+2. 核对 `sha256sum` 与 `SHA256SUMS` 一致，并确认 `version == "1.0.0"`、`channel == "stable"`；不匹配立即中止。
+3. 参照 `packaging/linux-node/README-LINUX-NODE.md`：使用非 root 用户运行，保持凭据库权限 `0700`/`0600`（或 systemd `LoadCredential`），设置 `Delegate=cpu memory`，严禁配置 `MemoryMax`，绝不强杀活跃 `Runner.Worker`。
+4. 若为 WSL2 且需启用宿主状态桥接，将 `wsl_host_bridge.hint_file_path` 指向 `/mnt/c/Users/<user>/AppData/Local/RunnerMesh/state/agent/host-activity-hint.json`。
+5. 运行 `runnermesh doctor` 与 `runnermesh status --json` 汇报结果；严禁在聊天或命令行参数中索要明文 PAT / Token（统一走 `--bootstrap-stdin`）。
+```
+
+</details>
+
+### 方式二：手动校验安装（`v1.0.0`）
+
+1. 从 [v1.0.0 正式发布页](https://github.com/jerry-devlab/runnermesh/releases/tag/v1.0.0) 下载 `runnermesh-desktop-1.0.0-windows-x64-dist.zip` 与 `SHA256SUMS`。
+2. 在 PowerShell 中核验分发包 SHA-256、解压并以普通用户身份运行 `Install.cmd`：
+
+```powershell
+$dist = 'runnermesh-desktop-1.0.0-windows-x64-dist.zip'
+$line = (Get-Content -LiteralPath '.\SHA256SUMS' -ErrorAction Stop) | Where-Object { $_ -match ('^[0-9a-f]{64}\s+\*?' + [regex]::Escape($dist) + '$') }
+if ($line.Count -ne 1) { throw "Missing or ambiguous checksum for $dist" }
+$expected = ($line -split '\s+', 2)[0]
+$actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $dist -ErrorAction Stop).Hash
+if ($actual -ine $expected) { throw "SHA-256 mismatch for $dist" }
+
+Expand-Archive -LiteralPath $dist -DestinationPath '.\runnermesh-1.0.0' -Force
+& '.\runnermesh-1.0.0\Install.cmd'
+```
+
+3. 启动已安装的 Agent 与 Desktop，并用 CLI 核对健康状态：
 
 ```powershell
 $root = Join-Path $env:LOCALAPPDATA 'RunnerMesh'
-$stage = Join-Path $env:TEMP ('runnermesh-stage-' + [guid]::NewGuid().ToString('N'))
-& $helper install $archive $hashes[$zipName] $stage $root
-if ($LASTEXITCODE -ne 0) { throw 'Installation failed' }
+Start-Process -FilePath (Join-Path $root 'bin\runnermesh-agent.exe') -WindowStyle Hidden
+Start-Process -FilePath (Join-Path $root 'bin\runnermesh-desktop.exe') -ArgumentList '--start-in-tray'
 
-& $helper autostart enable $root
-if ($LASTEXITCODE -ne 0) { throw 'Autostart setup failed' }
-Start-Process -FilePath (Join-Path $root 'bin\runnermesh-agent.exe')
-```
-
-4. 使用已安装的 CLI 核对运行状态：
-
-```powershell
-$cli = Join-Path $root 'versions\0.2.0-rc.2\runnermesh.exe'
+$cli = Join-Path $root 'versions\1.0.0\runnermesh.exe'
+& $cli doctor
 & $cli status --json
 ```
 
-控制 Runner 需要额外配置并授权对应实例。切勿在配置文件或 UI 中直接粘贴 PAT；受管准入仅保存 Windows 凭据管理器中的不透明凭据键名。参见 [Windows 工作站指南](docs/windows-workstation.md) 和 [GitHub 集成指南](docs/github-integration.md)。
+Linux 纯服务端 Hub、Linux 无头节点、WSL2 桥接与完整运维排障请参见 [v1.0 运维手册](docs/v1.0-operator-guide.md)、[`packaging/windows/README-FIRST-USE.md`](packaging/windows/README-FIRST-USE.md)、[`packaging/linux-hub/README-HUB.md`](packaging/linux-hub/README-HUB.md) 与 [`packaging/linux-node/README-LINUX-NODE.md`](packaging/linux-node/README-LINUX-NODE.md)。
+
+控制 Runner 需要额外配置并授权对应实例。切勿在配置文件或 UI 中直接粘贴 PAT；受管准入仅保存操作系统凭据库中的不透明凭据键名。参见 [Windows 工作站指南](docs/windows-workstation.md) 和 [GitHub 集成指南](docs/github-integration.md)。
 
 ## RunnerMesh 如何工作
 
