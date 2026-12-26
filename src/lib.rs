@@ -20,7 +20,7 @@ mod hux2_synthetic;
 mod hux_sandbox;
 mod installation;
 mod ipc;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod linux_agent_runtime;
 pub mod linux_credential;
 pub mod linux_resource_control;
@@ -53,6 +53,7 @@ pub use runner_inventory::{
     InventorySource, InventoryStatus, ProcessRetryEvidence, RunnerInventory,
 };
 mod runner_observer;
+pub mod runner_onboarding;
 mod runner_reconcile;
 mod runner_registry;
 mod runner_resource;
@@ -166,8 +167,8 @@ pub use host_bridge::{
     MAX_HOST_HINT_TTL_SECS, MIN_HOST_HINT_TTL_SECS,
 };
 pub use host_metrics::{
-    compute_cpu_utilization_percent, parse_proc_loadavg_1m_x100, parse_proc_stat_cpu_line,
-    HostMetricsSample, HostMetricsSampler,
+    compute_cpu_utilization_percent, parse_macos_vm_stat_available_mib, parse_proc_loadavg_1m_x100,
+    parse_proc_stat_cpu_line, HostMetricsSample, HostMetricsSampler,
 };
 pub use hux2_synthetic::{
     run_hux2_synthetic_failure_matrix, run_hux2_synthetic_happy_path, Hux2SyntheticReceipt,
@@ -196,8 +197,8 @@ pub use linux_credential::{
     LINUX_PROTECTED_FILE_PROVIDER,
 };
 pub use linux_workstation_probes::{
-    parse_loginctl_session_output, probe_linux_workstation_power, probe_linux_workstation_session,
-    read_linux_power_supply_dir,
+    parse_loginctl_session_output, parse_macos_hid_idle_ns, parse_macos_pmset_batt,
+    probe_linux_workstation_power, probe_linux_workstation_session, read_linux_power_supply_dir,
 };
 pub use linux_wsl_bridge::{
     evaluate_wsl_host_hint, read_host_activity_hint_readonly, WslHostBridgeConfig,
@@ -236,7 +237,7 @@ pub use model::{NodeState, ParseUserModeError, UserMode};
 pub use node_profile::{
     classify_linux_environment, detect_host_environment, DetectedHostEnvironment, NodeProfile,
     ServerCoLocationGuard, ServerGuardConfig, ServerGuardDecision, ENV_LINUX_SERVER,
-    ENV_LINUX_WORKSTATION, ENV_LINUX_WSL2, ENV_WINDOWS_WORKSTATION,
+    ENV_LINUX_WORKSTATION, ENV_LINUX_WSL2, ENV_MACOS_WORKSTATION, ENV_WINDOWS_WORKSTATION,
 };
 pub use node_snapshot::{
     build_mesh_snapshot_upload, find_scoped_sync_status, NodeActivitySummary, NodeHostSummary,
@@ -301,6 +302,11 @@ pub use runner_observer::{
     current_user_owns_path, paths_have_matching_owner, verify_path_and_ancestor_ownership,
     ConnectionEvidence, ExecutionIdentityEvidence, OfficialRunnerObserver, OwnershipEvidence,
     RunnerLocalEvidence, RunnerObservation, RunnerSource, WindowsRunnerSource,
+};
+pub use runner_onboarding::{
+    build_runner_onboarding_report, render_runner_onboarding_text, OnboardingReadiness,
+    OnboardingStep, RunnerOnboardingReport, DEFAULT_SUGGESTED_ADMISSION_CREDENTIAL_KEY,
+    RUNNER_ONBOARDING_SCHEMA_VERSION,
 };
 pub use runner_reconcile::{
     mark_same_scope_collisions, reconcile_multi_runners, reconcile_multi_runners_with_decision,

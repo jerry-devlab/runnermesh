@@ -152,7 +152,13 @@ Executable Goal: [RM-V10-GA-READINESS-AND-CONTRACT-FREEZE-001](../goals/RM-V10-G
 - [x] Owner-authorized live Managed Linux x64 Hub upgrade (`0.5.0-rc.1 -> 1.0.0-rc.1`, online SQLite backup + lossless `v3 -> v4` migration + `401` unauth `/metrics` + live HTTPS `200` redacted `/metrics`), live Windows x64 Workstation upgrade (`Install.cmd` activation, preserved `0.5.0-rc.1` rollback slot, live actionable `doctor` hints, live zero-secret `host-activity-hint.json`), and formal `v1.0.0` Tag/Release publication.
 - [ ] Deferred: Live Cloud Linux Node (`linux-server`) and Windows ↔ WSL2 (`linux-wsl2`) field deployments (deferred by Owner to a subsequent rollout window).
 
-**Definition of complete:** v1.0 meets the explicitly supported platform/feature matrix (Windows x64 Workstation + Linux x64/ARM64 Cloud Server & WSL2 + Linux Headless Hub for GitHub Actions) and the evidence above. Explicitly deferred beyond `v1.0`: D1 cross-controller handoff, Headscale/Tailscale overlay automation, untrusted public-fork ephemeral VM/container execution, macOS Node, MSIX/code-signing, Web Console, and non-GitHub CI backends.
+**Definition of complete:** v1.0 meets the explicitly supported platform/feature matrix (Windows x64 Workstation + Linux x64/ARM64 Cloud Server & WSL2 + Linux Headless Hub for GitHub Actions) and the evidence above.
+
+## v1.1 & v1.2 — Friction Reduction, OSS CI Safety & macOS Apple Silicon Node (`SOURCE_CI_PASS`)
+
+- [x] **v1.1.0**: Opt-in local Supply Budget & Thermal Cooldown (`src/budget_guard.rs`, `runnermesh budget`, Desktop UI), offline GitHub Actions static security & PR-flood auditor (`runnermesh workflow audit`), official dual-track OSS CI & demand-signal bridge workflow templates (`templates/workflows/`), Grafana/Prometheus monitoring pack (`monitoring/`), and verified release catalog (`packaging/channel/stable.json`).
+- [x] **v1.2.0**: Read-only User-Session Runner Guided Onboarding (`src/runner_onboarding.rs`, `runnermesh runners onboarding`, Desktop guide), macOS Apple Silicon (`aarch64-apple-darwin`) headless Node (`macos-workstation`, `packaging/macos-node/`, native `macos-14` CI build/smoke/package), and WinGet / Scoop package manager manifests (`packaging/winget/`, `packaging/scoop/`).
+- [ ] Explicitly deferred beyond `v1.2`: D1 cross-controller handoff, Headscale/Tailscale overlay automation, untrusted public-fork ephemeral VM/container execution, macOS Desktop GUI / Apple notarization, Windows EV code signing, Web Console, and non-GitHub CI backends.
 
 ## Engineering governance and estimates
 

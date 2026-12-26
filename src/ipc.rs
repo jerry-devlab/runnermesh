@@ -204,10 +204,15 @@ impl IpcEndpoint {
                     '_'
                 }
             })
-            .take(48)
+            .take(if cfg!(target_os = "macos") { 24 } else { 48 })
             .collect();
-        std::env::temp_dir()
-            .join(format!("runnermesh-ipc-{euid}-{sanitized}"))
+        let base_tmp = if cfg!(target_os = "macos") {
+            std::path::PathBuf::from("/private/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        base_tmp
+            .join(format!("rm-ipc-{euid}-{sanitized}"))
             .join("agent.sock")
     }
 

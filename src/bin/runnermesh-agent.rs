@@ -61,7 +61,7 @@ fn exit_with_error(error: &str) -> ! {
     std::process::exit(2)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn main() {
     let mut args = std::env::args_os().skip(1);
     let mut launch = match runnermesh::linux_agent_runtime::LinuxAgentLaunchConfig::default_paths()
@@ -136,8 +136,8 @@ fn main() {
     }
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 fn main() {
-    eprintln!("runnermesh-agent is only available on Windows and Linux");
+    eprintln!("runnermesh-agent is only available on Windows, Linux, and macOS");
     std::process::exit(2);
 }

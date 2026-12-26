@@ -211,5 +211,13 @@ assert(
   validateSupplyProfile({ ...disabledPublish, capability_tags: ['rust', 'rust'] }, 'en') !== null,
   'duplicate capability tag rejected',
 )
+assert(
+  environmentBadgeLabel('macos-workstation', 'macos', 'en') === 'macOS',
+  'macos-workstation badge maps to macOS',
+)
+assert(
+  environmentBadgeLabel(undefined, 'macos', 'zh') === 'macOS',
+  'macos os fallback maps to macOS',
+)
 
 console.log('mesh helper tests passed')

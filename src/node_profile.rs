@@ -17,6 +17,7 @@ pub const ENV_WINDOWS_WORKSTATION: &str = "windows-workstation";
 pub const ENV_LINUX_SERVER: &str = "linux-server";
 pub const ENV_LINUX_WSL2: &str = "linux-wsl2";
 pub const ENV_LINUX_WORKSTATION: &str = "linux-workstation";
+pub const ENV_MACOS_WORKSTATION: &str = "macos-workstation";
 
 pub const MIN_SERVER_GUARD_CPU_PERCENT: u8 = 20;
 pub const MAX_SERVER_GUARD_CPU_PERCENT: u8 = 95;
@@ -43,6 +44,7 @@ pub enum NodeProfile {
     LinuxWsl2,
     LinuxWorkstation,
     WindowsWorkstation,
+    MacosWorkstation,
 }
 
 impl NodeProfile {
@@ -53,6 +55,7 @@ impl NodeProfile {
             "linux-wsl2" => Some(Self::LinuxWsl2),
             "linux-workstation" => Some(Self::LinuxWorkstation),
             "windows-workstation" => Some(Self::WindowsWorkstation),
+            "macos-workstation" => Some(Self::MacosWorkstation),
             _ => None,
         }
     }
@@ -64,6 +67,7 @@ impl NodeProfile {
             Self::LinuxWsl2 => Some(ENV_LINUX_WSL2),
             Self::LinuxWorkstation => Some(ENV_LINUX_WORKSTATION),
             Self::WindowsWorkstation => Some(ENV_WINDOWS_WORKSTATION),
+            Self::MacosWorkstation => Some(ENV_MACOS_WORKSTATION),
         }
     }
 }
@@ -195,7 +199,15 @@ pub fn detect_host_environment(profile: NodeProfile) -> DetectedHostEnvironment 
             has_systemd: false,
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        DetectedHostEnvironment {
+            environment: profile.as_env_str().unwrap_or(ENV_MACOS_WORKSTATION),
+            is_wsl2: false,
+            has_systemd: false,
+        }
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let osrelease = std::fs::read_to_string("/proc/sys/kernel/osrelease").ok();
         let has_wsl_env = std::env::var_os("WSL_DISTRO_NAME").is_some()

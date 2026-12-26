@@ -233,7 +233,7 @@ fn read_process_cpu_ticks(pid: u32) -> Option<u64> {
     ft_to_u64(kernel).checked_add(ft_to_u64(user))
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 fn read_process_cpu_ticks(pid: u32) -> Option<u64> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let rparen = stat.rfind(')')?;
@@ -243,6 +243,11 @@ fn read_process_cpu_ticks(pid: u32) -> Option<u64> {
     let utime: u64 = fields.get(11)?.parse().ok()?;
     let stime: u64 = fields.get(12)?.parse().ok()?;
     utime.checked_add(stime)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn read_process_cpu_ticks(_pid: u32) -> Option<u64> {
+    None
 }
 
 #[cfg(windows)]
@@ -288,7 +293,7 @@ fn read_host_system_times() -> Option<(u64, u64, u64)> {
     Some((ft_to_u64(idle), ft_to_u64(kernel), ft_to_u64(user)))
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 fn read_host_memory_mib() -> (Option<u64>, Option<u64>) {
     let Ok(content) = std::fs::read_to_string("/proc/meminfo") else {
         return (None, None);
@@ -317,6 +322,70 @@ fn read_host_memory_mib() -> (Option<u64>, Option<u64>) {
         (Some(t), None) if t > 0 => (Some(t / 1024), None),
         _ => (None, None),
     }
+}
+
+/// Parses macOS `vm_stat` output into approximate available MiB (free + inactive + speculative + purgeable).
+pub fn parse_macos_vm_stat_available_mib(output: &str) -> Option<u64> {
+    let mut page_size: Option<u64> = None;
+    let mut avail_pages: u64 = 0;
+    let mut saw_any = false;
+    for line in output.lines() {
+        if let Some(idx) = line.find("page size of ") {
+            let rest = &line[idx + "page size of ".len()..];
+            page_size = rest
+                .split_whitespace()
+                .next()
+                .and_then(|v| v.parse::<u64>().ok())
+                .filter(|&n| (4096..=1024 * 1024).contains(&n));
+            continue;
+        }
+        let is_avail_key = line.starts_with("Pages free:")
+            || line.starts_with("Pages inactive:")
+            || line.starts_with("Pages speculative:")
+            || line.starts_with("Pages purgeable:");
+        if is_avail_key {
+            if let Some((_, rhs)) = line.split_once(':') {
+                let digits = rhs.trim().trim_end_matches('.');
+                if let Ok(pages) = digits.parse::<u64>() {
+                    avail_pages = avail_pages.saturating_add(pages);
+                    saw_any = true;
+                }
+            }
+        }
+    }
+    let ps = page_size?;
+    if !saw_any {
+        return None;
+    }
+    Some(avail_pages.saturating_mul(ps) / (1024 * 1024))
+}
+
+#[cfg(target_os = "macos")]
+fn read_host_memory_mib() -> (Option<u64>, Option<u64>) {
+    let total_mib = std::process::Command::new("/usr/sbin/sysctl")
+        .args(["-n", "hw.memsize"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map(|bytes| bytes / (1024 * 1024))
+        .filter(|&mib| mib > 0);
+    let avail_mib = std::process::Command::new("/usr/bin/vm_stat")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .and_then(|s| parse_macos_vm_stat_available_mib(&s));
+    match (total_mib, avail_mib) {
+        (Some(t), Some(a)) => (Some(t), Some(a.min(t))),
+        (total, avail) => (total, avail),
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+fn read_host_memory_mib() -> (Option<u64>, Option<u64>) {
+    (None, None)
 }
 
 /// Parses the aggregate `cpu ` line from Linux `/proc/stat` into `(idle, kernel_plus_idle, user)`
@@ -379,16 +448,40 @@ fn read_host_load_avg_1m_x100() -> Option<u32> {
     None
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 fn read_host_load_avg_1m_x100() -> Option<u32> {
     let content = std::fs::read_to_string("/proc/loadavg").ok()?;
     parse_proc_loadavg_1m_x100(&content)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn read_host_load_avg_1m_x100() -> Option<u32> {
+    let mut avgs = [0.0f64; 3];
+    let rc = unsafe { libc::getloadavg(avgs.as_mut_ptr(), 3) };
+    if rc < 1 || !avgs[0].is_finite() || avgs[0] < 0.0 {
+        return None;
+    }
+    let scaled = (avgs[0] * 100.0).round();
+    if scaled > 1_000_000.0 {
+        return None;
+    }
+    Some(scaled as u32)
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+fn read_host_load_avg_1m_x100() -> Option<u32> {
+    None
+}
+
+#[cfg(target_os = "linux")]
 fn read_host_system_times() -> Option<(u64, u64, u64)> {
     let content = std::fs::read_to_string("/proc/stat").ok()?;
     parse_proc_stat_cpu_line(&content)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn read_host_system_times() -> Option<(u64, u64, u64)> {
+    None
 }
 
 #[cfg(test)]

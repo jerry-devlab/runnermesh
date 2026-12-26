@@ -1,0 +1,73 @@
+{
+  "schema_version": 1,
+  "user_mode": "auto",
+  "zen": "disabled",
+  "probe_enabled": {},
+  "auto_idle_threshold_seconds": 300,
+  "ui_preferences": {
+    "theme": "system",
+    "language": "en-US",
+    "menu_hints_enabled": false
+  },
+  "start_on_login": false,
+  "update_checks_enabled": false,
+  "node_profile": "macos-workstation",
+  "resource_policy": {
+    "enabled": false,
+    "idle": {
+      "cpu_max_percent": null,
+      "priority_class": "normal",
+      "eco_qos": false,
+      "memory_soft_budget_mib": null
+    },
+    "force_ci": {
+      "cpu_max_percent": null,
+      "priority_class": "normal",
+      "eco_qos": false,
+      "memory_soft_budget_mib": null
+    },
+    "work": {
+      "cpu_max_percent": null,
+      "priority_class": "below-normal",
+      "eco_qos": false,
+      "memory_soft_budget_mib": null
+    },
+    "gaming": {
+      "cpu_max_percent": null,
+      "priority_class": "idle",
+      "eco_qos": false,
+      "memory_soft_budget_mib": null
+    },
+    "zen": {
+      "cpu_max_percent": null,
+      "priority_class": "idle",
+      "eco_qos": false,
+      "memory_soft_budget_mib": null
+    },
+    "maintenance": {
+      "cpu_max_percent": null,
+      "priority_class": "below-normal",
+      "eco_qos": false,
+      "memory_soft_budget_mib": null
+    },
+    "battery": {
+      "cpu_max_percent": null,
+      "priority_class": "below-normal",
+      "eco_qos": false,
+      "memory_soft_budget_mib": null
+    }
+  },
+  "mesh": {
+    "enabled": false,
+    "heartbeat_interval_secs": 30,
+    "allow_insecure_loopback": false,
+    "remote_control_enabled": false,
+    "coordination_enabled": false,
+    "max_admitted_runners": 1,
+    "battery_contribution_allowed": false,
+    "priority_weight": 100,
+    "capability_tags": [
+      "macos-arm64"
+    ]
+  }
+}

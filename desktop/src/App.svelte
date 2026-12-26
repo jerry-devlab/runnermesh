@@ -7,7 +7,7 @@
   import MeshPanel from './MeshPanel.svelte'
   import ResourcePolicyPanel from './ResourcePolicyPanel.svelte'
   import { cachedInventory, call, checkForUpdates, hostMetrics, isSandbox, takeTrayNavigation, traySnapshot } from './bridge'
-  import type { Action, Candidate, Doctor, FleetBucket, HostMetrics, Inventory, InventorySource, InventoryStatus, Locations, ResourceSample, Runner, Snapshot, TraySnapshot, UiPreferences, UpdateCheckResult } from './bridge'
+  import type { Action, Candidate, Doctor, FleetBucket, HostMetrics, Inventory, InventorySource, InventoryStatus, Locations, ResourceSample, Runner, RunnerOnboardingReport, Snapshot, TraySnapshot, UiPreferences, UpdateCheckResult } from './bridge'
   import { fleetBucket, fleetLabels, fleetOrder, runnerDisplayState } from './fleet'
   import { inventoryRevision, lastRetryStatus, lastScanStatus, observationReasons as collectObservationReasons, scanSources, scanStatus } from './inventory'
 
@@ -94,6 +94,9 @@
   let updateCheckBusy = $state(false)
   let updateCheckResult = $state<UpdateCheckResult | null>(null)
   let updateCheckError = $state('')
+  let onboardingReport = $state<RunnerOnboardingReport | null>(null)
+  let onboardingLoading = $state(false)
+  let onboardingError = $state('')
   let dialogs: HTMLDialogElement
   let pending = $state<{ title: string; explanation: string; action: Action }>()
   let history = $state<{ time: string; label: string; result: string }[]>([])
@@ -412,6 +415,19 @@
     finally { busy = false }
   }
 
+  async function loadOnboardingGuide() {
+    if (onboardingLoading || !connected) return
+    onboardingLoading = true
+    onboardingError = ''
+    try {
+      onboardingReport = await call({ action: 'runner-onboarding' }, 'runner-onboarding')
+    } catch (error) {
+      onboardingError = explain(error)
+    } finally {
+      onboardingLoading = false
+    }
+  }
+
   function changePreference<K extends keyof UiPreferences>(key: K, value: UiPreferences[K]) {
     if (snapshot) void run({ action: 'preferences', ui_preferences: { ...snapshot.ui_preferences, [key]: value } }, '保存外观偏好', 'accepted')
   }
@@ -536,6 +552,50 @@
           </div>
         </section>
       </div>
+      {@const isEnRunners = snapshot?.effective_ui_preferences.locale === 'en-US'}
+      <section class="card policy-section" aria-label={isEnRunners ? 'Clean User-Session Runner Onboarding Guide' : '用户会话 Runner 引导指南'}>
+        <header class="card-head">
+          <h2>{isEnRunners ? 'User-Session Runner Guided Onboarding (v1.2)' : '普通用户会话 Runner 引导指南（v1.2）'}</h2>
+          <div class="actions">
+            {#if onboardingReport}
+              <span class="status" data-state={onboardingReport.readiness === 'READY_USER_SESSION' ? 'ENABLED' : 'UNKNOWN'}>
+                {onboardingReport.readiness}
+              </span>
+            {/if}
+            <button disabled={!connected || onboardingLoading} onclick={loadOnboardingGuide}>
+              {onboardingLoading
+                ? (isEnRunners ? 'Checking…' : '正在生成…')
+                : (isEnRunners ? 'Refresh Preflight Guide' : '生成本机预检与接入步骤')}
+            </button>
+          </div>
+        </header>
+        <div class="detail">
+          <p class="muted">
+            {isEnRunners
+              ? 'Read-only preflight guide: never modifies existing Windows Services or deletes GitHub registrations. Explains how to add a standard user-session runner for zero-UAC Job Object CPU/EcoQoS control.'
+              : '只读预检指南：绝不修改既有 Windows 服务或删除 GitHub 注册。提供可复制、可回滚的普通用户会话 Runner 接入步骤，免 UAC 解锁完整 CPU 限额与 EcoQoS 控制。'}
+          </p>
+          {#if onboardingError}<p class="notice" role="alert">{onboardingError}</p>{/if}
+          {#if onboardingReport}
+            <dl class="facts">
+              <div><dt>{isEnRunners ? 'User-Session Runners' : '用户会话 Runner'}</dt><dd>{onboardingReport.managed_user_session_count}</dd></div>
+              <div><dt>{isEnRunners ? 'External Service Runners' : '外部服务 Runner'}</dt><dd>{onboardingReport.external_service_count}</dd></div>
+              <div><dt>{isEnRunners ? 'Observe-Only Runners' : '仅监测状态数'}</dt><dd>{onboardingReport.observe_only_runner_count}</dd></div>
+              <div><dt>{isEnRunners ? 'Suggested Root' : '推荐独立目录'}</dt><dd><code>{onboardingReport.suggested_runner_root}</code></dd></div>
+            </dl>
+            {#each onboardingReport.steps as step (step.step_id)}
+              <div class="settings" style="margin-top:0.75rem; padding-top:0.5rem; border-top:1px solid var(--border, #333)">
+                <strong>{isEnRunners ? step.title_en : step.title_zh}</strong>
+                <p class="muted">{isEnRunners ? step.description_en : step.description_zh}</p>
+                {#if step.command}<code>{step.command}</code>{/if}
+                {#if isEnRunners ? step.reversible_note_en : step.reversible_note_zh}
+                  <small class="muted">{isEnRunners ? step.reversible_note_en : step.reversible_note_zh}</small>
+                {/if}
+              </div>
+            {/each}
+          {/if}
+        </div>
+      </section>
     {:else if page === 'discover'}
       <header class="heading"><div><h1>发现与接管</h1><p>Agent 每 15 分钟更新本机发现结果。</p></div><div class="actions"><button disabled={!connected || busy} onclick={() => addDirectory = !addDirectory}>仅检查指定目录</button><button class="primary" disabled={!connected || busy} onclick={() => scan()}>扫描本机</button></div></header>
       {#if addDirectory}<form class="summary" onsubmit={(event) => { event.preventDefault(); void scan(directory.trim()) }}><label for="runner-home">本机安装目录</label><input id="runner-home" bind:value={directory} required placeholder="C:\runners\build" /><button disabled={!connected || busy} type="submit">检查目录</button></form>{/if}

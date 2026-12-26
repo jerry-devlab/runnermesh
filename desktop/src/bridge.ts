@@ -774,6 +774,37 @@ export type InventoryStatus = {
   resources: { role: 'LISTENER' | 'WORKER'; pid: number; working_set_bytes: number; cpu_basis_points: number | null }[]
 }
 
+export type OnboardingReadiness =
+  | 'READY_USER_SESSION'
+  | 'NEEDS_USER_SESSION_RUNNER'
+  | 'EXTERNAL_SERVICE_OBSERVE_ONLY'
+  | 'MIXED_OBSERVE_ONLY_AND_MANAGED'
+
+export type OnboardingStep = {
+  step_id: string
+  title_en: string
+  title_zh: string
+  description_en: string
+  description_zh: string
+  command?: string | null
+  reversible_note_en?: string | null
+  reversible_note_zh?: string | null
+}
+
+export type RunnerOnboardingReport = {
+  schema_version: number
+  host_os: string
+  host_environment?: string | null
+  readiness: OnboardingReadiness
+  managed_user_session_count: number
+  external_service_count: number
+  observe_only_runner_count: number
+  observe_only_reason_codes: string[]
+  suggested_runner_root: string
+  suggested_credential_key: string
+  steps: OnboardingStep[]
+}
+
 export type Doctor = { checks: { id: string; status: string; reason_code: string | null }[] }
 export type HostMetrics = { cpu_percent: number | null; memory_available_bytes: number | null; memory_total_bytes: number | null }
 type Replies = {
@@ -786,6 +817,7 @@ type Replies = {
   accepted: { snapshot: Snapshot }
   'auto-policy-simulation': AutoPolicySimulationResult
   'node-snapshot': NodeSnapshot
+  'runner-onboarding': RunnerOnboardingReport
 }
 type Reply = { [Key in keyof Replies]: { type: Key; payload: Replies[Key] } }[keyof Replies] | { type: 'rejected'; payload: { reason_code: string } }
 
@@ -818,7 +850,7 @@ export type Action =
   | { action: 'simulate-auto-policy'; input: AutoPolicySimulationInput }
   | { action: 'set-mesh-config'; config: MeshConnectorConfig }
   | { action: 'set-supply-budget'; budget: SupplyBudgetConfig }
-  | { action: 'reset-supply-budget-counters' }
+  | { action: 'reset-supply-budget-counters' | 'runner-onboarding' }
 
 export async function call<Key extends keyof Replies>(action: Action, expected: Key): Promise<Replies[Key]> {
   const reply = await invoke<Reply>('agent', { action })

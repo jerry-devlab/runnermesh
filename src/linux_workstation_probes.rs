@@ -143,14 +143,121 @@ pub fn parse_loginctl_session_output(output: &str, now_ms: u64) -> SessionEviden
     }
 }
 
-/// Probes optional Linux workstation power/session state; cleanly returns `Unavailable`
-/// on headless servers when no display/battery exists.
+/// Parses macOS `pmset -g batt` output into normalized `PowerEvidence`.
+/// Returns `Unavailable` on headless Mac desktops without battery/mains lines.
+pub fn parse_macos_pmset_batt(output: &str, now_ms: u64) -> PowerEvidence {
+    let mut source = None;
+    let mut battery_percent = None;
+
+    for line in output.lines() {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("now drawing from 'ac power'") {
+            source = Some(PowerSourceState::Ac);
+        } else if lower.contains("now drawing from 'battery power'") {
+            source = Some(PowerSourceState::Battery);
+        }
+        if battery_percent.is_none() {
+            for token in line.split(|c: char| !c.is_ascii_digit() && c != '%') {
+                if let Some(num) = token.strip_suffix('%') {
+                    if let Ok(v) = num.parse::<u64>() {
+                        if v <= 100 {
+                            battery_percent = Some(v as u8);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    match source {
+        Some(src) => PowerEvidence {
+            validity: ObservationValidity::Valid,
+            source: src,
+            battery_percent,
+            observed_at_ms: now_ms,
+            reason_code: None,
+        },
+        None => PowerEvidence {
+            validity: ObservationValidity::Unavailable,
+            source: PowerSourceState::Unavailable,
+            battery_percent: None,
+            observed_at_ms: now_ms,
+            reason_code: Some(static_reason("macos-power-probe-unavailable")),
+        },
+    }
+}
+
+/// Parses macOS `ioreg -c IOHIDSystem` output for `HIDIdleTime` (nanoseconds).
+pub fn parse_macos_hid_idle_ns(output: &str) -> Option<u64> {
+    for line in output.lines() {
+        if let Some(idx) = line.find("HIDIdleTime") {
+            let after = &line[idx + "HIDIdleTime".len()..];
+            if let Some((_, rhs)) = after.split_once('=') {
+                let token = rhs.split_whitespace().next()?;
+                if let Ok(ns) = token.parse::<u64>() {
+                    return Some(ns);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Probes optional Linux/macOS workstation power state; cleanly returns `Unavailable`
+/// on headless servers when no battery/mains source exists.
 pub fn probe_linux_workstation_power(now_ms: u64) -> PowerEvidence {
     #[cfg(target_os = "linux")]
     {
         read_linux_power_supply_dir(Path::new("/sys/class/power_supply"), now_ms)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        let Ok(mut child) = std::process::Command::new("/usr/bin/pmset")
+            .args(["-g", "batt"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        else {
+            return PowerEvidence {
+                validity: ObservationValidity::Unavailable,
+                source: PowerSourceState::Unavailable,
+                battery_percent: None,
+                observed_at_ms: now_ms,
+                reason_code: Some(static_reason("macos-power-probe-unavailable")),
+            };
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break Some(st),
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+            }
+        };
+        let Some(status) = status.filter(|st| st.success()) else {
+            return PowerEvidence {
+                validity: ObservationValidity::Unavailable,
+                source: PowerSourceState::Unavailable,
+                battery_percent: None,
+                observed_at_ms: now_ms,
+                reason_code: Some(static_reason("macos-power-probe-unavailable")),
+            };
+        };
+        let mut stdout = String::new();
+        if let Some(out) = child.stdout.take() {
+            use std::io::Read;
+            let _ = out.take(4096).read_to_string(&mut stdout);
+        }
+        parse_macos_pmset_batt(&stdout, now_ms)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         PowerEvidence {
             validity: ObservationValidity::Unavailable,

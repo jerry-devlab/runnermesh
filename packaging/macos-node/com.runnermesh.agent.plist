@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  RunnerMesh macOS Apple Silicon (ARM64) User-Session LaunchAgent Template (v1.2)
+  Install to: ~/Library/LaunchAgents/com.runnermesh.agent.plist
+  Replace @@HOME@@ with your actual $HOME before loading:
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.runnermesh.agent.plist
+  Runs strictly as your standard macOS user (zero root required).
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.runnermesh.agent</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>@@HOME@@/.local/bin/runnermesh-agent</string>
+    <string>--config</string>
+    <string>@@HOME@@/.config/runnermesh/agent.json</string>
+    <string>--state-dir</string>
+    <string>@@HOME@@/.local/state/runnermesh</string>
+    <string>--node-profile</string>
+    <string>macos-workstation</string>
+  </array>
+
+  <key>RunAtLoad</key>
+  <true/>
+
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+
+  <key>ProcessType</key>
+  <string>Background</string>
+
+  <key>StandardOutPath</key>
+  <string>@@HOME@@/.local/state/runnermesh/agent.stdout.log</string>
+
+  <key>StandardErrorPath</key>
+  <string>@@HOME@@/.local/state/runnermesh/agent.stderr.log</string>
+</dict>
+</plist>

@@ -446,7 +446,29 @@ pub fn probe_resource_control_capabilities() -> ResourceControlCapabilities {
     {
         crate::linux_resource_control::probe_linux_resource_capabilities(logical_cpu_count)
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    {
+        ResourceControlCapabilities {
+            platform_is_windows: false,
+            windows_build: 0,
+            logical_cpu_count,
+            job_object_cpu_rate: CapabilitySupport::Unsupported,
+            nested_job_objects: CapabilitySupport::Unsupported,
+            process_priority: CapabilitySupport::Supported,
+            eco_qos: CapabilitySupport::Unsupported,
+            memory_monitoring: CapabilitySupport::Supported,
+            memory_hard_limit_policy: "isolated-contract-only".to_owned(),
+            requires_elevation: false,
+            notes: vec![
+                "macOS workstation: non-destructive POSIX nice/setpriority and RSS monitoring supported; OS-level hard CPU quota unavailable".to_owned(),
+            ],
+            cgroup_v2_cpu_max: None,
+            cgroup_v2_memory_current: None,
+            cgroup_v2_memory_high: None,
+            cgroup_v2_delegation: None,
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         ResourceControlCapabilities {
             platform_is_windows: false,
