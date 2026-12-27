@@ -165,18 +165,20 @@ jobs:
       - name: Download assembled bundle, re-verify SHA256SUMS, and create Draft Release (never auto-published)
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           RUN_ID: ${{ github.run_id }}
           VER: ${{ inputs.version }}
           HEAD_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
           mkdir -p dist-stage/release
-          gh run download "$RUN_ID" -n "runnermesh-release-assembled-${VER}-${HEAD_SHA}" -D dist-stage/release
+          gh run download "$RUN_ID" -R "$GH_REPO" -n "runnermesh-release-assembled-${VER}-${HEAD_SHA}" -D dist-stage/release
           (
             cd dist-stage/release
             sha256sum -c SHA256SUMS
           )
           gh release create "v${VER}" dist-stage/release/* \
+            -R "$GH_REPO" \
             --draft \
             --target "$HEAD_SHA" \
             --title "RunnerMesh v${VER}" \
