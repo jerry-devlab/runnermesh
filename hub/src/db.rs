@@ -2184,8 +2184,7 @@ impl HubStore {
         let cutoff_24h = now_ms.saturating_sub(WINDOW_24H_MS);
         let cutoff_7d = now_ms.saturating_sub(WINDOW_7D_MS);
 
-        let window_24h = collect_history_window(&conn, cutoff_24h)?;
-        let window_7d = collect_history_window(&conn, cutoff_7d)?;
+        let (window_24h, window_7d) = collect_history_windows(&conn, cutoff_24h, cutoff_7d)?;
         let coordination_24h = collect_coordination_window(&conn, cutoff_24h)?;
         let coordination_7d = collect_coordination_window(&conn, cutoff_7d)?;
 
@@ -3055,26 +3054,92 @@ fn migrate(conn: &mut Connection) -> Result<(), HubStoreError> {
     Ok(())
 }
 
-fn collect_history_window(
+#[derive(Default)]
+struct WindowAcc {
+    samples: u64,
+    unique_nodes: BTreeSet<String>,
+    busy_samples: u64,
+    admitted_idle_samples: u64,
+    total_busy_runners: u64,
+    total_admitted_idle_runners: u64,
+}
+
+impl WindowAcc {
+    fn record(&mut self, node_id: &str, pt: &MeshHistoryPoint) {
+        self.samples = self.samples.saturating_add(1);
+        self.unique_nodes.insert(node_id.to_owned());
+        if pt.runners_busy > 0 {
+            self.busy_samples = self.busy_samples.saturating_add(1);
+        }
+        if pt.runners_admitted_idle > 0 {
+            self.admitted_idle_samples = self.admitted_idle_samples.saturating_add(1);
+        }
+        self.total_busy_runners = self
+            .total_busy_runners
+            .saturating_add(pt.runners_busy as u64);
+        self.total_admitted_idle_runners = self
+            .total_admitted_idle_runners
+            .saturating_add(pt.runners_admitted_idle as u64);
+    }
+
+    fn finish(self) -> FleetInsightsWindow {
+        let (busy_sample_ratio_percent, avg_admitted_idle_x100, avg_busy_x100) = match self
+            .busy_samples
+            .saturating_mul(100)
+            .saturating_add(self.samples / 2)
+            .checked_div(self.samples)
+        {
+            Some(ratio) => {
+                let avg_idle = self
+                    .total_admitted_idle_runners
+                    .saturating_mul(100)
+                    .saturating_add(self.samples / 2)
+                    .checked_div(self.samples)
+                    .unwrap_or(0);
+                let avg_busy = self
+                    .total_busy_runners
+                    .saturating_mul(100)
+                    .saturating_add(self.samples / 2)
+                    .checked_div(self.samples)
+                    .unwrap_or(0);
+                (
+                    Some(ratio.min(100) as u8),
+                    avg_idle.min(u64::from(u32::MAX)) as u32,
+                    avg_busy.min(u64::from(u32::MAX)) as u32,
+                )
+            }
+            None => (None, 0, 0),
+        };
+        FleetInsightsWindow {
+            snapshot_samples: self.samples,
+            unique_reporting_nodes: self.unique_nodes.len(),
+            busy_runner_samples: self.busy_samples,
+            admitted_idle_runner_samples: self.admitted_idle_samples,
+            busy_sample_ratio_percent,
+            avg_admitted_idle_x100,
+            avg_busy_x100,
+        }
+    }
+}
+
+/// Aggregates both 24h and 7d history windows in a single pass over the 7d range.
+fn collect_history_windows(
     conn: &Connection,
-    cutoff_ms: u64,
-) -> Result<FleetInsightsWindow, HubStoreError> {
+    cutoff_24h: u64,
+    cutoff_7d: u64,
+) -> Result<(FleetInsightsWindow, FleetInsightsWindow), HubStoreError> {
     let mut stmt = conn
         .prepare(
-            "SELECT node_id, point_json FROM snapshot_history
+            "SELECT node_id, received_at_ms, point_json FROM snapshot_history
              WHERE received_at_ms >= ?1",
         )
         .map_err(|e| HubStoreError::Internal(e.to_string()))?;
     let mut rows = stmt
-        .query(params![cutoff_ms as i64])
+        .query(params![cutoff_7d as i64])
         .map_err(|e| HubStoreError::Internal(e.to_string()))?;
 
-    let mut samples = 0u64;
-    let mut unique_nodes: BTreeSet<String> = BTreeSet::new();
-    let mut busy_samples = 0u64;
-    let mut admitted_idle_samples = 0u64;
-    let mut total_busy_runners = 0u64;
-    let mut total_admitted_idle_runners = 0u64;
+    let mut acc_24h = WindowAcc::default();
+    let mut acc_7d = WindowAcc::default();
 
     while let Some(row) = rows
         .next()
@@ -3083,58 +3148,21 @@ fn collect_history_window(
         let node_id: String = row
             .get(0)
             .map_err(|e| HubStoreError::Internal(e.to_string()))?;
-        let point_json: String = row
+        let received_at_ms: i64 = row
             .get(1)
             .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+        let point_json: String = row
+            .get(2)
+            .map_err(|e| HubStoreError::Internal(e.to_string()))?;
         if let Ok(pt) = serde_json::from_str::<MeshHistoryPoint>(&point_json) {
-            samples = samples.saturating_add(1);
-            unique_nodes.insert(node_id);
-            if pt.runners_busy > 0 {
-                busy_samples = busy_samples.saturating_add(1);
+            acc_7d.record(&node_id, &pt);
+            if received_at_ms >= cutoff_24h as i64 {
+                acc_24h.record(&node_id, &pt);
             }
-            if pt.runners_admitted_idle > 0 {
-                admitted_idle_samples = admitted_idle_samples.saturating_add(1);
-            }
-            total_busy_runners = total_busy_runners.saturating_add(pt.runners_busy as u64);
-            total_admitted_idle_runners =
-                total_admitted_idle_runners.saturating_add(pt.runners_admitted_idle as u64);
         }
     }
 
-    let (busy_sample_ratio_percent, avg_admitted_idle_x100, avg_busy_x100) = match busy_samples
-        .saturating_mul(100)
-        .saturating_add(samples / 2)
-        .checked_div(samples)
-    {
-        Some(ratio) => {
-            let avg_idle = total_admitted_idle_runners
-                .saturating_mul(100)
-                .saturating_add(samples / 2)
-                .checked_div(samples)
-                .unwrap_or(0);
-            let avg_busy = total_busy_runners
-                .saturating_mul(100)
-                .saturating_add(samples / 2)
-                .checked_div(samples)
-                .unwrap_or(0);
-            (
-                Some(ratio.min(100) as u8),
-                avg_idle.min(u64::from(u32::MAX)) as u32,
-                avg_busy.min(u64::from(u32::MAX)) as u32,
-            )
-        }
-        None => (None, 0, 0),
-    };
-
-    Ok(FleetInsightsWindow {
-        snapshot_samples: samples,
-        unique_reporting_nodes: unique_nodes.len(),
-        busy_runner_samples: busy_samples,
-        admitted_idle_runner_samples: admitted_idle_samples,
-        busy_sample_ratio_percent,
-        avg_admitted_idle_x100,
-        avg_busy_x100,
-    })
+    Ok((acc_24h.finish(), acc_7d.finish()))
 }
 
 fn collect_coordination_window(

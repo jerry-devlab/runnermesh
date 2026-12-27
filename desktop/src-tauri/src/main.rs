@@ -446,9 +446,13 @@ async fn check_for_updates(
 
 #[tauri::command]
 async fn runner_setup_scaffold(
+    connection: tauri::State<'_, DesktopConnection>,
     target_dir: String,
     apply: bool,
 ) -> Result<runnermesh::RunnerSetupReport, String> {
+    if apply && connection.sandbox {
+        return Err("runner setup scaffold apply is disabled in sandbox mode".to_owned());
+    }
     tauri::async_runtime::spawn_blocking(move || {
         runnermesh::prepare_or_apply_user_session_setup(&runnermesh::RunnerSetupRequest {
             target_dir: std::path::PathBuf::from(target_dir),

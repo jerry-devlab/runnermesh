@@ -11,14 +11,14 @@
 
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
-    path::{Component, Path, PathBuf},
+    io::{self, Read, Seek, SeekFrom, Write},
+    path::{Component, Path, PathBuf, Prefix},
 };
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::installation::is_macos_sealed_root_symlink;
+use crate::installation::is_reparse_or_symlink_meta;
 
 pub const RUNNER_SETUP_SCHEMA_VERSION: u32 = 1;
 const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB bound for official runner archives
@@ -90,8 +90,8 @@ pub fn prepare_or_apply_user_session_setup(
 
     let work_dir = request.target_dir.join("_work");
     if let Ok(meta) = fs::symlink_metadata(&work_dir) {
-        if meta.file_type().is_symlink() {
-            return Err("refusing to reuse symlinked _work directory".to_owned());
+        if is_reparse_or_symlink_meta(&work_dir, &meta) {
+            return Err("refusing to reuse symlink or junction `_work` directory".to_owned());
         }
         if !meta.file_type().is_dir() {
             return Err("refusing target where _work is not a directory".to_owned());
@@ -99,11 +99,13 @@ pub fn prepare_or_apply_user_session_setup(
     }
 
     // Optional archive validation (strictly requires expected SHA-256).
-    let (archive_verified, archive_sha256) = match (
+    // Returns the already-opened, rewound verified `File` handle so extraction never
+    // reopens the archive by path (eliminating verify-to-extract TOCTOU).
+    let (archive_verified, archive_sha256, verified_archive_file, archive_is_zip) = match (
         &request.runner_archive,
         &request.expected_sha256,
     ) {
-        (None, None) => (None, None),
+        (None, None) => (None, None, None, false),
         (None, Some(_)) => {
             return Err("--expected-sha256 requires --runner-archive".to_owned());
         }
@@ -121,8 +123,13 @@ pub fn prepare_or_apply_user_session_setup(
                         .to_owned(),
                 );
             }
-            let actual_hex = verify_regular_archive_sha256(archive_path, &expected_norm)?;
-            (Some(true), Some(actual_hex))
+            let is_zip = archive_path
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|s| s.eq_ignore_ascii_case("zip"))
+                .unwrap_or(false);
+            let (actual_hex, file) = verify_regular_archive_sha256(archive_path, &expected_norm)?;
+            (Some(true), Some(actual_hex), Some(file), is_zip)
         }
     };
 
@@ -170,8 +177,9 @@ pub fn prepare_or_apply_user_session_setup(
         restrict_dir_permissions_if_unix(&work_dir)?;
         created_items.push("_work".to_owned());
 
-        if let Some(ref archive_path) = request.runner_archive {
-            let extracted = extract_verified_zip_safely(archive_path, &request.target_dir)?;
+        if let Some(verified_file) = verified_archive_file {
+            let extracted =
+                extract_verified_zip_safely(verified_file, archive_is_zip, &request.target_dir)?;
             created_items.push(format!("archive_extracted:{extracted}_entries"));
         }
 
@@ -228,12 +236,24 @@ fn validate_target_dir_safety(target: &Path) -> Result<(), String> {
     }
     if target
         .components()
-        .any(|c| matches!(c, Component::ParentDir))
+        .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
     {
-        return Err("target directory path must not contain `..` traversal components".to_owned());
+        return Err("target directory path must not contain `.` or `..` components".to_owned());
     }
     if !target.is_absolute() {
         return Err("target directory path must be an absolute path".to_owned());
+    }
+
+    // On Windows, refuse verbatim (`\\?\`), device (`\\.\`), and UNC (`\\server\share`) prefixes.
+    for comp in target.components() {
+        if let Component::Prefix(prefix) = comp {
+            if !matches!(prefix.kind(), Prefix::Disk(_)) {
+                return Err(
+                    "refusing non-disk path prefix (verbatim/device/UNC paths are forbidden)"
+                        .to_owned(),
+                );
+            }
+        }
     }
 
     // Refuse filesystem roots (e.g. `C:\`, `/`).
@@ -241,38 +261,44 @@ fn validate_target_dir_safety(target: &Path) -> Result<(), String> {
         return Err("refusing filesystem root as runner target directory".to_owned());
     }
 
-    // Refuse OS system directories on Windows and Unix.
-    let norm_lower = trimmed.replace('\\', "/").to_ascii_lowercase();
-    let norm_trimmed = norm_lower.trim_end_matches('/');
-    let forbidden_prefixes = [
-        "c:/windows",
-        "c:/program files",
-        "c:/program files (x86)",
-        "c:/programdata",
-        "/etc",
-        "/usr",
-        "/bin",
-        "/sbin",
-        "/lib",
-        "/system",
-        "/library",
-        "/proc",
-        "/sys",
-        "/dev",
+    // Reconstruct normalized lowercase path from parsed components (eliminates repeated separators).
+    let norm_trimmed = normalize_components_lower(target);
+    let mut forbidden_prefixes: Vec<String> = vec![
+        "c:/windows".to_owned(),
+        "c:/program files".to_owned(),
+        "c:/program files (x86)".to_owned(),
+        "c:/programdata".to_owned(),
+        "/etc".to_owned(),
+        "/private/etc".to_owned(),
+        "/usr".to_owned(),
+        "/bin".to_owned(),
+        "/sbin".to_owned(),
+        "/lib".to_owned(),
+        "/system".to_owned(),
+        "/library".to_owned(),
+        "/proc".to_owned(),
+        "/sys".to_owned(),
+        "/dev".to_owned(),
     ];
-    for prefix in forbidden_prefixes {
-        if norm_trimmed == prefix || norm_trimmed.starts_with(&format!("{prefix}/")) {
+    if let Ok(sys_root) = std::env::var("SystemRoot") {
+        let sr = normalize_components_lower(Path::new(&sys_root));
+        if !sr.is_empty() && !forbidden_prefixes.contains(&sr) {
+            forbidden_prefixes.push(sr);
+        }
+    }
+    for prefix in &forbidden_prefixes {
+        if norm_trimmed == *prefix || norm_trimmed.starts_with(&format!("{prefix}/")) {
             return Err(format!(
                 "refusing protected OS system directory as runner target: {prefix}"
             ));
         }
     }
 
-    // Refuse any symlink along existing ancestors or target itself (allowing macOS SIP `/var` -> `private/var`).
+    // Refuse any symlink or NTFS junction along existing ancestors or target itself.
     ensure_no_symlink_ancestors(target)?;
     if let Ok(meta) = fs::symlink_metadata(target) {
-        if meta.file_type().is_symlink() && !is_macos_sealed_root_symlink(target, &meta) {
-            return Err("refusing symlink target directory".to_owned());
+        if is_reparse_or_symlink_meta(target, &meta) {
+            return Err("refusing symlink or junction target directory".to_owned());
         }
         if !meta.file_type().is_dir() {
             return Err("target path already exists and is not a directory".to_owned());
@@ -280,6 +306,32 @@ fn validate_target_dir_safety(target: &Path) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+fn normalize_components_lower(path: &Path) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut has_root_only = false;
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => {
+                parts.push(p.as_os_str().to_string_lossy().to_ascii_lowercase());
+            }
+            Component::RootDir => {
+                if parts.is_empty() {
+                    has_root_only = true;
+                }
+            }
+            Component::Normal(seg) => {
+                parts.push(seg.to_string_lossy().to_ascii_lowercase());
+            }
+            Component::CurDir | Component::ParentDir => {}
+        }
+    }
+    if has_root_only {
+        format!("/{}", parts.join("/"))
+    } else {
+        parts.join("/")
+    }
 }
 
 fn ensure_no_symlink_ancestors(path: &Path) -> Result<(), String> {
@@ -291,8 +343,10 @@ fn ensure_no_symlink_ancestors(path: &Path) -> Result<(), String> {
         }
         match fs::symlink_metadata(&cur) {
             Ok(meta) => {
-                if meta.file_type().is_symlink() && !is_macos_sealed_root_symlink(&cur, &meta) {
-                    return Err("refusing path containing a symlink component".to_owned());
+                if is_reparse_or_symlink_meta(&cur, &meta) {
+                    return Err(
+                        "refusing path containing a symlink or junction component".to_owned()
+                    );
                 }
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => break,
@@ -315,8 +369,8 @@ fn create_dir_all_no_symlinks(path: &Path) -> Result<(), String> {
     fs::create_dir_all(path).map_err(|e| format!("failed to create target directory: {e}"))?;
     let meta = fs::symlink_metadata(path)
         .map_err(|e| format!("failed to verify created target directory: {e}"))?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-        return Err("target directory became a symlink or non-directory".to_owned());
+    if is_reparse_or_symlink_meta(path, &meta) || !meta.file_type().is_dir() {
+        return Err("target directory became a symlink, junction, or non-directory".to_owned());
     }
     Ok(())
 }
@@ -324,8 +378,8 @@ fn create_dir_all_no_symlinks(path: &Path) -> Result<(), String> {
 fn create_dir_no_symlink(path: &Path) -> Result<(), String> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                return Err("refusing symlink or non-directory at `_work`".to_owned());
+            if is_reparse_or_symlink_meta(path, &meta) || !meta.file_type().is_dir() {
+                return Err("refusing symlink, junction, or non-directory at `_work`".to_owned());
             }
             Ok(())
         }
@@ -356,9 +410,9 @@ fn write_new_file_no_overwrite(
     executable_on_unix: bool,
 ) -> Result<bool, String> {
     if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
+        if is_reparse_or_symlink_meta(path, &meta) {
             return Err(format!(
-                "refusing symlink at destination file `{}`",
+                "refusing symlink or reparse point at destination file `{}`",
                 path.file_name().and_then(|s| s.to_str()).unwrap_or("file")
             ));
         }
@@ -390,12 +444,12 @@ fn write_new_file_no_overwrite(
 fn verify_regular_archive_sha256(
     archive_path: &Path,
     expected_hex: &str,
-) -> Result<String, String> {
+) -> Result<(String, File), String> {
     ensure_no_symlink_ancestors(archive_path)?;
     let meta = fs::symlink_metadata(archive_path)
         .map_err(|e| format!("runner archive cannot be inspected: {e}"))?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-        return Err("refusing symlink or non-regular runner archive".to_owned());
+    if is_reparse_or_symlink_meta(archive_path, &meta) || !meta.file_type().is_file() {
+        return Err("refusing symlink, reparse point, or non-regular runner archive".to_owned());
     }
     if meta.len() > MAX_ARCHIVE_BYTES {
         return Err("runner archive exceeds 512 MiB safety bound".to_owned());
@@ -431,24 +485,24 @@ fn verify_regular_archive_sha256(
             "runner archive SHA-256 mismatch: expected {expected_hex}, got {actual_hex}"
         ));
     }
-    Ok(actual_hex)
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| format!("failed to rewind verified archive handle: {e}"))?;
+    Ok((actual_hex, file))
 }
 
-fn extract_verified_zip_safely(archive_path: &Path, target_dir: &Path) -> Result<usize, String> {
-    let ext = archive_path
-        .extension()
-        .and_then(|s| s.to_str())
-        .map(str::to_ascii_lowercase);
-    if ext.as_deref() != Some("zip") {
+fn extract_verified_zip_safely(
+    verified_file: File,
+    is_zip_extension: bool,
+    target_dir: &Path,
+) -> Result<usize, String> {
+    if !is_zip_extension {
         return Err(
             "automated extraction supports `.zip` archives only; for `.tar.gz` verify SHA-256 and extract with `tar -xzf`"
                 .to_owned(),
         );
     }
 
-    let file = File::open(archive_path)
-        .map_err(|e| format!("failed to reopen verified zip archive: {e}"))?;
-    let mut archive = zip::ZipArchive::new(file)
+    let mut archive = zip::ZipArchive::new(verified_file)
         .map_err(|e| format!("failed to parse verified zip archive: {e}"))?;
     if archive.len() > MAX_ARCHIVE_ENTRIES {
         return Err("zip archive exceeds maximum entry count safety bound".to_owned());
@@ -507,9 +561,10 @@ fn extract_verified_zip_safely(archive_path: &Path, target_dir: &Path) -> Result
                 create_dir_all_no_symlinks(parent)?;
             }
             if let Ok(meta) = fs::symlink_metadata(&dest) {
-                if meta.file_type().is_symlink() {
+                if is_reparse_or_symlink_meta(&dest, &meta) {
                     return Err(
-                        "refusing to overwrite symlink during archive extraction".to_owned()
+                        "refusing to overwrite symlink or reparse point during archive extraction"
+                            .to_owned(),
                     );
                 }
                 continue;
@@ -537,9 +592,9 @@ fn extract_verified_zip_safely(archive_path: &Path, target_dir: &Path) -> Result
             #[cfg(unix)]
             if let Some(mode) = entry.unix_mode() {
                 use std::os::unix::fs::PermissionsExt;
-                // Keep owner permissions only (strip setuid/setgid/sticky/world-write bits).
-                let safe_mode = (mode & 0o755) | 0o600;
-                let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(safe_mode));
+                // Keep owner permissions only (strip group/other/setuid/setgid/sticky bits).
+                let safe_mode = (mode & 0o700) | 0o600;
+                let _ = out.set_permissions(fs::Permissions::from_mode(safe_mode));
             }
             extracted_count += 1;
         }
@@ -729,16 +784,76 @@ mod tests {
         .is_err());
 
         #[cfg(windows)]
-        let sys_path = PathBuf::from(r"C:\Windows\Temp\runnermesh-bad");
+        let bad_paths = [
+            PathBuf::from(r"C:\Windows\Temp\runnermesh-bad"),
+            PathBuf::from(r"\\?\C:\Windows\Temp\runnermesh-bad"),
+            PathBuf::from(r"\\.\C:\Windows\Temp\runnermesh-bad"),
+            PathBuf::from(r"\\server\share\runnermesh-bad"),
+            PathBuf::from(r"C:\.\Windows\Temp\runnermesh-bad"),
+            PathBuf::from(r"C:\\Windows\Temp\runnermesh-bad"),
+        ];
         #[cfg(not(windows))]
-        let sys_path = PathBuf::from("/etc/runnermesh-bad");
-        assert!(prepare_or_apply_user_session_setup(&RunnerSetupRequest {
-            target_dir: sys_path,
-            runner_archive: None,
-            expected_sha256: None,
-            apply: false,
-        })
-        .is_err());
+        let bad_paths = [
+            PathBuf::from("/etc/runnermesh-bad"),
+            PathBuf::from("/private/etc/runnermesh-bad"),
+            PathBuf::from("/./etc/runnermesh-bad"),
+            PathBuf::from("//etc/runnermesh-bad"),
+        ];
+        for bad in bad_paths {
+            assert!(
+                prepare_or_apply_user_session_setup(&RunnerSetupRequest {
+                    target_dir: bad.clone(),
+                    runner_archive: None,
+                    expected_sha256: None,
+                    apply: false,
+                })
+                .is_err(),
+                "must refuse protected/bypass path: {}",
+                bad.display()
+            );
+        }
+
+        #[cfg(windows)]
+        {
+            // Verify NTFS directory junction (`mklink /J`) is refused fail-closed!
+            let j_root = temp_dir("junction");
+            let j_real = j_root.join("real");
+            let j_link = j_root.join("junc");
+            fs::create_dir_all(&j_real).unwrap();
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&j_link)
+                .arg(&j_real)
+                .status()
+                .expect("spawn mklink /J");
+            if status.success() {
+                assert!(
+                    prepare_or_apply_user_session_setup(&RunnerSetupRequest {
+                        target_dir: j_link.clone(),
+                        runner_archive: None,
+                        expected_sha256: None,
+                        apply: false,
+                    })
+                    .is_err(),
+                    "must refuse Windows NTFS junction target_dir"
+                );
+                assert!(
+                    prepare_or_apply_user_session_setup(&RunnerSetupRequest {
+                        target_dir: j_link.join("nested"),
+                        runner_archive: None,
+                        expected_sha256: None,
+                        apply: false,
+                    })
+                    .is_err(),
+                    "must refuse Windows NTFS junction ancestor"
+                );
+                let _ = std::process::Command::new("cmd")
+                    .args(["/C", "rmdir"])
+                    .arg(&j_link)
+                    .status();
+            }
+            let _ = fs::remove_dir_all(&j_root);
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
