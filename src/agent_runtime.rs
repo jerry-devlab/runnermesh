@@ -2668,6 +2668,7 @@ mod tests {
         assert!(!early);
         assert!(repeated);
         fs::remove_file(cache).unwrap();
+        let _ = fs::remove_file(root.join("budget-ledger.json"));
         fs::remove_dir(root).unwrap();
     }
 
