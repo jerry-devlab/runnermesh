@@ -54,6 +54,9 @@ pub fn compute_cpu_utilization_percent(
     Some(rounded.min(100) as u8)
 }
 
+#[cfg(target_os = "macos")]
+const MIN_MACOS_MEMORY_SAMPLE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Stateful, non-blocking sampler producing `HostMetricsSample` on each Agent observation tick.
 #[derive(Debug, Default)]
 pub struct HostMetricsSampler {
@@ -62,6 +65,10 @@ pub struct HostMetricsSampler {
     prev_runner_proc_ticks: std::collections::BTreeMap<u32, u64>,
     gpu_sampler: crate::GpuProbeSampler,
     last_gpu_sample: Option<crate::GpuSample>,
+    #[cfg(target_os = "macos")]
+    last_macos_mem_at: Option<std::time::Instant>,
+    #[cfg(target_os = "macos")]
+    last_macos_mem: (Option<u64>, Option<u64>),
     last_sample: HostMetricsSample,
 }
 
@@ -73,6 +80,10 @@ impl HostMetricsSampler {
             prev_runner_proc_ticks: std::collections::BTreeMap::new(),
             gpu_sampler: crate::GpuProbeSampler::new(),
             last_gpu_sample: None,
+            #[cfg(target_os = "macos")]
+            last_macos_mem_at: None,
+            #[cfg(target_os = "macos")]
+            last_macos_mem: (None, None),
             last_sample: HostMetricsSample::default(),
         }
     }
@@ -91,6 +102,21 @@ impl HostMetricsSampler {
 
     /// Samples host memory, delta CPU utilization, and read-only GPU utilization.
     pub fn sample(&mut self) -> HostMetricsSample {
+        #[cfg(target_os = "macos")]
+        let (memory_total_mib, memory_available_mib) = {
+            let fresh = self
+                .last_macos_mem_at
+                .is_some_and(|ts| ts.elapsed() < MIN_MACOS_MEMORY_SAMPLE_INTERVAL);
+            if fresh {
+                self.last_macos_mem
+            } else {
+                let sample = read_host_memory_mib();
+                self.last_macos_mem = sample;
+                self.last_macos_mem_at = Some(std::time::Instant::now());
+                sample
+            }
+        };
+        #[cfg(not(target_os = "macos"))]
         let (memory_total_mib, memory_available_mib) = read_host_memory_mib();
         let mut total_delta = None;
         let cpu_utilization_percent = read_host_system_times().and_then(|cur| {
