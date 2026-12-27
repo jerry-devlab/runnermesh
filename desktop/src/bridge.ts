@@ -805,6 +805,76 @@ export type RunnerOnboardingReport = {
   steps: OnboardingStep[]
 }
 
+export type RunnerSetupMode = 'DRY_RUN' | 'APPLIED'
+
+export type RunnerSetupReport = {
+  schema_version: number
+  mode: RunnerSetupMode
+  host_os: string
+  target_dir_valid: boolean
+  existing_registration_detected: boolean
+  archive_verified?: boolean | null
+  archive_sha256?: string | null
+  planned_actions: string[]
+  created_items: string[]
+  warnings: string[]
+  next_steps: string[]
+}
+
+export type LocalInsightsSummary = {
+  schema_version: number
+  supply_budget_enabled: boolean
+  supply_budget_state: SupplyBudgetState
+  daily_ci_used_secs: number
+  daily_ci_budget_secs: number
+  daily_budget_utilization_percent?: number | null
+  continuous_busy_secs: number
+  cooldown_remaining_secs: number
+  currently_admitting: boolean
+  recent_policy_events_count: number
+  admitting_events_count: number
+  protected_events_count: number
+  protection_reason_counts: Record<string, number>
+  active_resource_profile: ResourcePolicyProfileKey
+  enforced_runner_count: number
+  observe_only_runner_count: number
+  host_cpu_percent?: number | null
+  non_runner_cpu_percent?: number | null
+  host_gpu_percent?: number | null
+}
+
+export type FleetInsightsWindow = {
+  snapshot_samples: number
+  unique_reporting_nodes: number
+  busy_runner_samples: number
+  admitted_idle_runner_samples: number
+  busy_sample_ratio_percent?: number | null
+  avg_admitted_idle_x100: number
+  avg_busy_x100: number
+}
+
+export type FleetCoordinationInsights = {
+  evaluations_total: number
+  warm_deficit_evaluations: number
+  warm_deficit_ratio_percent?: number | null
+  commands_emitted_total: number
+  rate_limited_evaluations: number
+}
+
+export type FleetInsightsResponse = {
+  schema_version: number
+  server_time_unix_ms: number
+  total_registered_nodes: number
+  online_nodes: number
+  stale_nodes: number
+  offline_nodes: number
+  nodes_by_environment: Record<string, number>
+  window_24h: FleetInsightsWindow
+  window_7d: FleetInsightsWindow
+  coordination_24h: FleetCoordinationInsights
+  coordination_7d: FleetCoordinationInsights
+}
+
 export type Doctor = { checks: { id: string; status: string; reason_code: string | null }[] }
 export type HostMetrics = { cpu_percent: number | null; memory_available_bytes: number | null; memory_total_bytes: number | null }
 type Replies = {
@@ -818,6 +888,7 @@ type Replies = {
   'auto-policy-simulation': AutoPolicySimulationResult
   'node-snapshot': NodeSnapshot
   'runner-onboarding': RunnerOnboardingReport
+  'local-insights': LocalInsightsSummary
 }
 type Reply = { [Key in keyof Replies]: { type: Key; payload: Replies[Key] } }[keyof Replies] | { type: 'rejected'; payload: { reason_code: string } }
 
@@ -850,7 +921,7 @@ export type Action =
   | { action: 'simulate-auto-policy'; input: AutoPolicySimulationInput }
   | { action: 'set-mesh-config'; config: MeshConnectorConfig }
   | { action: 'set-supply-budget'; budget: SupplyBudgetConfig }
-  | { action: 'reset-supply-budget-counters' | 'runner-onboarding' }
+  | { action: 'reset-supply-budget-counters' | 'runner-onboarding' | 'local-insights' }
 
 export async function call<Key extends keyof Replies>(action: Action, expected: Key): Promise<Replies[Key]> {
   const reply = await invoke<Reply>('agent', { action })
@@ -969,6 +1040,26 @@ export const meshEvaluateCoordination = (
     managerCredentialKey,
     allowInsecureLoopback,
     dryRun,
+  })
+
+export const meshInsights = (
+  hubUrl: string,
+  credentialKey: string,
+  allowInsecureLoopback: boolean,
+) =>
+  invoke<FleetInsightsResponse>('mesh_insights', {
+    hubUrl,
+    credentialKey,
+    allowInsecureLoopback,
+  })
+
+export const runnerSetupScaffold = (
+  targetDir: string,
+  apply: boolean,
+) =>
+  invoke<RunnerSetupReport>('runner_setup_scaffold', {
+    targetDir,
+    apply,
   })
 
 export const checkForUpdates = (

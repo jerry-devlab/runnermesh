@@ -1,12 +1,12 @@
 {
-  "version": "1.0.0",
+  "version": "1.2.1",
   "description": "Workstation-friendly GitHub Actions self-hosted runner governor and mesh controller (unsigned binaries; verify SHA256SUMS)",
   "homepage": "https://github.com/jerry-devlab/runnermesh",
   "license": "MIT",
   "architecture": {
     "64bit": {
-      "url": "https://github.com/jerry-devlab/runnermesh/releases/download/v1.0.0/runnermesh-desktop-1.0.0-windows-x64-dist.zip",
-      "hash": "ee397290421e3026b45fccdbd7b3d7fc0450397234322cd548c651e2d37ac451"
+      "url": "https://github.com/jerry-devlab/runnermesh/releases/download/v1.2.1/runnermesh-desktop-1.2.1-windows-x64-dist.zip",
+      "hash": "bd7625a154ad00b9c65cf665079827437d9cd1ae98844ec0dfe4c9817b0556fd"
     }
   },
   "bin": [

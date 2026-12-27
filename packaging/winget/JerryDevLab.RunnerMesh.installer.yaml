@@ -1,10 +1,6 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
-# Template manifest for winget-pkgs submission.
-# Before opening a winget-pkgs PR for an official GitHub Release tag, run:
-#   pwsh packaging/winget/generate-winget.ps1 -Version <VER> -DistSha256File <path-to-.sha256>
-# to stamp the exact verified InstallerSha256 from the GitHub Release asset.
 PackageIdentifier: JerryDevLab.RunnerMesh
-PackageVersion: 1.0.0
+PackageVersion: 1.2.1
 InstallerLocale: en-US
 InstallerType: zip
 NestedInstallerType: portable
@@ -16,7 +12,7 @@ NestedInstallerFiles:
 UpgradeBehavior: install
 Installers:
   - Architecture: x64
-    InstallerUrl: https://github.com/jerry-devlab/runnermesh/releases/download/v1.0.0/runnermesh-desktop-1.0.0-windows-x64-dist.zip
-    InstallerSha256: EE397290421E3026B45FCCDBD7B3D7FC0450397234322CD548C651E2D37AC451
+    InstallerUrl: https://github.com/jerry-devlab/runnermesh/releases/download/v1.2.1/runnermesh-desktop-1.2.1-windows-x64-dist.zip
+    InstallerSha256: BD7625A154AD00B9C65CF665079827437D9CD1AE98844EC0DFE4C9817B0556FD
 ManifestType: installer
 ManifestVersion: 1.6.0

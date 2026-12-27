@@ -5,6 +5,7 @@
     meshDisconnectViewer,
     meshEvaluateCoordination,
     meshHealth,
+    meshInsights,
     meshNodeCommands,
     meshNodeDetail,
     meshNodeHistory,
@@ -22,6 +23,7 @@
   import type {
     Action,
     CoordinationStatusResponse,
+    FleetInsightsResponse,
     HubHealthResponse,
     MeshConnectorConfig,
     MeshHistoryPoint,
@@ -83,6 +85,7 @@
   let healthInfo = $state<HubHealthResponse | null>(null)
   let connCheck = $state<ViewerConnectionCheck | null>(null)
   let fleet = $state<MeshNodesListResponse | null>(null)
+  let fleetInsights = $state<FleetInsightsResponse | null>(null)
   let presenceFilter = $state<MeshPresenceState | 'ALL'>('ALL')
   let search = $state('')
   let selectedNodeId = $state('')
@@ -345,6 +348,17 @@
       })
       .catch(() => {
         coordStatus = null
+      })
+    void meshInsights(
+      viewerCfg.hub_url.trim(),
+      viewerCfg.credential_key.trim(),
+      viewerCfg.allow_insecure_loopback,
+    )
+      .then((ins) => {
+        fleetInsights = ins
+      })
+      .catch(() => {
+        fleetInsights = null
       })
     const nextId = data.nodes.some((n) => n.node_id === selectedNodeId)
       ? selectedNodeId
@@ -732,6 +746,51 @@
     <span><strong>{fleet.summary.fresh_unknown_runners}</strong> {isEn ? 'Fresh Unknown' : '状态未知'}</span>
     <span><strong>{fleet.summary.fresh_online_logical_cpus}</strong> {isEn ? 'Fresh Online CPUs' : '新鲜在线逻辑核'}</span>
   </div>
+{/if}
+
+{#if fleetInsights}
+  <section class="card policy-section" aria-label={isEn ? 'Fleet 24h / 7d Capacity Insights' : '车队 24h / 7d 效能洞察'}>
+    <header class="card-head">
+      <h2>{isEn ? 'Fleet 24h / 7d Capacity Insights (v1.3)' : '车队 24h / 7d 效能洞察（v1.3）'}</h2>
+      <small>{isEn ? 'Redacted Hub SQLite aggregation' : '已脱敏 Hub 历史聚合'}</small>
+    </header>
+    <div class="detail">
+      <dl class="facts">
+        <div>
+          <dt>{isEn ? '24h Busy Ratio / Avg Idle' : '24h 忙碌样本占比 / 平均热备'}</dt>
+          <dd>
+            {fleetInsights.window_24h.busy_sample_ratio_percent != null ? `${fleetInsights.window_24h.busy_sample_ratio_percent}%` : 'N/A'}
+            · {(fleetInsights.window_24h.avg_admitted_idle_x100 / 100).toFixed(2)}
+            ({fleetInsights.window_24h.snapshot_samples} {isEn ? 'samples' : '样本'})
+          </dd>
+        </div>
+        <div>
+          <dt>{isEn ? '7d Busy Ratio / Avg Idle' : '7d 忙碌样本占比 / 平均热备'}</dt>
+          <dd>
+            {fleetInsights.window_7d.busy_sample_ratio_percent != null ? `${fleetInsights.window_7d.busy_sample_ratio_percent}%` : 'N/A'}
+            · {(fleetInsights.window_7d.avg_admitted_idle_x100 / 100).toFixed(2)}
+            ({fleetInsights.window_7d.snapshot_samples} {isEn ? 'samples' : '样本'})
+          </dd>
+        </div>
+        <div>
+          <dt>{isEn ? '24h Coordination / Deficit' : '24h 编排评估 / 缺口率'}</dt>
+          <dd>
+            {fleetInsights.coordination_24h.evaluations_total} {isEn ? 'evals' : '次'} ·
+            {fleetInsights.coordination_24h.warm_deficit_ratio_percent != null ? `${fleetInsights.coordination_24h.warm_deficit_ratio_percent}%` : 'N/A'} ·
+            {fleetInsights.coordination_24h.commands_emitted_total} {isEn ? 'hints' : '指令'}
+          </dd>
+        </div>
+        <div>
+          <dt>{isEn ? '7d Coordination / Rate-Limited' : '7d 编排评估 / 限流次数'}</dt>
+          <dd>
+            {fleetInsights.coordination_7d.evaluations_total} {isEn ? 'evals' : '次'} ·
+            {fleetInsights.coordination_7d.commands_emitted_total} {isEn ? 'hints' : '指令'} ·
+            {fleetInsights.coordination_7d.rate_limited_evaluations} {isEn ? 'limited' : '限流'}
+          </dd>
+        </div>
+      </dl>
+    </div>
+  </section>
 {/if}
 
 <div class="split policy-section">

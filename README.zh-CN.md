@@ -4,7 +4,7 @@
 
 [English](README.md) · 简体中文
 
-[正式版下载 (`v1.0.0`)](https://github.com/jerry-devlab/runnermesh/releases/tag/v1.0.0) · [快速开始](#快速开始) · [v1.0 运维手册](docs/v1.0-operator-guide.md) · [v1.0 稳定契约](docs/v1.0-contracts.md) · [v1.0 基准报告](docs/v1.0-benchmarks.md) · [变更日志](CHANGELOG.md) · [产品路线图](docs/roadmap.md) · [执行台账](goals/RM-V0_1-EXECUTION-STATUS.md) · [MIT 许可证](LICENSE)
+[正式版下载 (`v1.2.1`)](https://github.com/jerry-devlab/runnermesh/releases/tag/v1.2.1) · [快速开始](#快速开始) · [v1.0 运维手册](docs/v1.0-operator-guide.md) · [v1.0 稳定契约](docs/v1.0-contracts.md) · [v1.0 基准报告](docs/v1.0-benchmarks.md) · [变更日志](CHANGELOG.md) · [产品路线图](docs/roadmap.md) · [执行台账](goals/RM-V0_1-EXECUTION-STATUS.md) · [MIT 许可证](LICENSE)
 
 RunnerMesh 管理 Windows 工作站上官方 GitHub Actions 自托管 Runner 何时可以接收任务。本地 Windows Agent 是唯一策略与准入权威；桌面端（Desktop）、系统托盘和 CLI 通过本地命名管道读取 `AgentSnapshot` 并发送类型化命令。GitHub Actions 继续负责任务调度、日志和产物存储。
 
@@ -29,7 +29,8 @@ RunnerMesh 已结束历史双轨开发，将 Local Runner Manager（LRM）产品
 | 需求弹性、静默时段、Hub `/metrics`、引导升级与 Linux ARM64（v0.7 — `0.7.0-rc.1`） | **已实现并经 CI / 隔离测试（`SOURCE_CI_PASS`）** | 可选有界队列需求弹性（`min_warm`..`max_warm`、升降容冷却防抖、脱敏 `POST /api/v1/coordination/demand-signal`、SQLite `v3 -> v4`）、静默/错峰时段权重（本地与 Hub 协同 + Desktop 编辑器与 Dry-Run 预览）、受认证脱敏 Prometheus `GET /api/v1/metrics`、只读发布通道更新检查与引导式事务升级（`runnermesh update check` + Desktop 设置卡片，严禁静默覆盖）以及 Linux `aarch64` (ARM64) 跨架构 Hub 与 Node 制品包；真实 ARM64 与多机弹性联调尚属 `LIVE_UNPROVEN`。[v0.7 开发清单](goals/RM-V07-DEMAND-ELASTICITY-AND-OPS-001.md) |
 | `v1.0` 正式版发布（`v1.0.0` stable） | **已正式发布（Windows 工作站 + 托管 Linux Hub 实机通过；Linux Node/WSL2 `SOURCE_CI_PASS`）** | 冻结 v1 LTS 公共契约（[`docs/v1.0-contracts.md`](docs/v1.0-contracts.md)）与 `0.2.0-rc.7 → 1.0` 配置 / SQLite `v1 → v4` 黄金迁移及在线备份恢复测试矩阵、Windows/Linux/Hub `doctor` 可行动修复建议、完整双语运维排障手册（[`docs/v1.0-operator-guide.md`](docs/v1.0-operator-guide.md)）与 [`CHANGELOG.md`](CHANGELOG.md)、可复现空载/IPC/限额基准套件与报告（[`docs/v1.0-benchmarks.md`](docs/v1.0-benchmarks.md)）、端到端独立安全终审通过、Owner 授权 Windows 工作站 + 托管 Linux x64 Hub 实机升级与 HTTPS/`/metrics` 验证通过，以及全套 5 平台 `v1.0.0` 稳定版托管制品；云端 Linux 节点与 WSL2 实机部署暂缓（仍为 `LIVE_UNPROVEN`）。[v1.0 开发清单](goals/RM-V10-GA-READINESS-AND-CONTRACT-FREEZE-001.md) |
 | `v1.1` 算力配额、`workflow audit`、官方模板与监控包（`1.1.0`） | **已实现并经 CI 验证（`SOURCE_CI_PASS`）** | 可选本机每日 CI 分钟配额与连续满载散热冷却（`runnermesh budget` + Desktop 自动策略 UI）、离线 GitHub Actions 静态安全与防 PR 洪峰审计（`runnermesh workflow audit`）、官方双轨开源 CI 与零 PAT 队列桥接模板（[`templates/workflows/`](templates/workflows/)）、[`monitoring/`](monitoring/) Grafana/Prometheus 监控包与 [`packaging/channel/stable.json`](packaging/channel/stable.json)。 |
-| `v1.2` 用户会话引导、macOS Apple Silicon 节点与包管理器清单（`1.2.0`） | **已实现并经 CI 验证（`SOURCE_CI_PASS`）** | 只读用户会话 Runner 预检与接入引导（`runnermesh runners onboarding` + Desktop 本机 Runner 引导卡片）、macOS Apple Silicon（`aarch64-apple-darwin`）无头节点（`macos-workstation`、`getpeereid` UDS、只读 `vm_stat`/`pmset`/`ps`、POSIX `nice`、[`packaging/macos-node/`](packaging/macos-node/) 与 `macos-latest` 原生 CI 6 平台产物）及 [`packaging/winget/`](packaging/winget/) + [`packaging/scoop/runnermesh.json`](packaging/scoop/runnermesh.json) 清单（诚实注明未签名 SmartScreen 提示）；macOS 实机部署尚属 `LIVE_UNPROVEN`。 |
+| `v1.2` 用户会话引导、macOS Apple Silicon 节点与包管理器清单（`v1.2.1` 6 平台正式发布） | **已正式发布（6 平台 GitHub Release `v1.2.1`）** | 只读用户会话 Runner 预检与接入引导（`runnermesh runners onboarding` + Desktop 本机 Runner 引导卡片）、完整通过原生 CI 的 **macOS Apple Silicon（`aarch64-apple-darwin`）** 无头节点（`macos-workstation`、`LOCAL_PEERCRED` UDS、带 2 秒缓存的 `vm_stat` / `pmset` / `ps`、POSIX `nice`、[`packaging/macos-node/`](packaging/macos-node/) 与 6 平台产物）及已更新至精确 `v1.2.1` SHA-256 的 [`packaging/winget/`](packaging/winget/) + [`packaging/scoop/runnermesh.json`](packaging/scoop/runnermesh.json)（诚实注明未签名 SmartScreen 提示）；macOS 实机部署尚属 `LIVE_UNPROVEN`。 |
+| `v1.3` `workflow init`、标准用户目录脚手架与本机/车队效能洞察（`1.3.0`） | **已实现并经 CI 验证（`SOURCE_CI_PASS`）** | 离线 `runnermesh workflow init`（一键生成零告警双轨开源 CI 与零 PAT 需求桥接模板）与 `workflow audit --fix-hint` 具体 YAML 补丁提示、零 UAC 标准用户 `runnermesh runners setup` 与 Desktop 可回滚目录脚手架（默认 Dry-Run、可选 SHA-256 校验 `.zip` 安全解压、拒绝已有 `.runner`/符号链接/系统目录）、本机 `runnermesh insights` + Desktop 概览卡片，以及受认证脱敏 Hub `GET /api/v1/insights`（24h/7d 忙碌占比与编排缺口聚合）+ `runnermesh mesh insights` + Desktop 网格洞察卡片。 |
 
 ## 快速开始
 
@@ -42,22 +43,22 @@ RunnerMesh 已结束历史双轨开发，将 Local Runner Manager（LRM）产品
 #### Windows 10/11 x64 工作站（Agent + Desktop + CLI）
 
 ```text
-请在本台 Windows x64 工作站的当前普通用户会话中为我安装或升级 RunnerMesh v1.0.0（严禁请求管理员 / UAC 提权）：
+请在本台 Windows x64 工作站的当前普通用户会话中为我安装或升级 RunnerMesh v1.2.1（严禁请求管理员 / UAC 提权）：
 
 1. 只读预检：
    - 检查是否存在正在运行的 `Runner.Worker` 进程。若存在活跃 CI 任务，请立刻停止并告知我，绝不强杀任何 Worker。
    - 严禁修改任何已有的官方 GitHub Actions Runner 注册、Windows 服务或工作目录。
 2. 从官方 GitHub Release 下载并校验完整性：
-   - 官方发布页：https://github.com/jerry-devlab/runnermesh/releases/tag/v1.0.0
-   - 下载 `runnermesh-desktop-1.0.0-windows-x64-dist.zip`、`SHA256SUMS` 与 `runnermesh-1.0.0-windows-x64.provenance.json` 到临时目录。
-   - 校验 `runnermesh-desktop-1.0.0-windows-x64-dist.zip` 的精确 SHA-256 与 `SHA256SUMS` 一致，并确认 `provenance.version == "1.0.0"`、`provenance.channel == "stable"`；任意不匹配立即中止。
+   - 官方发布页：https://github.com/jerry-devlab/runnermesh/releases/tag/v1.2.1
+   - 下载 `runnermesh-desktop-1.2.1-windows-x64-dist.zip`、`SHA256SUMS` 与 `runnermesh-1.2.1-windows-x64.provenance.json` 到临时目录。
+   - 校验 `runnermesh-desktop-1.2.1-windows-x64-dist.zip` 的精确 SHA-256 与 `SHA256SUMS` 一致，并确认 `provenance.version == "1.2.1"`、`provenance.channel == "stable"`；任意不匹配立即中止。
 3. 安全安装 / 升级：
-   - 解压 `runnermesh-desktop-1.0.0-windows-x64-dist.zip` 到临时目录。
+   - 解压 `runnermesh-desktop-1.2.1-windows-x64-dist.zip` 到临时目录。
    - 若本机已运行旧版 RunnerMesh Desktop / Agent，先平滑关闭 Desktop，再使用 `runnermesh-package.exe stop-after-drain "%LOCALAPPDATA%\RunnerMesh"` 平滑停止 Agent（确认无活跃 `Runner.Worker` 且受跨身份外部服务阻断时才附加 `--allow-observe-only-external-services`）；绝不强杀 `Runner.Listener` 或 `Runner.Worker`。
-   - 以普通用户身份运行 `Install.cmd`（会自动二次校验内部 `SHA256SUMS`、检测 WebView2 Runtime、激活 `%LOCALAPPDATA%\RunnerMesh\versions\1.0.0`、保留旧版回滚槽并启用单托盘模式）。
+   - 以普通用户身份运行 `Install.cmd`（会自动二次校验内部 `SHA256SUMS`、检测 WebView2 Runtime、激活 `%LOCALAPPDATA%\RunnerMesh\versions\1.2.1`、保留旧版回滚槽并启用单托盘模式）。
 4. 启动与验收：
    - 启动 `%LOCALAPPDATA%\RunnerMesh\bin\runnermesh-agent.exe` 与 `%LOCALAPPDATA%\RunnerMesh\bin\runnermesh-desktop.exe --start-in-tray`。
-   - 运行 `"%LOCALAPPDATA%\RunnerMesh\versions\1.0.0\runnermesh.exe" version`、`status` 和 `doctor`，向我汇报结果摘要。
+   - 运行 `"%LOCALAPPDATA%\RunnerMesh\versions\1.2.1\runnermesh.exe" version`、`status` 和 `doctor`，向我汇报结果摘要。
 5. 安全红线：
    - 严禁向我索要 GitHub PAT 或 Mesh Hub Token 明文，严禁将任何令牌写入配置文件或命令行参数。后续如需接入 Mesh Hub 或受管准入，请引导我通过系统原生凭据弹窗或 `--bootstrap-stdin` / `--token-stdin` 完成。
 ```
@@ -66,10 +67,10 @@ RunnerMesh 已结束历史双轨开发，将 Local Runner Manager（LRM）产品
 <summary><strong>Linux x64 / ARM64 纯服务端 Hub 部署提示词</strong>（点击展开）</summary>
 
 ```text
-请在这台 Linux 主机上为我安装或升级 RunnerMesh Headless Hub v1.0.0（根据 `uname -m` 自动选择 `linux-x64` 或 `linux-arm64`）：
+请在这台 Linux 主机上为我安装或升级 RunnerMesh Headless Hub v1.2.1（根据 `uname -m` 自动选择 `linux-x64` 或 `linux-arm64`）：
 
-1. 从 https://github.com/jerry-devlab/runnermesh/releases/tag/v1.0.0 下载 `runnermesh-hub-1.0.0-<arch>.tar.gz`、`SHA256SUMS` 与 `runnermesh-hub-1.0.0-<arch>.provenance.json`。
-2. 核对 `sha256sum` 与 `SHA256SUMS` 一致，并确认 `version == "1.0.0"`、`channel == "stable"`；不匹配立即中止。
+1. 从 https://github.com/jerry-devlab/runnermesh/releases/tag/v1.2.1 下载 `runnermesh-hub-1.2.1-<arch>.tar.gz`、`SHA256SUMS` 与 `runnermesh-hub-1.2.1-<arch>.provenance.json`。
+2. 核对 `sha256sum` 与 `SHA256SUMS` 一致，并确认 `version == "1.2.1"`、`channel == "stable"`；不匹配立即中止。
 3. 若为原地升级，先执行 `runnermesh-hub backup --config <config> --output <backup.db> --json` 做在线 SQLite 备份并备份旧版二进制。
 4. 保持 `runnermesh-hub` 仅监听本机回环（`127.0.0.1`），由外部 HTTPS 反向代理终结 TLS；按 `packaging/linux-hub/README-HUB.md` 配置 systemd 服务。
 5. 执行 `runnermesh-hub doctor --config <config> --json`，确认 `GET /api/v1/health` 返回 `200` 且未认证的 `GET /api/v1/metrics` 返回 `401`。
@@ -82,10 +83,10 @@ RunnerMesh 已结束历史双轨开发，将 Local Runner Manager（LRM）产品
 <summary><strong>Linux x64 / ARM64 无头节点 / WSL2 接入提示词</strong>（点击展开）</summary>
 
 ```text
-请在这台 Linux 主机或 WSL2 实例中为我安装 RunnerMesh 无头 Linux 节点 v1.0.0（根据 `uname -m` 自动选择 `linux-x64` 或 `linux-arm64`）：
+请在这台 Linux 主机或 WSL2 实例中为我安装 RunnerMesh 无头 Linux 节点 v1.2.1（根据 `uname -m` 自动选择 `linux-x64` 或 `linux-arm64`）：
 
-1. 从 https://github.com/jerry-devlab/runnermesh/releases/tag/v1.0.0 下载 `runnermesh-node-1.0.0-<arch>.tar.gz`、`SHA256SUMS` 与 `runnermesh-node-1.0.0-<arch>.provenance.json`。
-2. 核对 `sha256sum` 与 `SHA256SUMS` 一致，并确认 `version == "1.0.0"`、`channel == "stable"`；不匹配立即中止。
+1. 从 https://github.com/jerry-devlab/runnermesh/releases/tag/v1.2.1 下载 `runnermesh-node-1.2.1-<arch>.tar.gz`、`SHA256SUMS` 与 `runnermesh-node-1.2.1-<arch>.provenance.json`。
+2. 核对 `sha256sum` 与 `SHA256SUMS` 一致，并确认 `version == "1.2.1"`、`channel == "stable"`；不匹配立即中止。
 3. 参照 `packaging/linux-node/README-LINUX-NODE.md`：使用非 root 用户运行，保持凭据库权限 `0700`/`0600`（或 systemd `LoadCredential`），设置 `Delegate=cpu memory`，严禁配置 `MemoryMax`，绝不强杀活跃 `Runner.Worker`。
 4. 若为 WSL2 且需启用宿主状态桥接，将 `wsl_host_bridge.hint_file_path` 指向 `/mnt/c/Users/<user>/AppData/Local/RunnerMesh/state/agent/host-activity-hint.json`。
 5. 运行 `runnermesh doctor` 与 `runnermesh status --json` 汇报结果；严禁在聊天或命令行参数中索要明文 PAT / Token（统一走 `--bootstrap-stdin`）。
@@ -93,21 +94,35 @@ RunnerMesh 已结束历史双轨开发，将 Local Runner Manager（LRM）产品
 
 </details>
 
-### 方式二：手动校验安装（`v1.0.0`）
+<details>
+<summary><strong>macOS Apple Silicon (ARM64) 无头节点接入提示词</strong>（点击展开）</summary>
 
-1. 从 [v1.0.0 正式发布页](https://github.com/jerry-devlab/runnermesh/releases/tag/v1.0.0) 下载 `runnermesh-desktop-1.0.0-windows-x64-dist.zip` 与 `SHA256SUMS`。
+```text
+请在这台 Apple Silicon (`arm64`) Mac 的当前普通用户账号下为我安装 RunnerMesh 无头 macOS 节点 v1.2.1（严禁使用 `sudo`）：
+
+1. 确认 `uname -m` 为 `arm64`。从 https://github.com/jerry-devlab/runnermesh/releases/tag/v1.2.1 下载 `runnermesh-node-1.2.1-macos-arm64.tar.gz`、`SHA256SUMS` 与 `runnermesh-node-1.2.1-macos-arm64.provenance.json`。
+2. 使用 `shasum -a 256` 核验与 `SHA256SUMS` 完全一致，并确认 `provenance.version == "1.2.1"`、`provenance.channel == "stable"`；不匹配立即中止。
+3. 参照 `packaging/macos-node/README-MACOS-NODE.md`：解压到当前用户独立目录，保持凭据库权限 `0700`/`0600`，按需安装用户级 LaunchAgent（`com.runnermesh.agent.plist`），绝不强杀活跃 `Runner.Worker`。
+4. 启动 `runnermesh-agent --node-profile macos-workstation`，运行 `runnermesh doctor` 与 `runnermesh status --json` 汇报结果；严禁在聊天或命令行参数中索要明文 PAT / Token。
+```
+
+</details>
+
+### 方式二：手动校验安装（`v1.2.1`）
+
+1. 从 [v1.2.1 正式发布页](https://github.com/jerry-devlab/runnermesh/releases/tag/v1.2.1) 下载 `runnermesh-desktop-1.2.1-windows-x64-dist.zip` 与 `SHA256SUMS`。
 2. 在 PowerShell 中核验分发包 SHA-256、解压并以普通用户身份运行 `Install.cmd`：
 
 ```powershell
-$dist = 'runnermesh-desktop-1.0.0-windows-x64-dist.zip'
+$dist = 'runnermesh-desktop-1.2.1-windows-x64-dist.zip'
 $line = (Get-Content -LiteralPath '.\SHA256SUMS' -ErrorAction Stop) | Where-Object { $_ -match ('^[0-9a-f]{64}\s+\*?' + [regex]::Escape($dist) + '$') }
 if ($line.Count -ne 1) { throw "Missing or ambiguous checksum for $dist" }
 $expected = ($line -split '\s+', 2)[0]
 $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $dist -ErrorAction Stop).Hash
 if ($actual -ine $expected) { throw "SHA-256 mismatch for $dist" }
 
-Expand-Archive -LiteralPath $dist -DestinationPath '.\runnermesh-1.0.0' -Force
-& '.\runnermesh-1.0.0\Install.cmd'
+Expand-Archive -LiteralPath $dist -DestinationPath '.\runnermesh-1.2.1' -Force
+& '.\runnermesh-1.2.1\Install.cmd'
 ```
 
 3. 启动已安装的 Agent 与 Desktop，并用 CLI 核对健康状态：
@@ -117,7 +132,7 @@ $root = Join-Path $env:LOCALAPPDATA 'RunnerMesh'
 Start-Process -FilePath (Join-Path $root 'bin\runnermesh-agent.exe') -WindowStyle Hidden
 Start-Process -FilePath (Join-Path $root 'bin\runnermesh-desktop.exe') -ArgumentList '--start-in-tray'
 
-$cli = Join-Path $root 'versions\1.0.0\runnermesh.exe'
+$cli = Join-Path $root 'versions\1.2.1\runnermesh.exe'
 & $cli doctor
 & $cli status --json
 ```

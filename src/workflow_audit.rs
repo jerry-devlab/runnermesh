@@ -13,14 +13,17 @@
 //! - `RM-WF-005` (LOW): Push/PR workflow missing `paths:` / `paths-ignore:` filtering for docs-only edits.
 
 use std::{
-    fs::{self, File},
-    io::Read,
-    path::{Path, PathBuf},
+    fs::{self, File, OpenOptions},
+    io::{Read, Write},
+    path::{Component, Path, PathBuf},
 };
 
 use serde::{Deserialize, Serialize};
 
+use crate::installation::is_macos_sealed_root_symlink;
+
 pub const WORKFLOW_AUDIT_SCHEMA_VERSION: u32 = 1;
+pub const WORKFLOW_INIT_SCHEMA_VERSION: u32 = 1;
 const MAX_WORKFLOW_FILE_BYTES: usize = 512 * 1024;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -55,6 +58,8 @@ pub struct WorkflowAuditFinding {
     pub line: Option<usize>,
     pub message: String,
     pub remediation: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fix_hint: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -458,6 +463,7 @@ pub fn audit_workflow_yaml_str(
                     line: Some(job.start_line),
                     message: "Workflow uses `pull_request_target` with a self-hosted runner or untrusted PR head checkout, enabling arbitrary code execution with base-repo privileges.".to_owned(),
                     remediation: "Replace `pull_request_target` with `pull_request` on GitHub-hosted runners (`ubuntu-latest`/`windows-latest`), or strictly avoid checking out PR code and self-hosted execution.".to_owned(),
+                    fix_hint: Some("on:\n  pull_request:\njobs:\n  public-ci:\n    runs-on: ubuntu-latest".to_owned()),
                 });
             }
         }
@@ -478,6 +484,10 @@ pub fn audit_workflow_yaml_str(
                     line: Some(job.start_line),
                     message: "Self-hosted / `runnermesh-admit` job runs on `pull_request` without an explicit trust gate (fork PRs could execute untrusted code on your workstation).".to_owned(),
                     remediation: "Keep public fork PRs on free GitHub-hosted runners, or gate the self-hosted job with `if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository || contains(github.event.pull_request.labels.*.name, 'self-hosted-ok')`.".to_owned(),
+                    fix_hint: Some(format!(
+                        "jobs:\n  {}:\n    if: >-\n      github.event_name == 'push' ||\n      github.event.pull_request.head.repo.full_name == github.repository ||\n      contains(github.event.pull_request.labels.*.name, 'self-hosted-ok')",
+                        job.name
+                    )),
                 });
             }
         }
@@ -493,6 +503,7 @@ pub fn audit_workflow_yaml_str(
             line: None,
             message: "PR-triggered workflow does not configure `concurrency` with `cancel-in-progress: true`, risking redundant builds during rapid pushes.".to_owned(),
             remediation: "Add top-level `concurrency: { group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}, cancel-in-progress: true }`.".to_owned(),
+            fix_hint: Some("concurrency:\n  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}\n  cancel-in-progress: true".to_owned()),
         });
     }
 
@@ -507,6 +518,7 @@ pub fn audit_workflow_yaml_str(
                 line: Some(job.start_line),
                 message: "Self-hosted / `runnermesh-admit` job omits `timeout-minutes`, allowing hung tests to occupy your workstation for up to 6 hours.".to_owned(),
                 remediation: "Add an explicit `timeout-minutes: 30` (or appropriate bound) to every self-hosted job.".to_owned(),
+                fix_hint: Some(format!("jobs:\n  {}:\n    timeout-minutes: 30", job.name)),
             });
         }
     }
@@ -521,11 +533,19 @@ pub fn audit_workflow_yaml_str(
             line: None,
             message: "Self-hosted workflow does not specify `paths` or `paths-ignore`, so documentation-only edits will wake self-hosted runners.".to_owned(),
             remediation: "Add `paths-ignore: ['**.md', 'docs/**', 'LICENSE']` under `push:` and `pull_request:` triggers.".to_owned(),
+            fix_hint: Some("on:\n  push:\n    paths-ignore: ['**.md', 'docs/**', 'LICENSE']\n  pull_request:\n    paths-ignore: ['**.md', 'docs/**', 'LICENSE']".to_owned()),
         });
     }
 }
 
 pub fn render_workflow_audit_text(report: &WorkflowAuditReport) -> String {
+    render_workflow_audit_text_with_hints(report, false)
+}
+
+pub fn render_workflow_audit_text_with_hints(
+    report: &WorkflowAuditReport,
+    include_fix_hints: bool,
+) -> String {
     let mut lines = Vec::new();
     let status = if report.passed { "PASS" } else { "FAIL" };
     lines.push(format!(
@@ -554,7 +574,334 @@ pub fn render_workflow_audit_text(report: &WorkflowAuditReport) -> String {
                 f.message
             ));
             lines.push(format!("  fix: {}", f.remediation));
+            if include_fix_hints {
+                if let Some(ref hint) = f.fix_hint {
+                    lines.push("  patch-hint:".to_owned());
+                    for hline in hint.lines() {
+                        lines.push(format!("    {hline}"));
+                    }
+                }
+            }
         }
+    }
+    lines.join("\n")
+}
+
+/// Built-in offline workflow template presets for `runnermesh workflow init` (v1.3).
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WorkflowInitPreset {
+    OssDualTrack,
+    DemandBridge,
+    All,
+}
+
+impl WorkflowInitPreset {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "oss-dual-track" => Some(Self::OssDualTrack),
+            "demand-bridge" => Some(Self::DemandBridge),
+            "all" => Some(Self::All),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OssDualTrack => "oss-dual-track",
+            Self::DemandBridge => "demand-bridge",
+            Self::All => "all",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum WorkflowInitFileStatus {
+    Created,
+    Overwritten,
+    SkippedExisting,
+}
+
+impl WorkflowInitFileStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Created => "CREATED",
+            Self::Overwritten => "OVERWRITTEN",
+            Self::SkippedExisting => "SKIPPED_EXISTING",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkflowInitFileResult {
+    pub file_name: String,
+    pub status: WorkflowInitFileStatus,
+    pub bytes: usize,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkflowInitReport {
+    pub schema_version: u32,
+    pub preset: String,
+    pub files: Vec<WorkflowInitFileResult>,
+}
+
+const TEMPLATE_OSS_DUAL_TRACK: &str = r#"# Generated by `runnermesh workflow init --preset oss-dual-track`
+# Dual-track OSS CI:
+# - Public fork PRs run safely on free GitHub-hosted runners (`ubuntu-latest`).
+# - Trusted main pushes, same-repo PRs, or maintainer-labeled PRs (`self-hosted-ok`)
+#   route to RunnerMesh-admitted self-hosted runners (`runnermesh-admit`).
+name: RunnerMesh Dual-Track CI
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['**.md', 'docs/**', 'LICENSE']
+  pull_request:
+    paths-ignore: ['**.md', 'docs/**', 'LICENSE']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  public-fast-check:
+    name: Public Fast Check (GitHub-hosted)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run lightweight lint and unit tests
+        run: echo "Replace with your fast public lint/test command"
+
+  trusted-self-hosted:
+    name: Trusted Heavy Build (RunnerMesh)
+    if: >-
+      github.event_name == 'push' ||
+      github.event.pull_request.head.repo.full_name == github.repository ||
+      contains(github.event.pull_request.labels.*.name, 'self-hosted-ok')
+    runs-on: [self-hosted, runnermesh-admit]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run full build and integration suite
+        run: echo "Replace with your heavy self-hosted build/test command"
+"#;
+
+const TEMPLATE_DEMAND_BRIDGE: &str = r#"# Generated by `runnermesh workflow init --preset demand-bridge`
+# Optional lightweight queue-demand signal bridge to RunnerMesh Hub.
+# Configure repository secrets `RUNNERMESH_HUB_URL` (https://...) and
+# `RUNNERMESH_MANAGER_TOKEN` (manager-control scope). Hub never stores GitHub PATs.
+name: RunnerMesh Demand Signal Bridge
+
+on:
+  workflow_dispatch:
+    inputs:
+      queued_jobs:
+        description: "Bounded queued job hint (0..100)"
+        required: true
+        default: "1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: runnermesh-demand-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  signal-hub:
+    name: Post Redacted Demand Hint
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Post bounded demand signal to RunnerMesh Hub
+        env:
+          HUB_URL: ${{ secrets.RUNNERMESH_HUB_URL }}
+          MANAGER_TOKEN: ${{ secrets.RUNNERMESH_MANAGER_TOKEN }}
+          QUEUED_JOBS: ${{ inputs.queued_jobs }}
+        run: |
+          if [ -z "$HUB_URL" ] || [ -z "$MANAGER_TOKEN" ]; then
+            echo "RUNNERMESH_HUB_URL or RUNNERMESH_MANAGER_TOKEN not configured; skipping."
+            exit 0
+          fi
+          case "$QUEUED_JOBS" in
+            ''|*[!0-9]*)
+              echo "queued_jobs must be a non-negative integer" >&2
+              exit 1
+              ;;
+          esac
+          curl -fsS -X POST "${HUB_URL%/}/api/v1/coordination/demand-signal" \
+            -H "Authorization: Bearer ${MANAGER_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -d "{\"schema_version\":1,\"source_id\":\"gh-demand-bridge\",\"queued_jobs\":${QUEUED_JOBS},\"ttl_secs\":300,\"capability_tags\":[]}"
+"#;
+
+fn ensure_safe_workflow_output_dir(output_dir: &Path) -> Result<(), String> {
+    if output_dir.as_os_str().is_empty() {
+        return Err("workflow output directory must not be empty".to_owned());
+    }
+    if output_dir
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err("workflow output directory must not contain `..` traversal".to_owned());
+    }
+    let mut cur = PathBuf::new();
+    for comp in output_dir.components() {
+        cur.push(comp);
+        if matches!(
+            comp,
+            Component::Prefix(_) | Component::RootDir | Component::CurDir
+        ) {
+            continue;
+        }
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() && !is_macos_sealed_root_symlink(&cur, &meta) {
+                    return Err(format!(
+                        "refusing symlink in workflow output path: {}",
+                        cur.display()
+                    ));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+            Err(err) => {
+                return Err(format!(
+                    "failed to inspect workflow output directory: {err}"
+                ))
+            }
+        }
+    }
+    fs::create_dir_all(output_dir)
+        .map_err(|e| format!("failed to create workflow output directory: {e}"))?;
+    let meta = fs::symlink_metadata(output_dir)
+        .map_err(|e| format!("failed to verify workflow output directory: {e}"))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err("workflow output path is a symlink or not a directory".to_owned());
+    }
+    Ok(())
+}
+
+/// Safely scaffolds RunnerMesh workflow templates into `output_dir`.
+/// Never follows symlinks, never modifies unrelated workflow files, and preserves
+/// existing files unless `force == true`.
+pub fn init_workflow_templates(
+    output_dir: &Path,
+    preset: WorkflowInitPreset,
+    force: bool,
+) -> Result<WorkflowInitReport, String> {
+    ensure_safe_workflow_output_dir(output_dir)?;
+
+    let templates: Vec<(&'static str, &'static str)> = match preset {
+        WorkflowInitPreset::OssDualTrack => {
+            vec![("runnermesh-dual-track.yml", TEMPLATE_OSS_DUAL_TRACK)]
+        }
+        WorkflowInitPreset::DemandBridge => {
+            vec![("runnermesh-demand-signal.yml", TEMPLATE_DEMAND_BRIDGE)]
+        }
+        WorkflowInitPreset::All => vec![
+            ("runnermesh-dual-track.yml", TEMPLATE_OSS_DUAL_TRACK),
+            ("runnermesh-demand-signal.yml", TEMPLATE_DEMAND_BRIDGE),
+        ],
+    };
+
+    let mut files = Vec::with_capacity(templates.len());
+    for (file_name, content) in templates {
+        let dest = output_dir.join(file_name);
+        let existed = match fs::symlink_metadata(&dest) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(format!("refusing symlink workflow file: {file_name}"));
+                }
+                if !meta.file_type().is_file() {
+                    return Err(format!("refusing non-file destination: {file_name}"));
+                }
+                true
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) => return Err(format!("failed to inspect {file_name}: {err}")),
+        };
+
+        if existed && !force {
+            files.push(WorkflowInitFileResult {
+                file_name: file_name.to_owned(),
+                status: WorkflowInitFileStatus::SkippedExisting,
+                bytes: content.len(),
+            });
+            continue;
+        }
+
+        if existed {
+            // Atomic replacement via sibling temp file (never follows symlink).
+            let tmp = output_dir.join(format!(".{file_name}.rm-tmp-{}", std::process::id()));
+            if let Ok(meta) = fs::symlink_metadata(&tmp) {
+                if meta.file_type().is_symlink() {
+                    return Err("refusing symlink temp file during workflow init".to_owned());
+                }
+                let _ = fs::remove_file(&tmp);
+            }
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
+                .map_err(|e| format!("failed to open temp workflow file: {e}"))?;
+            f.write_all(content.as_bytes())
+                .map_err(|e| format!("failed to write temp workflow file: {e}"))?;
+            f.sync_all()
+                .map_err(|e| format!("failed to flush temp workflow file: {e}"))?;
+            drop(f);
+            fs::rename(&tmp, &dest)
+                .map_err(|e| format!("failed to replace workflow file {file_name}: {e}"))?;
+            files.push(WorkflowInitFileResult {
+                file_name: file_name.to_owned(),
+                status: WorkflowInitFileStatus::Overwritten,
+                bytes: content.len(),
+            });
+        } else {
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&dest)
+                .map_err(|e| format!("failed to create workflow file {file_name}: {e}"))?;
+            f.write_all(content.as_bytes())
+                .map_err(|e| format!("failed to write workflow file {file_name}: {e}"))?;
+            f.sync_all()
+                .map_err(|e| format!("failed to flush workflow file {file_name}: {e}"))?;
+            files.push(WorkflowInitFileResult {
+                file_name: file_name.to_owned(),
+                status: WorkflowInitFileStatus::Created,
+                bytes: content.len(),
+            });
+        }
+    }
+
+    Ok(WorkflowInitReport {
+        schema_version: WORKFLOW_INIT_SCHEMA_VERSION,
+        preset: preset.as_str().to_owned(),
+        files,
+    })
+}
+
+pub fn render_workflow_init_text(report: &WorkflowInitReport) -> String {
+    let mut lines = vec![format!(
+        "workflow init preset={} files={}",
+        report.preset,
+        report.files.len()
+    )];
+    for f in &report.files {
+        lines.push(format!(
+            "- {} [{}] ({} bytes)",
+            f.file_name,
+            f.status.as_str(),
+            f.bytes
+        ));
     }
     lines.join("\n")
 }
@@ -719,5 +1066,84 @@ jobs:
             findings2.iter().any(|f| f.rule_id == "RM-WF-002"),
             "must reject unguarded `|| pull_request` disjunction: {findings2:?}"
         );
+    }
+
+    #[test]
+    fn generated_workflow_templates_pass_audit_with_zero_findings_and_preserve_existing() {
+        let mut f1 = Vec::new();
+        audit_workflow_yaml_str(
+            "runnermesh-dual-track.yml",
+            TEMPLATE_OSS_DUAL_TRACK,
+            &mut f1,
+        );
+        assert!(
+            f1.is_empty(),
+            "generated oss-dual-track template must pass audit cleanly, got: {f1:?}"
+        );
+
+        let mut f2 = Vec::new();
+        audit_workflow_yaml_str(
+            "runnermesh-demand-signal.yml",
+            TEMPLATE_DEMAND_BRIDGE,
+            &mut f2,
+        );
+        assert!(
+            f2.is_empty(),
+            "generated demand-bridge template must pass audit cleanly, got: {f2:?}"
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "rm-wf-init-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let first = init_workflow_templates(&dir, WorkflowInitPreset::All, false).unwrap();
+        assert_eq!(first.files.len(), 2);
+        assert!(first
+            .files
+            .iter()
+            .all(|f| f.status == WorkflowInitFileStatus::Created));
+
+        let audit = audit_workflow_path(&dir).unwrap();
+        assert!(audit.passed && audit.findings.is_empty());
+
+        // Second run without --force skips existing files cleanly.
+        let second = init_workflow_templates(&dir, WorkflowInitPreset::All, false).unwrap();
+        assert!(second
+            .files
+            .iter()
+            .all(|f| f.status == WorkflowInitFileStatus::SkippedExisting));
+
+        // With --force replaces cleanly.
+        let third = init_workflow_templates(&dir, WorkflowInitPreset::OssDualTrack, true).unwrap();
+        assert_eq!(third.files.len(), 1);
+        assert_eq!(third.files[0].status, WorkflowInitFileStatus::Overwritten);
+
+        // Text rendering with fix hints includes patch-hint snippets.
+        let mut bad = Vec::new();
+        audit_workflow_yaml_str(
+            "bad.yml",
+            "on:\n  pull_request:\njobs:\n  b:\n    runs-on: [self-hosted, runnermesh-admit]\n",
+            &mut bad,
+        );
+        let rep = WorkflowAuditReport {
+            schema_version: WORKFLOW_AUDIT_SCHEMA_VERSION,
+            scanned_files: 1,
+            passed: false,
+            critical_count: 0,
+            high_count: 1,
+            medium_count: 2,
+            low_count: 1,
+            findings: bad,
+        };
+        let with_hints = render_workflow_audit_text_with_hints(&rep, true);
+        assert!(with_hints.contains("patch-hint:"));
+        assert!(with_hints.contains("timeout-minutes: 30"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

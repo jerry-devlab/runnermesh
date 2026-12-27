@@ -432,6 +432,16 @@ impl MeshHttpClient {
         String::from_utf8(bytes).map_err(|_| MeshClientError::InvalidResponse("hub-invalid-utf8"))
     }
 
+    /// Fetches authenticated redacted 24h/7d fleet capacity insights (`viewer-read` or `manager-control`).
+    pub fn get_fleet_insights(
+        &self,
+        bearer: &CredentialLease,
+    ) -> Result<runnermesh_protocol::FleetInsightsResponse, MeshClientError> {
+        let bytes = self.request("GET", "/api/v1/insights", Some(bearer), None)?;
+        serde_json::from_slice(&bytes)
+            .map_err(|_| MeshClientError::InvalidResponse("hub-invalid-json"))
+    }
+
     fn request(
         &self,
         method: &str,

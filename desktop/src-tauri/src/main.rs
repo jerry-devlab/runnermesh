@@ -105,6 +105,7 @@ enum DesktopAction {
     },
     ResetSupplyBudgetCounters,
     RunnerOnboarding,
+    LocalInsights,
     CheckUpdates,
     OpenConfig,
     OpenData,
@@ -239,6 +240,7 @@ impl DesktopAction {
             DesktopAction::SetSupplyBudget { budget } => AgentCommand::SetSupplyBudget { budget },
             DesktopAction::ResetSupplyBudgetCounters => AgentCommand::ResetSupplyBudgetCounters,
             DesktopAction::RunnerOnboarding => AgentCommand::GetRunnerOnboarding,
+            DesktopAction::LocalInsights => AgentCommand::GetLocalInsights,
             DesktopAction::CheckUpdates => AgentCommand::CheckForUpdates,
             DesktopAction::OpenConfig => AgentCommand::OpenConfig,
             DesktopAction::OpenData => AgentCommand::OpenDataDirectory,
@@ -442,6 +444,23 @@ async fn check_for_updates(
     .map_err(|err| err.to_string())
 }
 
+#[tauri::command]
+async fn runner_setup_scaffold(
+    target_dir: String,
+    apply: bool,
+) -> Result<runnermesh::RunnerSetupReport, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        runnermesh::prepare_or_apply_user_session_setup(&runnermesh::RunnerSetupRequest {
+            target_dir: std::path::PathBuf::from(target_dir),
+            runner_archive: None,
+            expected_sha256: None,
+            apply,
+        })
+    })
+    .await
+    .map_err(|err| err.to_string())?
+}
+
 fn main() {
     let connection = DesktopConnection::from_args().expect("valid desktop arguments");
     let mut builder = tauri::Builder::default();
@@ -541,7 +560,9 @@ fn main() {
             mesh::mesh_coordination_status,
             mesh::mesh_update_coordination_policy,
             mesh::mesh_evaluate_coordination,
-            check_for_updates
+            mesh::mesh_insights,
+            check_for_updates,
+            runner_setup_scaffold
         ])
         .run(tauri::generate_context!())
         .expect("start RunnerMesh desktop");

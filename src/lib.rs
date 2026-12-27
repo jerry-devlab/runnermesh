@@ -18,6 +18,7 @@ pub mod host_bridge;
 mod host_metrics;
 mod hux2_synthetic;
 mod hux_sandbox;
+pub mod insights;
 mod installation;
 mod ipc;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -59,6 +60,7 @@ mod runner_registry;
 mod runner_resource;
 mod runner_service_backend;
 mod runner_session_backend;
+pub mod runner_setup;
 mod runtime;
 mod runtime_binding;
 mod scoped_admission_sim;
@@ -176,6 +178,10 @@ pub use hux2_synthetic::{
 };
 pub use hux_sandbox::{
     assert_registry_intent_round_trip, prepare_two_runner_sandbox, HuxSandboxLayout,
+};
+pub use insights::{
+    build_local_insights, render_local_insights_text, LocalInsightsSummary,
+    LOCAL_INSIGHTS_SCHEMA_VERSION,
 };
 #[cfg(windows)]
 pub use installation::WindowsUserStartupBackend;
@@ -332,6 +338,10 @@ pub use runner_session_backend::{
     PreparedSessionAction, SessionBackendRefusal, SessionObservation, SessionPrepareOutcome,
     SyntheticUserSessionBackend,
 };
+pub use runner_setup::{
+    prepare_or_apply_user_session_setup, render_runner_setup_text, RunnerSetupMode,
+    RunnerSetupReport, RunnerSetupRequest, RUNNER_SETUP_SCHEMA_VERSION,
+};
 pub use runnermesh_protocol;
 pub use runners_admission_config::{
     admission_binding_for_record, map_identity_probe_error, prove_credential_resolvable,
@@ -428,8 +438,11 @@ pub use windows_supervisor::{
     WindowsUserSessionSupervisorAdapter,
 };
 pub use workflow_audit::{
-    audit_workflow_path, audit_workflow_yaml_str, render_workflow_audit_text, WorkflowAuditFinding,
-    WorkflowAuditReport, WorkflowAuditSeverity, WORKFLOW_AUDIT_SCHEMA_VERSION,
+    audit_workflow_path, audit_workflow_yaml_str, init_workflow_templates,
+    render_workflow_audit_text, render_workflow_audit_text_with_hints, render_workflow_init_text,
+    WorkflowAuditFinding, WorkflowAuditReport, WorkflowAuditSeverity, WorkflowInitFileResult,
+    WorkflowInitFileStatus, WorkflowInitPreset, WorkflowInitReport, WORKFLOW_AUDIT_SCHEMA_VERSION,
+    WORKFLOW_INIT_SCHEMA_VERSION,
 };
 
 #[cfg(test)]

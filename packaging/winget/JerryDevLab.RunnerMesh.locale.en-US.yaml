@@ -1,6 +1,6 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
 PackageIdentifier: JerryDevLab.RunnerMesh
-PackageVersion: 1.0.0
+PackageVersion: 1.2.1
 PackageLocale: en-US
 Publisher: JerryDevLab
 PublisherUrl: https://github.com/jerry-devlab
@@ -24,6 +24,6 @@ Tags:
   - ci-cd
   - devops
   - workstation
-ReleaseNotesUrl: https://github.com/jerry-devlab/runnermesh/releases/tag/v1.0.0
+ReleaseNotesUrl: https://github.com/jerry-devlab/runnermesh/releases/tag/v1.2.1
 ManifestType: defaultLocale
 ManifestVersion: 1.6.0
