@@ -28,7 +28,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
-      contents: write
+      contents: read
       actions: read
     steps:
       - name: Checkout repository
@@ -66,7 +66,7 @@ jobs:
           gh run download "$MAC_RUN" -n "runnermesh-node-${VER}-macos-arm64-${HEAD_SHA}" -D dist-stage/raw/node-mac
 
           python3 - <<'PY'
-          import hashlib, json, os, pathlib, shutil, sys
+          import hashlib, json, os, pathlib, shutil
 
           ver = os.environ["VER"]
           sha = os.environ["HEAD_SHA"]
@@ -87,12 +87,47 @@ jobs:
               p = data["provenance"]
               assert p["version"] == ver, f"version mismatch in {pf}"
               assert p["commit"] == sha, f"commit mismatch in {pf}"
-              arch = pf.parent / data["archive"]
+              archive_name = data["archive"]
+              assert pathlib.Path(archive_name).name == archive_name, f"invalid archive basename in {pf}"
+              arch = pf.parent / archive_name
               assert sha256_file(arch) == data["archive_sha256"].lower(), f"archive sha mismatch in {pf}"
+              verified_names = {archive_name, pf.name}
+
+              if "operator_helper" in data and "operator_helper_sha256" in data:
+                  helper_name = data["operator_helper"]
+                  assert pathlib.Path(helper_name).name == helper_name, f"invalid helper basename in {pf}"
+                  assert sha256_file(pf.parent / helper_name) == data["operator_helper_sha256"].lower(), f"helper sha mismatch in {pf}"
+                  verified_names.add(helper_name)
+
+              for sha_file in sorted(pf.parent.glob("*.sha256")):
+                  line = sha_file.read_text(encoding="utf-8").strip()
+                  parts = line.split()
+                  assert len(parts) >= 2, f"malformed sidecar {sha_file}"
+                  expected_digest = parts[0].lower()
+                  target_name = sha_file.name[:-len(".sha256")]
+                  target_path = pf.parent / target_name
+                  assert target_path.is_file(), f"missing target for {sha_file}"
+                  assert sha256_file(target_path) == expected_digest, f"sidecar sha mismatch for {target_name}"
+                  verified_names.add(target_name)
+                  verified_names.add(sha_file.name)
+
+              sums_file = pf.parent / "SHA256SUMS"
+              if sums_file.is_file():
+                  for line in sums_file.read_text(encoding="utf-8").splitlines():
+                      line = line.strip()
+                      if not line:
+                          continue
+                      digest, fname = line.split(None, 1)
+                      fname = fname.lstrip("*").strip()
+                      assert pathlib.Path(fname).name == fname, f"invalid SHA256SUMS name {fname}"
+                      assert sha256_file(pf.parent / fname) == digest.lower(), f"SHA256SUMS mismatch for {fname}"
+                      verified_names.add(fname)
+
               for item in sorted(pf.parent.iterdir()):
                   if item.is_file() and item.name != "SHA256SUMS":
+                      assert item.name in verified_names, f"unverified artifact file {item} in {pf.parent}"
                       shutil.copy2(item, out_root / item.name)
-          print("ALL_6_PROVENANCES_VERIFIED=PASS")
+          print("ALL_6_PROVENANCES_AND_FILES_VERIFIED=PASS")
           PY
 
           python3 tools/release/generate_sbom.py \
@@ -103,7 +138,9 @@ jobs:
 
           (
             cd dist-stage/release
-            LC_ALL=C ls -1 | LC_ALL=C sort | xargs sha256sum > SHA256SUMS
+            LC_ALL=C ls -1 | LC_ALL=C sort | xargs sha256sum > ../SHA256SUMS
+            mv ../SHA256SUMS ./SHA256SUMS
+            sha256sum -c SHA256SUMS
           )
           cat dist-stage/release/SHA256SUMS
 
@@ -115,13 +152,30 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      - name: Create Draft GitHub Release (optional, never auto-published)
-        if: ${{ inputs.create_draft_release == true }}
+  draft_release:
+    name: Create Draft GitHub Release (Optional)
+    needs: assemble
+    if: ${{ inputs.create_draft_release == true }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Download assembled bundle, re-verify SHA256SUMS, and create Draft Release (never auto-published)
         env:
           GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.run_id }}
           VER: ${{ inputs.version }}
           HEAD_SHA: ${{ github.sha }}
         run: |
+          set -euo pipefail
+          mkdir -p dist-stage/release
+          gh run download "$RUN_ID" -n "runnermesh-release-assembled-${VER}-${HEAD_SHA}" -D dist-stage/release
+          (
+            cd dist-stage/release
+            sha256sum -c SHA256SUMS
+          )
           gh release create "v${VER}" dist-stage/release/* \
             --draft \
             --target "$HEAD_SHA" \

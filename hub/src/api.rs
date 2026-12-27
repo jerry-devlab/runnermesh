@@ -1618,6 +1618,10 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::CONFLICT);
 
+        // Disabled coordination policy MUST NOT report a positive warm_gap for alerts.
+        let (_online, _stale, _offline, warm_gap) = store.collect_alert_counters(now).unwrap();
+        assert_eq!(warm_gap, 0);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

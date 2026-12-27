@@ -2162,23 +2162,28 @@ impl HubStore {
         let policy = load_coordination_policy(&conn)?;
         let (nodes, last_switch, inflight, inflight_hints, hourly_count, demand_input) =
             load_coordination_inputs(&conn, &self.bounds, now_ms)?;
-        let eval = crate::coordinator::evaluate_fleet_coordination_with_demand(
-            now_ms,
-            &policy,
-            true,
-            &nodes,
-            &last_switch,
-            &inflight,
-            &inflight_hints,
-            hourly_count,
-            &demand_input,
-        );
+        let warm_gap = if policy.enabled {
+            let eval = crate::coordinator::evaluate_fleet_coordination_with_demand(
+                now_ms,
+                &policy,
+                true,
+                &nodes,
+                &last_switch,
+                &inflight,
+                &inflight_hints,
+                hourly_count,
+                &demand_input,
+            );
+            eval.warm_gap
+        } else {
+            0
+        };
         let fleet = summarize_fleet(&nodes);
         Ok((
             fleet.online_nodes,
             fleet.stale_nodes,
             fleet.offline_nodes,
-            eval.warm_gap,
+            warm_gap,
         ))
     }
 

@@ -2276,7 +2276,7 @@ pub struct AgentCore<O, R, S> {
     budget_ledger_path: Option<std::path::PathBuf>,
     budget_ledger: crate::LocalContributionLedger,
     last_budget_ledger_flush: Option<std::time::Instant>,
-    last_budget_state: crate::SupplyBudgetState,
+    last_budget_state: Option<crate::SupplyBudgetState>,
     last_allow_new_work: Option<bool>,
 }
 
@@ -2384,7 +2384,7 @@ where
             budget_ledger_path: None,
             budget_ledger: crate::LocalContributionLedger::default(),
             last_budget_ledger_flush: None,
-            last_budget_state: crate::SupplyBudgetState::Disabled,
+            last_budget_state: None,
             last_allow_new_work: None,
         };
         core.reconfigure_mesh_connector();
@@ -2392,25 +2392,35 @@ where
     }
 
     /// Attaches a persistent 7-day budget ledger file path and hydrates today's busy seconds.
-    /// Fails closed on corrupt/symlink files without disrupting Agent startup.
+    /// Fails closed on corrupt/symlink/newer-schema files by leaving `budget_ledger_path = None`
+    /// so unrecognized files on disk are NEVER overwritten.
     pub fn attach_budget_ledger_path(&mut self, path: std::path::PathBuf) {
-        if let Ok(Some(loaded)) = crate::load_budget_ledger(&path) {
-            let wall_unix_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0);
-            let today_key = crate::local_day_key(
-                wall_unix_ms,
-                self.config.supply_budget.reset_utc_offset_minutes,
-            );
-            let used_secs = loaded.daily_used_secs_for(today_key);
-            if used_secs > 0 {
-                self.supply_budget_tracker
-                    .restore_daily_usage(today_key, used_secs);
+        match crate::load_budget_ledger(&path) {
+            Ok(Some(loaded)) => {
+                let wall_unix_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                let today_key = crate::local_day_key(
+                    wall_unix_ms,
+                    self.config.supply_budget.reset_utc_offset_minutes,
+                );
+                let used_secs = loaded.daily_used_secs_for(today_key);
+                if used_secs > 0 {
+                    self.supply_budget_tracker
+                        .restore_daily_usage(today_key, used_secs);
+                }
+                self.budget_ledger = loaded;
+                self.budget_ledger_path = Some(path);
             }
-            self.budget_ledger = loaded;
+            Ok(None) => {
+                self.budget_ledger_path = Some(path);
+            }
+            Err(_) => {
+                // Fail closed: do NOT attach path so corrupt/newer-schema/symlink files are preserved untouched.
+                self.budget_ledger_path = None;
+            }
         }
-        self.budget_ledger_path = Some(path);
     }
 
     /// Best-effort atomic flush of the persisted 7-day contribution ledger (e.g. on shutdown).
@@ -4314,10 +4324,16 @@ where
             wall_unix_ms,
         );
         let entered_protected = self.last_allow_new_work == Some(true) && !decision.allow_new_work;
-        let entered_cooldown = self.last_budget_state != crate::SupplyBudgetState::ThermalCooldown
-            && budget_status.state == crate::SupplyBudgetState::ThermalCooldown;
-        let entered_exhausted = self.last_budget_state != crate::SupplyBudgetState::BudgetExhausted
-            && budget_status.state == crate::SupplyBudgetState::BudgetExhausted;
+        let entered_cooldown = matches!(
+            self.last_budget_state,
+            Some(prev) if prev != crate::SupplyBudgetState::ThermalCooldown
+        ) && budget_status.state
+            == crate::SupplyBudgetState::ThermalCooldown;
+        let entered_exhausted = matches!(
+            self.last_budget_state,
+            Some(prev) if prev != crate::SupplyBudgetState::BudgetExhausted
+        ) && budget_status.state
+            == crate::SupplyBudgetState::BudgetExhausted;
         let ledger_event_changed = entered_protected || entered_cooldown || entered_exhausted;
         if ledger_event_changed {
             self.budget_ledger.record_event(
@@ -4329,7 +4345,7 @@ where
             );
         }
         self.last_allow_new_work = Some(decision.allow_new_work);
-        self.last_budget_state = budget_status.state;
+        self.last_budget_state = Some(budget_status.state);
         if let Some(ref path) = self.budget_ledger_path {
             let flush_due = ledger_event_changed
                 || (ledger_usage_changed

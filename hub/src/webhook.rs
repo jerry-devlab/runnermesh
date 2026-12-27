@@ -15,9 +15,9 @@
 use std::{
     collections::HashMap,
     fs::{self, File},
-    io::{Read, Write},
-    net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs},
-    path::{Path, PathBuf},
+    io::{self, Read, Write},
+    net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs},
+    path::{Component, Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -37,6 +37,7 @@ const DEFAULT_TIMEOUT_SECS: u64 = 5;
 const MAX_TIMEOUT_SECS: u64 = 15;
 const MAX_SECRET_FILE_BYTES: usize = 4 * 1024;
 const MAX_RESPONSE_PEEK_BYTES: usize = 1024;
+const MAX_INFLIGHT_WEBHOOKS: usize = 4;
 
 fn default_cooldown_secs() -> u64 {
     DEFAULT_COOLDOWN_SECS
@@ -101,6 +102,14 @@ impl HubWebhookConfig {
             if !secret_path.is_absolute() {
                 return Err("webhook signing_secret_file must be an absolute path".to_owned());
             }
+            if secret_path
+                .components()
+                .any(|c| matches!(c, Component::ParentDir))
+            {
+                return Err(
+                    "webhook signing_secret_file must not contain `..` traversal".to_owned(),
+                );
+            }
         }
         if self.enabled {
             let _ = parse_and_validate_webhook_url(&self.url, self.allow_insecure_loopback)?;
@@ -109,26 +118,55 @@ impl HubWebhookConfig {
     }
 }
 
+fn is_forbidden_ipv4(v4: Ipv4Addr, allow_loopback: bool) -> bool {
+    if v4.is_loopback() {
+        return !allow_loopback;
+    }
+    let octets = v4.octets();
+    let is_zero_net = octets[0] == 0; // 0.0.0.0/8 (routes to loopback on Linux)
+    let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64; // 100.64.0.0/10 (incl. cloud IMDS 100.100.100.200)
+    is_zero_net || v4.is_link_local() || is_cgnat || v4.is_broadcast() || v4.is_multicast()
+}
+
 fn is_forbidden_ip(ip: IpAddr, allow_loopback: bool) -> bool {
     match ip {
-        IpAddr::V4(v4) => {
-            if v4.is_loopback() {
-                return !allow_loopback;
-            }
-            v4.is_unspecified()
-                || v4.is_link_local() // blocks 169.254.169.254 cloud metadata!
-                || v4.is_broadcast()
-                || v4.is_multicast()
-        }
+        IpAddr::V4(v4) => is_forbidden_ipv4(v4, allow_loopback),
         IpAddr::V6(v6) => {
             if v6.is_loopback() {
                 return !allow_loopback;
             }
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_forbidden_ipv4(v4, allow_loopback);
+            }
+            #[allow(deprecated)]
+            if !v6.is_unspecified() && !v6.is_loopback() {
+                if let Some(v4) = v6.to_ipv4() {
+                    return is_forbidden_ipv4(v4, allow_loopback);
+                }
+            }
             let segs = v6.segments();
             let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
-            v6.is_unspecified() || is_link_local || v6.is_multicast()
+            let is_ula = (segs[0] & 0xfe00) == 0xfc00; // blocks fc00::/7 incl. AWS EC2 IPv6 IMDS fd00:ec2::254
+            v6.is_unspecified() || is_link_local || is_ula || v6.is_multicast()
         }
     }
+}
+
+fn select_validated_target_addr(
+    addrs: &[SocketAddr],
+    allow_loopback: bool,
+) -> Result<SocketAddr, &'static str> {
+    if addrs.is_empty() {
+        return Err("webhook-dns-empty");
+    }
+    // Fail closed if ANY resolved address is forbidden (SSRF / dual-record DNS defense).
+    if addrs
+        .iter()
+        .any(|a| is_forbidden_ip(a.ip(), allow_loopback))
+    {
+        return Err("webhook-resolved-ip-forbidden");
+    }
+    Ok(addrs[0])
 }
 
 fn parse_and_validate_webhook_url(
@@ -138,6 +176,9 @@ fn parse_and_validate_webhook_url(
     let trimmed = raw_url.trim();
     if trimmed.is_empty() {
         return Err("webhook-url-empty".to_owned());
+    }
+    if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("webhook-url-control-char".to_owned());
     }
     validate_hub_endpoint_url(trimmed, allow_insecure_loopback).map_err(str::to_owned)?;
 
@@ -203,18 +244,70 @@ fn parse_and_validate_webhook_url(
     })
 }
 
-fn load_signing_secret(path: &Path) -> Result<Vec<u8>, String> {
-    let meta = fs::symlink_metadata(path)
-        .map_err(|e| format!("failed to inspect webhook signing_secret_file: {e}"))?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-        return Err("webhook signing_secret_file must be a regular non-symlink file".to_owned());
+fn is_reparse_or_symlink_meta(path: &Path, meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        #[cfg(target_os = "macos")]
+        {
+            if matches!(path.to_str(), Some("/var" | "/tmp" | "/etc")) {
+                return false;
+            }
+        }
+        let _ = path;
+        return true;
     }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         if (meta.file_attributes() & 0x400) != 0 {
-            return Err("webhook signing_secret_file must not be a reparse point".to_owned());
+            return true;
         }
+    }
+    let _ = path;
+    false
+}
+
+fn ensure_no_reparse_ancestors(path: &Path) -> Result<(), String> {
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err("webhook signing_secret_file must not contain `..` traversal".to_owned());
+    }
+    let mut cur = PathBuf::new();
+    for comp in path.components() {
+        cur.push(comp);
+        if matches!(
+            comp,
+            Component::Prefix(_) | Component::RootDir | Component::CurDir
+        ) {
+            continue;
+        }
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if is_reparse_or_symlink_meta(&cur, &meta) {
+                    return Err(
+                        "webhook signing_secret_file path must not traverse symlinks or junctions"
+                            .to_owned(),
+                    );
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => break,
+            Err(err) => {
+                return Err(format!(
+                    "failed to inspect webhook signing_secret_file path: {err}"
+                ))
+            }
+        }
+    }
+    Ok(())
+}
+
+fn load_signing_secret(path: &Path) -> Result<Vec<u8>, String> {
+    if !path.is_absolute() {
+        return Err("webhook signing_secret_file must be an absolute path".to_owned());
+    }
+    ensure_no_reparse_ancestors(path)?;
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("failed to inspect webhook signing_secret_file: {e}"))?;
+    if is_reparse_or_symlink_meta(path, &meta) || !meta.file_type().is_file() {
+        return Err("webhook signing_secret_file must be a regular non-symlink file".to_owned());
     }
     #[cfg(unix)]
     {
@@ -229,10 +322,20 @@ fn load_signing_secret(path: &Path) -> Result<Vec<u8>, String> {
     if meta.len() > MAX_SECRET_FILE_BYTES as u64 {
         return Err("webhook signing_secret_file exceeds 4 KiB bound".to_owned());
     }
+    let file =
+        File::open(path).map_err(|e| format!("failed to open webhook signing_secret_file: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let opened_meta = file
+            .metadata()
+            .map_err(|e| format!("failed to fstat webhook signing_secret_file: {e}"))?;
+        if opened_meta.dev() != meta.dev() || opened_meta.ino() != meta.ino() {
+            return Err("webhook signing_secret_file changed during open".to_owned());
+        }
+    }
     let mut buf = Vec::new();
-    File::open(path)
-        .map_err(|e| format!("failed to open webhook signing_secret_file: {e}"))?
-        .take((MAX_SECRET_FILE_BYTES + 1) as u64)
+    file.take((MAX_SECRET_FILE_BYTES + 1) as u64)
         .read_to_end(&mut buf)
         .map_err(|e| format!("failed to read webhook signing_secret_file: {e}"))?;
     if buf.len() > MAX_SECRET_FILE_BYTES {
@@ -271,7 +374,16 @@ struct DispatcherState {
     last_event_type: Option<HubAlertEventType>,
     last_sent_at_unix_ms: Option<u64>,
     last_error_code: Option<String>,
-    last_observed_offline_nodes: usize,
+    last_observed_offline_nodes: Option<usize>,
+    inflight_deliveries: usize,
+}
+
+struct InflightGuard<'a>(&'a Mutex<DispatcherState>);
+impl Drop for InflightGuard<'_> {
+    fn drop(&mut self) {
+        let mut st = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        st.inflight_deliveries = st.inflight_deliveries.saturating_sub(1);
+    }
 }
 
 /// Thread-safe, cooldown-bounded outbound alert dispatcher owned by `HubAppState`.
@@ -355,8 +467,12 @@ impl WebhookDispatcher {
         }
         let offline_increased = {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            let inc = offline_nodes > st.last_observed_offline_nodes;
-            st.last_observed_offline_nodes = offline_nodes;
+            let inc = match st.last_observed_offline_nodes {
+                // First tick establishes startup baseline without firing noisy startup alerts.
+                None => false,
+                Some(prev) => offline_nodes > prev,
+            };
+            st.last_observed_offline_nodes = Some(offline_nodes);
             inc
         };
 
@@ -446,34 +562,69 @@ impl WebhookDispatcher {
         Ok(self.status())
     }
 
+    /// Synchronously checks cooldown and concurrency bounds before allocating a blocking task.
+    fn try_reserve_delivery_slot(
+        &self,
+        event_type: HubAlertEventType,
+        occurred_at_unix_ms: u64,
+        bypass_cooldown: bool,
+    ) -> bool {
+        let cooldown_ms = self.config.cooldown_secs.saturating_mul(1_000);
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if !bypass_cooldown {
+            if let Some(&prev_ms) = st.last_sent_by_type_ms.get(&event_type) {
+                if occurred_at_unix_ms.saturating_sub(prev_ms) < cooldown_ms {
+                    st.suppressed_cooldown_total = st.suppressed_cooldown_total.saturating_add(1);
+                    return false;
+                }
+            }
+            if st.inflight_deliveries >= MAX_INFLIGHT_WEBHOOKS {
+                st.suppressed_cooldown_total = st.suppressed_cooldown_total.saturating_add(1);
+                return false;
+            }
+        }
+        st.last_sent_by_type_ms
+            .insert(event_type, occurred_at_unix_ms);
+        st.inflight_deliveries = st.inflight_deliveries.saturating_add(1);
+        true
+    }
+
     fn spawn_dispatch_if_due(self: &Arc<Self>, payload: HubAlertPayload, bypass_cooldown: bool) {
+        if self.endpoint.is_none() {
+            return;
+        }
+        if !self.try_reserve_delivery_slot(
+            payload.event_type,
+            payload.occurred_at_unix_ms,
+            bypass_cooldown,
+        ) {
+            return;
+        }
         let me = Arc::clone(self);
         tokio::task::spawn_blocking(move || {
-            me.deliver_sync(payload, bypass_cooldown);
+            me.deliver_reserved_sync(payload);
         });
     }
 
     fn deliver_sync(&self, payload: HubAlertPayload, bypass_cooldown: bool) {
+        if self.endpoint.is_none() {
+            return;
+        }
+        if !self.try_reserve_delivery_slot(
+            payload.event_type,
+            payload.occurred_at_unix_ms,
+            bypass_cooldown,
+        ) {
+            return;
+        }
+        self.deliver_reserved_sync(payload);
+    }
+
+    fn deliver_reserved_sync(&self, payload: HubAlertPayload) {
+        let _inflight = InflightGuard(&self.state);
         let Some(ref endpoint) = self.endpoint else {
             return;
         };
-
-        let cooldown_ms = self.config.cooldown_secs.saturating_mul(1_000);
-        {
-            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            if !bypass_cooldown {
-                if let Some(&prev_ms) = st.last_sent_by_type_ms.get(&payload.event_type) {
-                    if payload.occurred_at_unix_ms.saturating_sub(prev_ms) < cooldown_ms {
-                        st.suppressed_cooldown_total =
-                            st.suppressed_cooldown_total.saturating_add(1);
-                        return;
-                    }
-                }
-            }
-            // Reserve cooldown slot up-front to prevent concurrent burst deliveries.
-            st.last_sent_by_type_ms
-                .insert(payload.event_type, payload.occurred_at_unix_ms);
-        }
 
         let body = match serde_json::to_vec(&payload) {
             Ok(b) => b,
@@ -517,6 +668,32 @@ impl WebhookDispatcher {
     }
 }
 
+fn read_http_status_line<R: Read>(reader: &mut R) -> Result<u16, &'static str> {
+    let mut peek = [0u8; MAX_RESPONSE_PEEK_BYTES];
+    let mut total = 0usize;
+    while total < peek.len() {
+        let n = reader
+            .read(&mut peek[total..])
+            .map_err(|_| "webhook-read-failed")?;
+        if n == 0 {
+            break;
+        }
+        total += n;
+        if peek[..total].windows(2).any(|w| w == b"\r\n") {
+            break;
+        }
+    }
+    let head = std::str::from_utf8(&peek[..total]).map_err(|_| "webhook-invalid-http")?;
+    let first_line = head.lines().next().ok_or("webhook-empty-response")?;
+    let status_str = first_line
+        .split_whitespace()
+        .nth(1)
+        .ok_or("webhook-invalid-status")?;
+    status_str
+        .parse::<u16>()
+        .map_err(|_| "webhook-invalid-status")
+}
+
 fn post_json_no_redirects(
     endpoint: &ParsedWebhookEndpoint,
     body: &[u8],
@@ -528,14 +705,7 @@ fn post_json_no_redirects(
         .to_socket_addrs()
         .map_err(|_| "webhook-dns-failed")?
         .collect();
-    if addrs.is_empty() {
-        return Err("webhook-dns-empty");
-    }
-    // Validate EVERY resolved IP before connecting (SSRF / DNS-rebinding defense).
-    let target_addr = addrs
-        .into_iter()
-        .find(|a| !is_forbidden_ip(a.ip(), allow_loopback))
-        .ok_or("webhook-resolved-ip-forbidden")?;
+    let target_addr = select_validated_target_addr(&addrs, allow_loopback)?;
 
     let stream =
         TcpStream::connect_timeout(&target_addr, timeout).map_err(|_| "webhook-connect-failed")?;
@@ -564,8 +734,7 @@ fn post_json_no_redirects(
     }
     req.push_str("\r\n");
 
-    let mut peek = [0u8; MAX_RESPONSE_PEEK_BYTES];
-    let n = if endpoint.is_https {
+    if endpoint.is_https {
         let tls_cfg = shared_webhook_tls_config()?;
         let server_name = rustls::pki_types::ServerName::try_from(endpoint.host.clone())
             .map_err(|_| "webhook-tls-sni-invalid")?;
@@ -577,27 +746,15 @@ fn post_json_no_redirects(
             .and_then(|_| tls_stream.write_all(body))
             .and_then(|_| tls_stream.flush())
             .map_err(|_| "webhook-write-failed")?;
-        tls_stream
-            .read(&mut peek)
-            .map_err(|_| "webhook-read-failed")?
+        read_http_status_line(&mut tls_stream)
     } else {
         let mut s = stream;
         s.write_all(req.as_bytes())
             .and_then(|_| s.write_all(body))
             .and_then(|_| s.flush())
             .map_err(|_| "webhook-write-failed")?;
-        s.read(&mut peek).map_err(|_| "webhook-read-failed")?
-    };
-
-    let head = std::str::from_utf8(&peek[..n]).map_err(|_| "webhook-invalid-http")?;
-    let first_line = head.lines().next().ok_or("webhook-empty-response")?;
-    let status_str = first_line
-        .split_whitespace()
-        .nth(1)
-        .ok_or("webhook-invalid-status")?;
-    status_str
-        .parse::<u16>()
-        .map_err(|_| "webhook-invalid-status")
+        read_http_status_line(&mut s)
+    }
 }
 
 static WEBHOOK_TLS_CONFIG: std::sync::OnceLock<Result<Arc<rustls::ClientConfig>, &'static str>> =
@@ -639,11 +796,97 @@ mod tests {
         assert!(parse_and_validate_webhook_url("http://example.com/hook", true).is_err());
         assert!(parse_and_validate_webhook_url("https://169.254.169.254/latest", false).is_err());
         assert!(
+            parse_and_validate_webhook_url("https://[::ffff:169.254.169.254]/", false).is_err()
+        );
+        assert!(parse_and_validate_webhook_url("https://[::ffff:127.0.0.1]/", false).is_err());
+        assert!(parse_and_validate_webhook_url("https://[fd00:ec2::254]/latest", false).is_err());
+        assert!(parse_and_validate_webhook_url("https://[fe80::1]/hook", false).is_err());
+        assert!(parse_and_validate_webhook_url("https://0.1.2.3/hook", false).is_err());
+        assert!(parse_and_validate_webhook_url("https://100.100.100.200/latest", false).is_err());
+        assert!(
+            parse_and_validate_webhook_url("https://example.com/a\r\nX-Inject: 1", false).is_err()
+        );
+        assert!(
             parse_and_validate_webhook_url("https://user:pass@example.com/hook", false).is_err()
         );
         assert!(parse_and_validate_webhook_url("http://127.0.0.1:9999/hook", false).is_err());
         assert!(parse_and_validate_webhook_url("http://127.0.0.1:9999/hook", true).is_ok());
         assert!(parse_and_validate_webhook_url("https://hooks.example.com/v1/rm", false).is_ok());
+
+        // Multi-record DNS fails closed if ANY resolved IP is forbidden.
+        let mixed = vec![
+            SocketAddr::from(([93, 184, 216, 34], 443)),
+            SocketAddr::from(([169, 254, 169, 254], 443)),
+        ];
+        assert!(select_validated_target_addr(&mixed, false).is_err());
+        let clean = vec![SocketAddr::from(([93, 184, 216, 34], 443))];
+        assert_eq!(
+            select_validated_target_addr(&clean, false).unwrap(),
+            clean[0]
+        );
+    }
+
+    #[test]
+    fn webhook_signing_secret_rejects_parent_traversal_and_junctions() {
+        let cfg = HubWebhookConfig {
+            enabled: false,
+            signing_secret_file: Some(PathBuf::from(if cfg!(windows) {
+                r"C:\tmp\..\secret"
+            } else {
+                "/tmp/../secret"
+            })),
+            ..HubWebhookConfig::default()
+        };
+        assert!(cfg.validate().is_err());
+
+        #[cfg(windows)]
+        {
+            let dir = std::env::temp_dir().join(format!("rm-webhook-junc-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            let real = dir.join("real");
+            let junc = dir.join("junc");
+            fs::create_dir_all(&real).unwrap();
+            fs::write(real.join("webhook.secret"), b"abc").unwrap();
+            let st = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&junc)
+                .arg(&real)
+                .status()
+                .unwrap();
+            if st.success() {
+                assert!(load_signing_secret(&junc.join("webhook.secret")).is_err());
+                let _ = std::process::Command::new("cmd")
+                    .args(["/C", "rmdir"])
+                    .arg(&junc)
+                    .status();
+            }
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn read_http_status_line_handles_chunked_status_reads() {
+        struct SplitReader {
+            chunks: Vec<&'static [u8]>,
+            idx: usize,
+        }
+        impl Read for SplitReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.idx >= self.chunks.len() {
+                    return Ok(0);
+                }
+                let c = self.chunks[self.idx];
+                self.idx += 1;
+                let n = c.len().min(buf.len());
+                buf[..n].copy_from_slice(&c[..n]);
+                Ok(n)
+            }
+        }
+        let mut r = SplitReader {
+            chunks: vec![b"HTTP/1.1 ", b"204 ", b"No Content\r\n\r\n"],
+            idx: 0,
+        };
+        assert_eq!(read_http_status_line(&mut r).unwrap(), 204);
     }
 
     #[tokio::test]

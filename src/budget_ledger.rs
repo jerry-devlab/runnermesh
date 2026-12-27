@@ -253,11 +253,14 @@ pub fn load_budget_ledger(path: &Path) -> Result<Option<LocalContributionLedger>
 pub fn save_budget_ledger(path: &Path, ledger: &LocalContributionLedger) -> Result<(), String> {
     ledger.validate().map_err(str::to_owned)?;
     ensure_no_reparse_ancestors(path)?;
-    let parent = path
-        .parent()
-        .ok_or_else(|| "budget ledger path has no parent directory".to_owned())?;
-    fs::create_dir_all(parent)
-        .map_err(|e| format!("failed to create budget ledger parent dir: {e}"))?;
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    if parent != Path::new(".") {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create budget ledger parent dir: {e}"))?;
+    }
     let parent_meta = fs::symlink_metadata(parent)
         .map_err(|e| format!("failed to inspect budget ledger parent dir: {e}"))?;
     if is_reparse_or_symlink_meta(parent, &parent_meta) || !parent_meta.file_type().is_dir() {
@@ -296,9 +299,14 @@ pub fn save_budget_ledger(path: &Path, ledger: &LocalContributionLedger) -> Resu
     }
 
     let write_res = (|| -> Result<(), String> {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts
             .open(&tmp)
             .map_err(|e| format!("failed to create temp budget ledger: {e}"))?;
         #[cfg(unix)]

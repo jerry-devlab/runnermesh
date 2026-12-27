@@ -281,8 +281,9 @@ pub fn assemble_installed_core(
     }
     let ledger_path = config_path
         .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
         .map(|parent| parent.join("budget-ledger.json"))
-        .unwrap_or_else(|| PathBuf::from("budget-ledger.json"));
+        .unwrap_or_else(|| PathBuf::from(".").join("budget-ledger.json"));
     core.attach_budget_ledger_path(ledger_path);
     Ok(core)
 }
@@ -839,6 +840,9 @@ pub(crate) fn spawn_periodic_loop(
                     }
                 }
             }
+        }
+        if let Ok(mut core) = core.lock() {
+            core.flush_budget_ledger();
         }
     })
 }

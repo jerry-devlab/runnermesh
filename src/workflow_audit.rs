@@ -76,9 +76,39 @@ pub struct WorkflowAuditReport {
     pub findings: Vec<WorkflowAuditFinding>,
 }
 
+fn ensure_no_reparse_ancestors_readonly(path: &Path) -> Result<(), String> {
+    if path.as_os_str().is_empty() {
+        return Err("workflow path must not be empty".to_owned());
+    }
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err("workflow path must not contain `..` traversal".to_owned());
+    }
+    let mut cur = PathBuf::new();
+    for comp in path.components() {
+        cur.push(comp);
+        if matches!(
+            comp,
+            Component::Prefix(_) | Component::RootDir | Component::CurDir
+        ) {
+            continue;
+        }
+        let meta = fs::symlink_metadata(&cur)
+            .map_err(|e| format!("workflow path cannot be inspected {}: {e}", cur.display()))?;
+        if is_reparse_or_symlink_meta(&cur, &meta) {
+            return Err(format!(
+                "refusing to follow symlink or reparse workflow path: {}",
+                cur.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Audits either a single workflow YAML file or a directory of `.yml`/`.yaml` files.
-/// Refuses symlinks and reads strictly bounded bytes (`<= 512 KiB`) per file.
+/// Refuses `..`, ancestor/leaf symlinks, Windows NTFS junctions/reparse points, and reads
+/// strictly bounded bytes (`<= 512 KiB`) per file.
 pub fn audit_workflow_path(target: &Path) -> Result<WorkflowAuditReport, String> {
+    ensure_no_reparse_ancestors_readonly(target)?;
     let target_meta = fs::symlink_metadata(target).map_err(|e| {
         format!(
             "workflow path cannot be inspected {}: {e}",
@@ -112,13 +142,16 @@ pub fn audit_workflow_path(target: &Path) -> Result<WorkflowAuditReport, String>
                 .and_then(|s| s.to_str())
                 .map(str::to_ascii_lowercase);
             if matches!(ext.as_deref(), Some("yml" | "yaml")) {
-                if ft.is_symlink() {
+                let entry_meta = fs::symlink_metadata(&path).map_err(|e| {
+                    format!("failed to inspect workflow entry {}: {e}", path.display())
+                })?;
+                if ft.is_symlink() || is_reparse_or_symlink_meta(&path, &entry_meta) {
                     return Err(format!(
-                        "refusing to follow symlink workflow file: {}",
+                        "refusing to follow symlink or reparse workflow file: {}",
                         path.display()
                     ));
                 }
-                if ft.is_file() {
+                if entry_meta.file_type().is_file() {
                     files.push(path);
                 }
             }
@@ -853,7 +886,14 @@ pub fn init_workflow_templates(
 
         if existed {
             // Atomic replacement via sibling temp file (never follows symlink/reparse; cleans up on error).
-            let tmp = output_dir.join(format!(".{file_name}.rm-tmp-{}", std::process::id()));
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let tmp = output_dir.join(format!(
+                ".{file_name}.rm-tmp-{}-{nonce}",
+                std::process::id()
+            ));
             if let Ok(meta) = fs::symlink_metadata(&tmp) {
                 if is_reparse_or_symlink_meta(&tmp, &meta) {
                     return Err("refusing symlink temp file during workflow init".to_owned());

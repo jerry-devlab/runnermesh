@@ -20,8 +20,11 @@ CARGO_PKG_VER_RE = re.compile(
 INSTALL_CMD_VER_RE = re.compile(r'(?m)^set\s+"RM_VERSION=([^"]+)"')
 MACOS_README_TAR_RE = re.compile(r"runnermesh-node-([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)-macos-arm64\.tar\.gz")
 CI_WIN_ARCHIVE_RE = re.compile(r"runnermesh-([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)-windows-x64\.zip")
+CI_WIN_DIST_ARCHIVE_RE = re.compile(r"runnermesh-desktop-([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)-windows-x64-dist\.zip")
 CI_HUB_ARCHIVE_RE = re.compile(r"runnermesh-hub-([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)-linux-x64\.tar\.gz")
 CI_NODE_ARCHIVE_RE = re.compile(r"runnermesh-node-([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)-linux-x64\.tar\.gz")
+CI_HUB_ARM64_ARCHIVE_RE = re.compile(r"runnermesh-hub-([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)-linux-arm64\.tar\.gz")
+CI_NODE_ARM64_ARCHIVE_RE = re.compile(r"runnermesh-node-([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)-linux-arm64\.tar\.gz")
 CI_MAC_ARCHIVE_RE = re.compile(r"runnermesh-node-([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)-macos-arm64\.tar\.gz")
 
 
@@ -81,8 +84,11 @@ def check_version_consistency(repo_root: Path) -> tuple[str, list[str]]:
         ("packaging/windows/Install.cmd", INSTALL_CMD_VER_RE, "RM_VERSION"),
         ("packaging/macos-node/README-MACOS-NODE.md", MACOS_README_TAR_RE, "macos tarball"),
         (".github/workflows/ci.yml", CI_WIN_ARCHIVE_RE, "ci.yml windows archive"),
-        (".github/workflows/ci.yml", CI_HUB_ARCHIVE_RE, "ci.yml linux hub archive"),
-        (".github/workflows/ci.yml", CI_NODE_ARCHIVE_RE, "ci.yml linux node archive"),
+        (".github/workflows/ci.yml", CI_WIN_DIST_ARCHIVE_RE, "ci.yml windows dist archive"),
+        (".github/workflows/ci.yml", CI_HUB_ARCHIVE_RE, "ci.yml linux x64 hub archive"),
+        (".github/workflows/ci.yml", CI_NODE_ARCHIVE_RE, "ci.yml linux x64 node archive"),
+        (".github/workflows/ci.yml", CI_HUB_ARM64_ARCHIVE_RE, "ci.yml linux arm64 hub archive"),
+        (".github/workflows/ci.yml", CI_NODE_ARM64_ARCHIVE_RE, "ci.yml linux arm64 node archive"),
         (".github/workflows/macos-node.yml", CI_MAC_ARCHIVE_RE, "macos-node.yml archive"),
     ]
     for rel, pattern, label in regex_checks:
