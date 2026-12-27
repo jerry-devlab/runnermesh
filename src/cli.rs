@@ -38,6 +38,16 @@ pub enum CliCommand {
     RunnersOnboarding {
         json: bool,
     },
+    RunnersSetup {
+        dir: std::path::PathBuf,
+        runner_archive: Option<std::path::PathBuf>,
+        expected_sha256: Option<String>,
+        apply: bool,
+        json: bool,
+    },
+    Insights {
+        json: bool,
+    },
     Mesh {
         subcommand: MeshCliSubcommand,
         hub_url: Option<String>,
@@ -66,6 +76,13 @@ pub enum CliCommand {
     },
     WorkflowAudit {
         path: Option<std::path::PathBuf>,
+        fix_hint: bool,
+        json: bool,
+    },
+    WorkflowInit {
+        preset: crate::WorkflowInitPreset,
+        output_dir: Option<std::path::PathBuf>,
+        force: bool,
         json: bool,
     },
 }
@@ -135,6 +152,7 @@ pub enum MeshCliSubcommand {
         capability_tags: Vec<String>,
     },
     Metrics,
+    Insights,
     DeleteCredential,
 }
 
@@ -220,6 +238,7 @@ pub fn parse_cli(arguments: &[String]) -> Result<CliCommand, CliError> {
         args if args.first().map(String::as_str) == Some("update") => parse_update_cli(args),
         args if args.first().map(String::as_str) == Some("budget") => parse_budget_cli(args),
         args if args.first().map(String::as_str) == Some("workflow") => parse_workflow_cli(args),
+        args if args.first().map(String::as_str) == Some("insights") => parse_insights_cli(args),
         _ => Err(CliError::Usage),
     }
 }
@@ -310,22 +329,83 @@ fn parse_budget_cli(arguments: &[String]) -> Result<CliCommand, CliError> {
     }
 }
 
-fn parse_workflow_cli(arguments: &[String]) -> Result<CliCommand, CliError> {
-    if arguments.get(1).map(String::as_str) != Some("audit") {
-        return Err(CliError::Usage);
-    }
-    let mut path: Option<std::path::PathBuf> = None;
+fn parse_insights_cli(arguments: &[String]) -> Result<CliCommand, CliError> {
     let mut json = false;
-    for arg in &arguments[2..] {
+    for arg in &arguments[1..] {
         if arg == "--json" {
             json = true;
-        } else if arg.starts_with('-') || path.is_some() {
-            return Err(CliError::Usage);
         } else {
-            path = Some(std::path::PathBuf::from(arg));
+            return Err(CliError::Usage);
         }
     }
-    Ok(CliCommand::WorkflowAudit { path, json })
+    Ok(CliCommand::Insights { json })
+}
+
+fn parse_workflow_cli(arguments: &[String]) -> Result<CliCommand, CliError> {
+    let sub = arguments
+        .get(1)
+        .map(String::as_str)
+        .ok_or(CliError::Usage)?;
+    match sub {
+        "audit" => {
+            let mut path: Option<std::path::PathBuf> = None;
+            let mut fix_hint = false;
+            let mut json = false;
+            for arg in &arguments[2..] {
+                if arg == "--json" {
+                    json = true;
+                } else if arg == "--fix-hint" {
+                    fix_hint = true;
+                } else if arg.starts_with('-') || path.is_some() {
+                    return Err(CliError::Usage);
+                } else {
+                    path = Some(std::path::PathBuf::from(arg));
+                }
+            }
+            Ok(CliCommand::WorkflowAudit {
+                path,
+                fix_hint,
+                json,
+            })
+        }
+        "init" => {
+            let mut preset = crate::WorkflowInitPreset::OssDualTrack;
+            let mut output_dir: Option<std::path::PathBuf> = None;
+            let mut force = false;
+            let mut json = false;
+            let mut i = 2;
+            while i < arguments.len() {
+                match arguments[i].as_str() {
+                    "--json" => {
+                        json = true;
+                        i += 1;
+                    }
+                    "--force" => {
+                        force = true;
+                        i += 1;
+                    }
+                    "--preset" => {
+                        let raw = arguments.get(i + 1).ok_or(CliError::Usage)?;
+                        preset = crate::WorkflowInitPreset::parse(raw).ok_or(CliError::Usage)?;
+                        i += 2;
+                    }
+                    "--output-dir" => {
+                        let raw = arguments.get(i + 1).ok_or(CliError::Usage)?;
+                        output_dir = Some(std::path::PathBuf::from(raw));
+                        i += 2;
+                    }
+                    _ => return Err(CliError::Usage),
+                }
+            }
+            Ok(CliCommand::WorkflowInit {
+                preset,
+                output_dir,
+                force,
+                json,
+            })
+        }
+        _ => Err(CliError::Usage),
+    }
 }
 
 fn parse_update_cli(arguments: &[String]) -> Result<CliCommand, CliError> {
@@ -701,6 +781,7 @@ fn parse_mesh_cli(arguments: &[String]) -> Result<CliCommand, CliError> {
             }
         }
         ["metrics"] => MeshCliSubcommand::Metrics,
+        ["insights"] => MeshCliSubcommand::Insights,
         ["delete-credential"] => {
             if credential_key.is_none() {
                 return Err(CliError::Usage);
@@ -725,6 +806,9 @@ fn parse_runners_cli(arguments: &[String]) -> Result<CliCommand, CliError> {
     let all = arguments.iter().any(|argument| argument == "--all");
     if arguments.get(1).map(String::as_str) == Some("configure-admission") {
         return parse_configure_admission_cli(arguments, json, prepare_only);
+    }
+    if arguments.get(1).map(String::as_str) == Some("setup") {
+        return parse_runners_setup_cli(arguments);
     }
     let positional: Vec<&str> = arguments
         .iter()
@@ -783,6 +867,51 @@ fn parse_runners_cli(arguments: &[String]) -> Result<CliCommand, CliError> {
         _ => return Err(CliError::Usage),
     };
     Ok(CliCommand::Runners { command, json })
+}
+
+fn parse_runners_setup_cli(arguments: &[String]) -> Result<CliCommand, CliError> {
+    let mut dir: Option<std::path::PathBuf> = None;
+    let mut runner_archive: Option<std::path::PathBuf> = None;
+    let mut expected_sha256: Option<String> = None;
+    let mut apply = false;
+    let mut json = false;
+    let mut i = 2;
+    while i < arguments.len() {
+        match arguments[i].as_str() {
+            "--dir" => {
+                let raw = arguments.get(i + 1).ok_or(CliError::Usage)?;
+                dir = Some(std::path::PathBuf::from(raw));
+                i += 2;
+            }
+            "--runner-archive" => {
+                let raw = arguments.get(i + 1).ok_or(CliError::Usage)?;
+                runner_archive = Some(std::path::PathBuf::from(raw));
+                i += 2;
+            }
+            "--expected-sha256" => {
+                let raw = arguments.get(i + 1).ok_or(CliError::Usage)?;
+                expected_sha256 = Some(raw.clone());
+                i += 2;
+            }
+            "--apply" => {
+                apply = true;
+                i += 1;
+            }
+            "--json" => {
+                json = true;
+                i += 1;
+            }
+            _ => return Err(CliError::Usage),
+        }
+    }
+    let dir = dir.ok_or(CliError::Usage)?;
+    Ok(CliCommand::RunnersSetup {
+        dir,
+        runner_archive,
+        expected_sha256,
+        apply,
+        json,
+    })
 }
 
 fn parse_configure_admission_cli(
@@ -960,6 +1089,34 @@ pub fn execute_cli(
                 Ok(crate::render_runner_onboarding_text(&report))
             }
         }
+        CliCommand::RunnersSetup {
+            dir,
+            runner_archive,
+            expected_sha256,
+            apply,
+            json,
+        } => {
+            let report = crate::prepare_or_apply_user_session_setup(&crate::RunnerSetupRequest {
+                target_dir: dir,
+                runner_archive,
+                expected_sha256,
+                apply,
+            })
+            .map_err(CliError::RunnerSetup)?;
+            if json {
+                render_json(&report)
+            } else {
+                Ok(crate::render_runner_setup_text(&report))
+            }
+        }
+        CliCommand::Insights { json } => {
+            let summary = request_local_insights(transport)?;
+            if json {
+                render_json(&summary)
+            } else {
+                Ok(crate::render_local_insights_text(&summary))
+            }
+        }
         CliCommand::Mesh {
             subcommand,
             hub_url,
@@ -1076,18 +1233,38 @@ pub fn execute_cli(
                 ))
             }
         }
-        CliCommand::WorkflowAudit { path, json } => {
+        CliCommand::WorkflowAudit {
+            path,
+            fix_hint,
+            json,
+        } => {
             let target = path.unwrap_or_else(|| std::path::PathBuf::from(".github/workflows"));
             let report = crate::audit_workflow_path(&target).map_err(CliError::WorkflowAudit)?;
             let rendered = if json {
                 render_json(&report)?
             } else {
-                crate::render_workflow_audit_text(&report)
+                crate::render_workflow_audit_text_with_hints(&report, fix_hint)
             };
             if report.passed {
                 Ok(rendered)
             } else {
                 Err(CliError::WorkflowAuditFailed(rendered))
+            }
+        }
+        CliCommand::WorkflowInit {
+            preset,
+            output_dir,
+            force,
+            json,
+        } => {
+            let target =
+                output_dir.unwrap_or_else(|| std::path::PathBuf::from(".github/workflows"));
+            let report = crate::init_workflow_templates(&target, preset, force)
+                .map_err(CliError::WorkflowInit)?;
+            if json {
+                render_json(&report)
+            } else {
+                Ok(crate::render_workflow_init_text(&report))
             }
         }
     }
@@ -1802,6 +1979,16 @@ fn execute_mesh_cli(
                 .or_else(|_| resolve_mesh_cli_manager_token(credential_key))?;
             client.fetch_metrics(&lease).map_err(CliError::Mesh)
         }
+        MeshCliSubcommand::Insights => {
+            let lease = resolve_mesh_cli_viewer_token(credential_key)
+                .or_else(|_| resolve_mesh_cli_manager_token(credential_key))?;
+            let resp = client.get_fleet_insights(&lease).map_err(CliError::Mesh)?;
+            if json {
+                render_json(&resp)
+            } else {
+                Ok(render_fleet_insights_text(&resp))
+            }
+        }
         MeshCliSubcommand::InitIdentity { .. }
         | MeshCliSubcommand::Register { .. }
         | MeshCliSubcommand::ViewerSetup { .. }
@@ -1830,13 +2017,15 @@ pub enum CliError {
     Onboarding(crate::MeshOnboardingError),
     WorkflowAudit(String),
     WorkflowAuditFailed(String),
+    WorkflowInit(String),
+    RunnerSetup(String),
 }
 
 impl fmt::Display for CliError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Usage => formatter.write_str(
-                "usage: status [--json] | doctor [--json] | mode <mode> | zen <on|off> | probe <list|enable|disable> | runner status | runners <list|discover|inspect|enroll|enable|disable|reconcile|forget|status|onboarding> | budget <status|set|reset> [--json] | workflow audit [path] [--json] | update check [--channel-url <url>] [--json] | mesh <init-identity|register|viewer-setup|manager-setup|enable|disable|remote-control <enable|disable>|coordination <enable|disable|status|dry-run|evaluate|set-policy>|demand-signal|metrics|delete-credential|health|version|nodes|node|history|command|commands> [--hub-url <url>] [--credential-key <key>] [--json] | version",
+                "usage: status [--json] | doctor [--json] | insights [--json] | mode <mode> | zen <on|off> | probe <list|enable|disable> | runner status | runners <list|discover|inspect|enroll|enable|disable|reconcile|forget|status|onboarding|setup> | budget <status|set|reset> [--json] | workflow <audit [path] [--fix-hint] | init [--preset oss-dual-track|demand-bridge|all] [--output-dir <dir>] [--force]> [--json] | update check [--channel-url <url>] [--json] | mesh <init-identity|register|viewer-setup|manager-setup|enable|disable|remote-control <enable|disable>|coordination <enable|disable|status|dry-run|evaluate|set-policy>|demand-signal|metrics|insights|delete-credential|health|version|nodes|node|history|command|commands> [--hub-url <url>] [--credential-key <key>] [--json] | version",
             ),
             Self::InvalidMode(error) => write!(formatter, "invalid mode: {error}"),
             Self::InvalidProbeId(error) => write!(formatter, "invalid probe ID: {error}"),
@@ -1851,6 +2040,8 @@ impl fmt::Display for CliError {
             Self::Onboarding(error) => write!(formatter, "Mesh onboarding failed: {error}"),
             Self::WorkflowAudit(error) => write!(formatter, "workflow audit failed: {error}"),
             Self::WorkflowAuditFailed(report) => write!(formatter, "{report}"),
+            Self::WorkflowInit(error) => write!(formatter, "workflow init failed: {error}"),
+            Self::RunnerSetup(error) => write!(formatter, "runner setup failed: {error}"),
         }
     }
 }
@@ -1869,7 +2060,9 @@ impl std::error::Error for CliError {
             | Self::ResponseCorrelation { .. }
             | Self::UnexpectedResponse(_)
             | Self::WorkflowAudit(_)
-            | Self::WorkflowAuditFailed(_) => None,
+            | Self::WorkflowAuditFailed(_)
+            | Self::WorkflowInit(_)
+            | Self::RunnerSetup(_) => None,
         }
     }
 }
@@ -1890,7 +2083,8 @@ fn request_snapshot(
         | AgentResponse::OwnerAuthorization(_)
         | AgentResponse::AutoPolicySimulation(_)
         | AgentResponse::NodeSnapshot(_)
-        | AgentResponse::RunnerOnboarding(_) => Err(CliError::UnexpectedResponse(
+        | AgentResponse::RunnerOnboarding(_)
+        | AgentResponse::LocalInsights(_) => Err(CliError::UnexpectedResponse(
             "a doctor/runners/owner-auth response for a snapshot command",
         )),
     }
@@ -1912,7 +2106,8 @@ fn request_runners(
         | AgentResponse::OwnerAuthorization(_)
         | AgentResponse::AutoPolicySimulation(_)
         | AgentResponse::NodeSnapshot(_)
-        | AgentResponse::RunnerOnboarding(_) => Err(CliError::UnexpectedResponse(
+        | AgentResponse::RunnerOnboarding(_)
+        | AgentResponse::LocalInsights(_) => Err(CliError::UnexpectedResponse(
             "a non-runners response for a runners command",
         )),
     }
@@ -1933,10 +2128,80 @@ fn request_runner_onboarding(
         | AgentResponse::InventoryStatuses(_)
         | AgentResponse::OwnerAuthorization(_)
         | AgentResponse::AutoPolicySimulation(_)
-        | AgentResponse::NodeSnapshot(_) => Err(CliError::UnexpectedResponse(
+        | AgentResponse::NodeSnapshot(_)
+        | AgentResponse::LocalInsights(_) => Err(CliError::UnexpectedResponse(
             "a non-onboarding response for a runners onboarding command",
         )),
     }
+}
+
+fn request_local_insights(
+    transport: &impl AgentTransport,
+) -> Result<crate::LocalInsightsSummary, CliError> {
+    match send(transport, AgentCommand::GetLocalInsights)? {
+        AgentResponse::LocalInsights(summary) => Ok(summary),
+        AgentResponse::Rejected { reason_code } => Err(CliError::AgentRejected(reason_code)),
+        AgentResponse::Snapshot(_)
+        | AgentResponse::Accepted { .. }
+        | AgentResponse::Doctor(_)
+        | AgentResponse::Runners(_)
+        | AgentResponse::RunnerLocations(_)
+        | AgentResponse::RunnerInventory(_)
+        | AgentResponse::InventoryStatuses(_)
+        | AgentResponse::OwnerAuthorization(_)
+        | AgentResponse::AutoPolicySimulation(_)
+        | AgentResponse::NodeSnapshot(_)
+        | AgentResponse::RunnerOnboarding(_) => Err(CliError::UnexpectedResponse(
+            "a non-insights response for an insights command",
+        )),
+    }
+}
+
+fn render_fleet_insights_text(resp: &runnermesh_protocol::FleetInsightsResponse) -> String {
+    let mut lines = vec![format!(
+        "mesh insights nodes={} (online={} stale={} offline={})",
+        resp.total_registered_nodes, resp.online_nodes, resp.stale_nodes, resp.offline_nodes
+    )];
+    if !resp.nodes_by_environment.is_empty() {
+        let envs: Vec<String> = resp
+            .nodes_by_environment
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        lines.push(format!("environments {}", envs.join(", ")));
+    }
+    let fmt_win = |label: &str, w: &runnermesh_protocol::FleetInsightsWindow| {
+        let ratio = w
+            .busy_sample_ratio_percent
+            .map(|p| format!("{p}%"))
+            .unwrap_or_else(|| "n/a".to_owned());
+        format!(
+            "{label} samples={} reporting_nodes={} busy_samples={} ({ratio}) avg_busy={:.2} avg_admitted_idle={:.2}",
+            w.snapshot_samples,
+            w.unique_reporting_nodes,
+            w.busy_runner_samples,
+            f64::from(w.avg_busy_x100) / 100.0,
+            f64::from(w.avg_admitted_idle_x100) / 100.0
+        )
+    };
+    let fmt_coord = |label: &str, c: &runnermesh_protocol::FleetCoordinationInsights| {
+        let deficit = c
+            .warm_deficit_ratio_percent
+            .map(|p| format!("{p}%"))
+            .unwrap_or_else(|| "n/a".to_owned());
+        format!(
+            "{label} evals={} warm_deficit={} ({deficit}) emitted={} rate_limited={}",
+            c.evaluations_total,
+            c.warm_deficit_evaluations,
+            c.commands_emitted_total,
+            c.rate_limited_evaluations
+        )
+    };
+    lines.push(fmt_win("window_24h", &resp.window_24h));
+    lines.push(fmt_win("window_7d", &resp.window_7d));
+    lines.push(fmt_coord("coordination_24h", &resp.coordination_24h));
+    lines.push(fmt_coord("coordination_7d", &resp.coordination_7d));
+    lines.join("\n")
 }
 
 fn request_doctor(transport: &impl AgentTransport) -> Result<DoctorReport, CliError> {
@@ -1953,7 +2218,8 @@ fn request_doctor(transport: &impl AgentTransport) -> Result<DoctorReport, CliEr
         | AgentResponse::OwnerAuthorization(_)
         | AgentResponse::AutoPolicySimulation(_)
         | AgentResponse::NodeSnapshot(_)
-        | AgentResponse::RunnerOnboarding(_) => Err(CliError::UnexpectedResponse(
+        | AgentResponse::RunnerOnboarding(_)
+        | AgentResponse::LocalInsights(_) => Err(CliError::UnexpectedResponse(
             "a snapshot/runners/owner-auth response for a doctor command",
         )),
     }

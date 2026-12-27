@@ -1,45 +1,52 @@
 {
   "schema_version": 1,
   "channel": "stable",
-  "version": "1.0.0",
-  "commit": "9a984353b3addaf9b56429cd198492ab808f2997",
-  "published_at": "2026-12-26T15:55:00Z",
-  "release_notes_url": "https://github.com/jerry-devlab/runnermesh/releases/tag/v1.0.0",
+  "version": "1.2.1",
+  "commit": "2c5b791b48edf892c236aef515b610b5b45500f4",
+  "published_at": "2026-12-27T00:43:00Z",
+  "release_notes_url": "https://github.com/jerry-devlab/runnermesh/releases/tag/v1.2.1",
   "artifacts": [
     {
       "target": "x86_64-pc-windows-msvc",
       "kind": "windows-desktop",
-      "archive": "runnermesh-desktop-1.0.0-windows-x64-dist.zip",
-      "sha256": "ee397290421e3026b45fccdbd7b3d7fc0450397234322cd548c651e2d37ac451",
-      "provenance_sha256": "cf67e4b2f5cb5c0a074b778d8bb4086067c77a4b7637e549e55eeff2e5779dec"
+      "archive": "runnermesh-desktop-1.2.1-windows-x64-dist.zip",
+      "sha256": "bd7625a154ad00b9c65cf665079827437d9cd1ae98844ec0dfe4c9817b0556fd",
+      "provenance_sha256": "18a28df34777c49d03ce320bfe4d7ec2bb5557f9e8d6f961730faffae8a4b1f0"
     },
     {
       "target": "x86_64-unknown-linux-gnu",
       "kind": "linux-hub",
-      "archive": "runnermesh-hub-1.0.0-linux-x64.tar.gz",
-      "sha256": "70b5b00f5c1f29fb3450420e334ef74cfd1918648afbd579aed472b54390b096",
-      "provenance_sha256": "f2b2157e94f85c07d8eeb8c4551045e0eedbe24a6859bb892b3b2bdb8ec2b34b"
+      "archive": "runnermesh-hub-1.2.1-linux-x64.tar.gz",
+      "sha256": "c0eec029e682c63d83c5ff8eed06417db28638030c6de48391883f00cdaf07e7",
+      "provenance_sha256": "8665526e5781f041cdad4ef87ed169340e908aa7ed1d09563393839f67844d10"
     },
     {
       "target": "x86_64-unknown-linux-gnu",
       "kind": "linux-node",
-      "archive": "runnermesh-node-1.0.0-linux-x64.tar.gz",
-      "sha256": "ab3893f751ba7d86cd06706daa6208b59ef46dca754a7a7c2219f7e81dd4d373",
-      "provenance_sha256": "358da19cee8db356c6e02bd0effc826e2edb7eb88bc50419561aa6889e4ecd77"
+      "archive": "runnermesh-node-1.2.1-linux-x64.tar.gz",
+      "sha256": "327b4eceec2ccd639cc22303c12824e073362dc95766b7fd2ca726a8bb0b1369",
+      "provenance_sha256": "460682b0b506381d175e34d3bd053543dd8e9de37bc50cb57dc1646abe27babf"
     },
     {
       "target": "aarch64-unknown-linux-gnu",
       "kind": "linux-hub",
-      "archive": "runnermesh-hub-1.0.0-linux-arm64.tar.gz",
-      "sha256": "a73ff5efb975ccd49598e28a55d0484a48647328affae87dc2b2c9161b312ee7",
-      "provenance_sha256": "a2f71df2628d130fcb87faf3dd3d2ca318d11fff5eaee47d8f8a91ce61ecbd02"
+      "archive": "runnermesh-hub-1.2.1-linux-arm64.tar.gz",
+      "sha256": "dc1531bad7d884d6eb50fe08a1d49a679756d5d97abcf4b12183ec7437d52f97",
+      "provenance_sha256": "bdfd6bd17e64b55b6f1005d81f4d910e934d77abf6a7dc8bff75e901890e5100"
     },
     {
       "target": "aarch64-unknown-linux-gnu",
       "kind": "linux-node",
-      "archive": "runnermesh-node-1.0.0-linux-arm64.tar.gz",
-      "sha256": "9f7015478e04c4937281a938882075fe3291bcf4f5a18738f4b02f22fb737a78",
-      "provenance_sha256": "0734e943ec1813d3476e3bf0237b168ae3e06dc4d21004c9a97610a38a1c1b21"
+      "archive": "runnermesh-node-1.2.1-linux-arm64.tar.gz",
+      "sha256": "39ffebf8fac5db5e3d86d911b52de5383186173926b117d2566f52908f6ea8b4",
+      "provenance_sha256": "0fb0e5045ac8a89c033c9e3000970783b8134ea0e0321cec3c000a2b49146ccf"
+    },
+    {
+      "target": "aarch64-apple-darwin",
+      "kind": "macos-node",
+      "archive": "runnermesh-node-1.2.1-macos-arm64.tar.gz",
+      "sha256": "bb5a4db0529cfff62bc534960eac6026012bdc9bc9b03e6c34b913e66add1ca0",
+      "provenance_sha256": "a99a6fe0adf9a0df2557044b81d8e1494cd864000c3e85b5191dbd72c6ef62fb"
     }
   ]
 }

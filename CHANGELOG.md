@@ -4,9 +4,16 @@ All notable milestones of RunnerMesh are documented here. Qualification states e
 
 ---
 
-## `v1.2.1` — Full 6-Platform Release (`macos-workstation` Protocol Allowlist & Hub Metrics Fix)
+## `v1.3.0` — `workflow init`, Standard-User Runner Setup Scaffold & Local/Fleet Insights (`SOURCE_CI_PASS`)
 
-- **macOS Apple Silicon Mesh Protocol & Hub `/metrics` Completion**: Added `"macos-workstation"` to `MeshHostSummary::validate()` in `crates/protocol` and `sanitize_environment_label()` in `hub/src/db.rs`, completing full `macOS ARM64 Node` CI verification and enabling 6-platform verified hosted release assets (Windows x64 Desktop, Linux x64/ARM64 Hub, Linux x64/ARM64 Node, macOS ARM64 Node).
+- **Offline Workflow Scaffolding & Concrete Audit Patch Hints (`src/workflow_audit.rs`, `runnermesh workflow init`, `runnermesh workflow audit --fix-hint`)**: Added `workflow init [--preset oss-dual-track|demand-bridge|all] [--output-dir <dir>] [--force] [--json]` generating zero-finding OSS dual-track CI and zero-PAT demand-signal bridge workflows (refusing symlinks and preserving existing files by default), plus concrete YAML `fix_hint` patch snippets for `RM-WF-001..005`.
+- **Standard-User Runner Directory Preflight & Reversible Setup Scaffold (`src/runner_setup.rs`, `runnermesh runners setup`, Desktop Runners UI)**: Added zero-UAC, zero-service-mutation, zero-PAT preflight & directory scaffolder (dry-run by default; `--apply` creates isolated `_work/`, reversible `SETUP-INSTRUCTIONS.txt`, and non-elevated user-session launcher script; optional `--runner-archive` requires exact 64-hex `--expected-sha256` with zip-slip/symlink refusal; refuses existing `.runner`/`.credentials`, symlinks, and OS system directories).
+- **Local & Fleet Capacity Insights (`src/insights.rs`, `runnermesh insights`, Hub `GET /api/v1/insights`, `runnermesh mesh insights`, Desktop Overview & Mesh UI)**: Added privacy-safe local daily CI budget/protection insights (`AgentCommand::GetLocalInsights`) and authenticated redacted Hub 24h/7d capacity & coordination rollups (`viewer-read` / `manager-control` Bearer auth, zero hostnames/node IDs/paths/secrets, zero schema migration).
+- **Published `v1.2.1` 6-Platform Catalog & Package Manager Sync**: Stamped exact verified `v1.2.1` SHA-256s into `packaging/channel/stable.json` (all 6 platforms including `aarch64-apple-darwin`), `packaging/winget/`, `packaging/scoop/runnermesh.json`, and updated `README.md` / `README.zh-CN.md` AI Agent install prompts (adding macOS Apple Silicon).
+
+## `v1.2.1` — Full 6-Platform Official Release (`macos-workstation` Protocol Allowlist, `vm_stat` Cache & GitHub Release)
+
+- **macOS Apple Silicon Mesh Protocol, Hub `/metrics` & Tick Latency Completion**: Added `"macos-workstation"` to `MeshHostSummary::validate()` in `crates/protocol` and `sanitize_environment_label()` in `hub/src/db.rs`, added 2-second caching to macOS `/usr/bin/vm_stat` sampling in `src/host_metrics.rs`, and published official 6-platform GitHub Release `v1.2.1` (`2c5b791b`, 16 verified assets including `runnermesh-node-1.2.1-macos-arm64.tar.gz`).
 
 ## `v1.2.0` — User-Session Runner Onboarding, macOS Apple Silicon Node & Package Manager Manifests (`SOURCE_CI_PASS`)
 

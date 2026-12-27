@@ -4505,6 +4505,12 @@ where
                     ),
                 ))
             }
+            AgentCommand::GetLocalInsights => {
+                let snapshot = self.snapshot();
+                Ok(AgentResponse::LocalInsights(crate::build_local_insights(
+                    &snapshot,
+                )))
+            }
             AgentCommand::AuthorizeOwnerMutation { request } => {
                 self.handle_authorize_owner_mutation(request)
             }

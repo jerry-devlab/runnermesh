@@ -12,7 +12,7 @@
 //! - Non-loopback endpoints MUST use `https://`; insecure HTTP is permitted ONLY on
 //!   explicitly opted-in loopback test harnesses (`127.0.0.1`, `localhost`, `[::1]`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -1012,6 +1012,66 @@ pub struct MeshNodeHistoryResponse {
     #[serde(default)]
     pub history_sample_interval_secs: Option<u64>,
     pub points: Vec<MeshHistoryPoint>,
+}
+
+/// Strictly redacted fleet snapshot-history metrics for a rolling window (24h or 7d, v1.3).
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct FleetInsightsWindow {
+    #[serde(default)]
+    pub snapshot_samples: u64,
+    #[serde(default)]
+    pub unique_reporting_nodes: usize,
+    #[serde(default)]
+    pub busy_runner_samples: u64,
+    #[serde(default)]
+    pub admitted_idle_runner_samples: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub busy_sample_ratio_percent: Option<u8>,
+    #[serde(default)]
+    pub avg_admitted_idle_x100: u32,
+    #[serde(default)]
+    pub avg_busy_x100: u32,
+}
+
+/// Strictly redacted fleet coordination decision metrics for a rolling window (24h or 7d, v1.3).
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct FleetCoordinationInsights {
+    #[serde(default)]
+    pub evaluations_total: u64,
+    #[serde(default)]
+    pub warm_deficit_evaluations: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warm_deficit_ratio_percent: Option<u8>,
+    #[serde(default)]
+    pub commands_emitted_total: u64,
+    #[serde(default)]
+    pub rate_limited_evaluations: u64,
+}
+
+/// Authenticated read-only response for `GET /api/v1/insights` (`viewer-read` / `manager-control`).
+/// Deliberately contains ZERO hostnames, node IDs, aliases, paths, repo scopes, or secrets.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct FleetInsightsResponse {
+    pub schema_version: u32,
+    pub server_time_unix_ms: u64,
+    #[serde(default)]
+    pub total_registered_nodes: usize,
+    #[serde(default)]
+    pub online_nodes: usize,
+    #[serde(default)]
+    pub stale_nodes: usize,
+    #[serde(default)]
+    pub offline_nodes: usize,
+    #[serde(default)]
+    pub nodes_by_environment: BTreeMap<String, usize>,
+    #[serde(default)]
+    pub window_24h: FleetInsightsWindow,
+    #[serde(default)]
+    pub window_7d: FleetInsightsWindow,
+    #[serde(default)]
+    pub coordination_24h: FleetCoordinationInsights,
+    #[serde(default)]
+    pub coordination_7d: FleetCoordinationInsights,
 }
 
 /// Lifecycle state of one typed v0.4-B remote management command.

@@ -4,7 +4,7 @@
 
 English · [简体中文](README.zh-CN.md)
 
-[Releases (`v1.0.0`)](https://github.com/jerry-devlab/runnermesh/releases/tag/v1.0.0) · [Quick start](#quick-start) · [v1.0 Operator Guide](docs/v1.0-operator-guide.md) · [v1.0 Contracts](docs/v1.0-contracts.md) · [v1.0 Benchmarks](docs/v1.0-benchmarks.md) · [Changelog](CHANGELOG.md) · [Roadmap](docs/roadmap.md) · [Execution ledger](goals/RM-V0_1-EXECUTION-STATUS.md) · [MIT License](LICENSE)
+[Releases (`v1.2.1`)](https://github.com/jerry-devlab/runnermesh/releases/tag/v1.2.1) · [Quick start](#quick-start) · [v1.0 Operator Guide](docs/v1.0-operator-guide.md) · [v1.0 Contracts](docs/v1.0-contracts.md) · [v1.0 Benchmarks](docs/v1.0-benchmarks.md) · [Changelog](CHANGELOG.md) · [Roadmap](docs/roadmap.md) · [Execution ledger](goals/RM-V0_1-EXECUTION-STATUS.md) · [MIT License](LICENSE)
 
 RunnerMesh manages when official GitHub Actions self-hosted runners on a Windows workstation can accept work. The local Windows Agent owns policy and admission decisions; the Desktop app, Tray, and CLI observe `AgentSnapshot` and send typed commands over a local Named Pipe. GitHub Actions continues to schedule jobs and store logs and artifacts.
 
@@ -29,7 +29,8 @@ RunnerMesh has consolidated its Local Runner Manager (LRM) product line onto `ma
 | Demand Elasticity, Quiet Hours, Hub `/metrics`, Guided Updates & ARM64 (v0.7 — `0.7.0-rc.1` on `main`) | **Implemented & CI/isolated-tested (`SOURCE_CI_PASS`)** | Opt-in bounded demand-aware warm-target elasticity (`min_warm`..`max_warm`, cooldown hysteresis, redacted `POST /api/v1/coordination/demand-signal`, SQLite `v3 -> v4`), Quiet Hours / Off-Peak schedule weights (local & Hub + Desktop editor/dry-run), authenticated redacted Prometheus `GET /api/v1/metrics`, opt-in read-only release-channel update checker & guided transactional upgrade (`runnermesh update check` + Desktop Settings card; never silent auto-update), and Linux `aarch64` (ARM64) cross-built Hub + Node bundles. Real ARM64 & multi-device demand elasticity remain `LIVE_UNPROVEN`. [v0.7 Goal](goals/RM-V07-DEMAND-ELASTICITY-AND-OPS-001.md) |
 | `v1.0` General Availability (`v1.0.0` stable on `main`) | **Published GA (Windows Workstation + Managed Linux Hub live-verified; Linux Node/WSL2 `SOURCE_CI_PASS`)** | Frozen v1 LTS contracts ([`docs/v1.0-contracts.md`](docs/v1.0-contracts.md)) + golden `0.2.0-rc.7 → 1.0` config and SQLite `v1 → v4` migration & online-backup matrices, actionable Windows/Linux/Hub `doctor` remediation hints, bilingual operator/troubleshooting manual ([`docs/v1.0-operator-guide.md`](docs/v1.0-operator-guide.md)) & [`CHANGELOG.md`](CHANGELOG.md), reproducible idle/IPC/enforcement benchmarks ([`docs/v1.0-benchmarks.md`](docs/v1.0-benchmarks.md)), independent end-to-end security/privacy audit (`PASS`), Owner-authorized live Windows workstation + managed Linux x64 Hub upgrade/HTTPS/`/metrics` verification (`PASS`), and full 5-target `v1.0.0` stable hosted bundles (Windows x64 Desktop, Linux x64/ARM64 Hub, Linux x64/ARM64 Node). Live Cloud Linux Node (`linux-server`) and WSL2 (`linux-wsl2`) field deployments remain `LIVE_UNPROVEN` (deferred). [v1.0 Goal](goals/RM-V10-GA-READINESS-AND-CONTRACT-FREEZE-001.md) |
 | `v1.1` Supply Budget, `workflow audit`, OSS Templates & Monitoring (`1.1.0` on `main`) | **Implemented & CI-verified (`SOURCE_CI_PASS`)** | Opt-in local daily CI minutes budget & continuous-busy thermal cooldown (`runnermesh budget` + Desktop Auto Policy UI), offline GitHub Actions static security & PR-flood scanner (`runnermesh workflow audit`), official [`templates/workflows/`](templates/workflows/) (OSS dual-track CI & zero-PAT demand-signal bridge), [`monitoring/`](monitoring/) Grafana/Prometheus pack, and [`packaging/channel/stable.json`](packaging/channel/stable.json). |
-| `v1.2` User-Session Onboarding, macOS Apple Silicon Node & WinGet/Scoop (`1.2.0` on `main`) | **Implemented & CI-verified (`SOURCE_CI_PASS`)** | Read-only User-Session Runner Guided Onboarding (`runnermesh runners onboarding` + Desktop Runners guide), macOS Apple Silicon (`aarch64-apple-darwin`) headless Node (`macos-workstation`, `getpeereid` UDS, read-only `vm_stat`/`pmset`/`ps`, POSIX `nice`, [`packaging/macos-node/`](packaging/macos-node/), native `macos-latest` CI 6-artifact matrix), and [`packaging/winget/`](packaging/winget/) + [`packaging/scoop/runnermesh.json`](packaging/scoop/runnermesh.json) package manager manifests (honest unsigned SmartScreen notice). macOS live field activation remains `LIVE_UNPROVEN`. |
+| `v1.2` User-Session Onboarding, macOS Apple Silicon Node & WinGet/Scoop (`v1.2.1` published 6-platform Release) | **Published 6-Platform Release (`v1.2.1` on GitHub Releases)** | Read-only User-Session Runner Guided Onboarding (`runnermesh runners onboarding` + Desktop Runners guide), verified **macOS Apple Silicon (`aarch64-apple-darwin`)** headless Node (`macos-workstation`, `LOCAL_PEERCRED` UDS, read-only `vm_stat` w/ 2s cache / `pmset` / `ps`, POSIX `nice`, [`packaging/macos-node/`](packaging/macos-node/), native `macos-latest` CI 6-artifact matrix), and [`packaging/winget/`](packaging/winget/) + [`packaging/scoop/runnermesh.json`](packaging/scoop/runnermesh.json) stamped to verified `v1.2.1` SHA-256 (honest unsigned SmartScreen notice). macOS live field activation remains `LIVE_UNPROVEN`. |
+| `v1.3` `workflow init`, Standard-User Runner Setup & Local/Fleet Insights (`1.3.0` on `main`) | **Implemented & CI-verified (`SOURCE_CI_PASS`)** | Offline `runnermesh workflow init` (dual-track OSS CI & zero-PAT demand-bridge scaffolding passing `workflow audit` cleanly) + `workflow audit --fix-hint` YAML patch snippets, standard-user zero-UAC `runnermesh runners setup` & Desktop reversible directory scaffold (dry-run default, optional SHA-256-verified `.zip` extraction, refuses existing `.runner`/symlinks/system dirs), local `runnermesh insights` + Desktop Overview card, and authenticated redacted Hub `GET /api/v1/insights` (24h/7d capacity & coordination rollups) + `runnermesh mesh insights` + Desktop Mesh Insights card. |
 
 ## Quick start
 
@@ -42,22 +43,22 @@ Copy and paste the prompt below into your local coding agent (`Antigravity`, `Cl
 #### Windows 10/11 x64 Workstation (Agent + Desktop + CLI)
 
 ```text
-Please install or upgrade RunnerMesh v1.0.0 on this Windows x64 workstation in my standard user account (do NOT request administrator/UAC elevation):
+Please install or upgrade RunnerMesh v1.2.1 on this Windows x64 workstation in my standard user account (do NOT request administrator/UAC elevation):
 
 1. Preflight (read-only):
    - Check whether any `Runner.Worker` process is currently running. If an active Runner job is running, STOP and tell me instead of killing any Worker.
    - Do NOT modify any existing official GitHub Actions Runner registration, service, or work directory.
 2. Download & cryptographically verify from the official GitHub Release:
-   - Source: https://github.com/jerry-devlab/runnermesh/releases/tag/v1.0.0
-   - Download `runnermesh-desktop-1.0.0-windows-x64-dist.zip`, `SHA256SUMS`, and `runnermesh-1.0.0-windows-x64.provenance.json` into a temporary folder.
-   - Verify the exact SHA-256 of `runnermesh-desktop-1.0.0-windows-x64-dist.zip` against `SHA256SUMS` and confirm `provenance.version == "1.0.0"` and `provenance.channel == "stable"`. Abort immediately on any mismatch.
+   - Source: https://github.com/jerry-devlab/runnermesh/releases/tag/v1.2.1
+   - Download `runnermesh-desktop-1.2.1-windows-x64-dist.zip`, `SHA256SUMS`, and `runnermesh-1.2.1-windows-x64.provenance.json` into a temporary folder.
+   - Verify the exact SHA-256 of `runnermesh-desktop-1.2.1-windows-x64-dist.zip` against `SHA256SUMS` and confirm `provenance.version == "1.2.1"` and `provenance.channel == "stable"`. Abort immediately on any mismatch.
 3. Install / upgrade cleanly:
-   - Extract `runnermesh-desktop-1.0.0-windows-x64-dist.zip` into a temporary directory.
+   - Extract `runnermesh-desktop-1.2.1-windows-x64-dist.zip` into a temporary directory.
    - If an older RunnerMesh Desktop/Agent is running, close Desktop gracefully and stop Agent via `runnermesh-package.exe stop-after-drain "%LOCALAPPDATA%\RunnerMesh"` (or `--allow-observe-only-external-services` only if no `Runner.Worker` is active). Never force-kill `Runner.Listener` or `Runner.Worker`.
-   - Run `Install.cmd` as a standard user (it re-verifies internal `SHA256SUMS`, checks WebView2 Runtime, activates `%LOCALAPPDATA%\RunnerMesh\versions\1.0.0`, preserves older rollback slots, and enables single-tray mode).
+   - Run `Install.cmd` as a standard user (it re-verifies internal `SHA256SUMS`, checks WebView2 Runtime, activates `%LOCALAPPDATA%\RunnerMesh\versions\1.2.1`, preserves older rollback slots, and enables single-tray mode).
 4. Start & verify:
    - Start `%LOCALAPPDATA%\RunnerMesh\bin\runnermesh-agent.exe` and `%LOCALAPPDATA%\RunnerMesh\bin\runnermesh-desktop.exe --start-in-tray`.
-   - Run `"%LOCALAPPDATA%\RunnerMesh\versions\1.0.0\runnermesh.exe" version`, `status`, and `doctor` and report the summary.
+   - Run `"%LOCALAPPDATA%\RunnerMesh\versions\1.2.1\runnermesh.exe" version`, `status`, and `doctor` and report the summary.
 5. Security boundary:
    - NEVER ask me to paste a raw GitHub PAT or Mesh Hub token into chat, CLI arguments, or config files. If I later want to connect a Mesh Hub or managed admission, guide me to use the native OS credential prompt or `--bootstrap-stdin` / `--token-stdin`.
 ```
@@ -66,10 +67,10 @@ Please install or upgrade RunnerMesh v1.0.0 on this Windows x64 workstation in m
 <summary><strong>Linux x64 / ARM64 Headless Hub prompt</strong> (click to expand)</summary>
 
 ```text
-Please install or upgrade RunnerMesh Headless Hub v1.0.0 on this Linux host (detect `uname -m` for `linux-x64` or `linux-arm64`):
+Please install or upgrade RunnerMesh Headless Hub v1.2.1 on this Linux host (detect `uname -m` for `linux-x64` or `linux-arm64`):
 
-1. Download `runnermesh-hub-1.0.0-<arch>.tar.gz`, `SHA256SUMS`, and `runnermesh-hub-1.0.0-<arch>.provenance.json` from https://github.com/jerry-devlab/runnermesh/releases/tag/v1.0.0.
-2. Verify `sha256sum` against `SHA256SUMS` and confirm `version == "1.0.0"` and `channel == "stable"`. Abort on mismatch.
+1. Download `runnermesh-hub-1.2.1-<arch>.tar.gz`, `SHA256SUMS`, and `runnermesh-hub-1.2.1-<arch>.provenance.json` from https://github.com/jerry-devlab/runnermesh/releases/tag/v1.2.1.
+2. Verify `sha256sum` against `SHA256SUMS` and confirm `version == "1.2.1"` and `channel == "stable"`. Abort on mismatch.
 3. If upgrading an existing Hub, run `runnermesh-hub backup --config <config> --output <backup.db> --json` and keep a copy of the previous binary first.
 4. Keep `runnermesh-hub` bound strictly to loopback (`127.0.0.1`) behind an externally managed HTTPS reverse proxy; follow `packaging/linux-hub/README-HUB.md` for systemd setup.
 5. Run `runnermesh-hub doctor --config <config> --json`, confirm `GET /api/v1/health` returns `200`, and confirm unauthenticated `GET /api/v1/metrics` returns `401`.
@@ -82,10 +83,10 @@ Please install or upgrade RunnerMesh Headless Hub v1.0.0 on this Linux host (det
 <summary><strong>Linux x64 / ARM64 Headless Node or WSL2 prompt</strong> (click to expand)</summary>
 
 ```text
-Please install RunnerMesh Headless Linux Node v1.0.0 on this Linux host or WSL2 instance (detect `uname -m` for `linux-x64` or `linux-arm64`):
+Please install RunnerMesh Headless Linux Node v1.2.1 on this Linux host or WSL2 instance (detect `uname -m` for `linux-x64` or `linux-arm64`):
 
-1. Download `runnermesh-node-1.0.0-<arch>.tar.gz`, `SHA256SUMS`, and `runnermesh-node-1.0.0-<arch>.provenance.json` from https://github.com/jerry-devlab/runnermesh/releases/tag/v1.0.0.
-2. Verify `sha256sum` against `SHA256SUMS` and confirm `version == "1.0.0"` and `channel == "stable"`. Abort on mismatch.
+1. Download `runnermesh-node-1.2.1-<arch>.tar.gz`, `SHA256SUMS`, and `runnermesh-node-1.2.1-<arch>.provenance.json` from https://github.com/jerry-devlab/runnermesh/releases/tag/v1.2.1.
+2. Verify `sha256sum` against `SHA256SUMS` and confirm `version == "1.2.1"` and `channel == "stable"`. Abort on mismatch.
 3. Follow `packaging/linux-node/README-LINUX-NODE.md`: use a non-root user, keep credential vault permissions `0700`/`0600` (or systemd `LoadCredential`), delegate `Delegate=cpu memory`, and NEVER set `MemoryMax` or kill active `Runner.Worker` processes.
 4. For WSL2 opt-in host bridge, point `wsl_host_bridge.hint_file_path` to `/mnt/c/Users/<user>/AppData/Local/RunnerMesh/state/agent/host-activity-hint.json`.
 5. Run `runnermesh doctor` and `runnermesh status --json`. Never ask for raw PATs or Hub tokens in chat or CLI arguments (use `--bootstrap-stdin`).
@@ -93,21 +94,35 @@ Please install RunnerMesh Headless Linux Node v1.0.0 on this Linux host or WSL2 
 
 </details>
 
-### Option 2: Manual verified install (`v1.0.0`)
+<details>
+<summary><strong>macOS Apple Silicon (ARM64) Headless Node prompt</strong> (click to expand)</summary>
 
-1. Download `runnermesh-desktop-1.0.0-windows-x64-dist.zip` and `SHA256SUMS` from the [v1.0.0 Release page](https://github.com/jerry-devlab/runnermesh/releases/tag/v1.0.0).
+```text
+Please install RunnerMesh Headless macOS Node v1.2.1 on this Apple Silicon (`arm64`) Mac in my normal user account (do NOT use `sudo`):
+
+1. Verify `uname -m == arm64`. Download `runnermesh-node-1.2.1-macos-arm64.tar.gz`, `SHA256SUMS`, and `runnermesh-node-1.2.1-macos-arm64.provenance.json` from https://github.com/jerry-devlab/runnermesh/releases/tag/v1.2.1.
+2. Verify `shasum -a 256` against `SHA256SUMS` and confirm `provenance.version == "1.2.1"` and `provenance.channel == "stable"`. Abort immediately on mismatch.
+3. Follow `packaging/macos-node/README-MACOS-NODE.md`: extract into a user-owned directory, keep credential vault permissions `0700`/`0600`, optionally configure LaunchAgent (`com.runnermesh.agent.plist`), and never kill active `Runner.Worker` processes.
+4. Start `runnermesh-agent --node-profile macos-workstation`, run `runnermesh doctor` and `runnermesh status --json`, and report the summary. Never ask for raw PATs or Hub tokens in chat or CLI arguments.
+```
+
+</details>
+
+### Option 2: Manual verified install (`v1.2.1`)
+
+1. Download `runnermesh-desktop-1.2.1-windows-x64-dist.zip` and `SHA256SUMS` from the [v1.2.1 Release page](https://github.com/jerry-devlab/runnermesh/releases/tag/v1.2.1).
 2. In PowerShell, verify the distribution archive SHA-256, extract, and run `Install.cmd` as a standard user:
 
 ```powershell
-$dist = 'runnermesh-desktop-1.0.0-windows-x64-dist.zip'
+$dist = 'runnermesh-desktop-1.2.1-windows-x64-dist.zip'
 $line = (Get-Content -LiteralPath '.\SHA256SUMS' -ErrorAction Stop) | Where-Object { $_ -match ('^[0-9a-f]{64}\s+\*?' + [regex]::Escape($dist) + '$') }
 if ($line.Count -ne 1) { throw "Missing or ambiguous checksum for $dist" }
 $expected = ($line -split '\s+', 2)[0]
 $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $dist -ErrorAction Stop).Hash
 if ($actual -ine $expected) { throw "SHA-256 mismatch for $dist" }
 
-Expand-Archive -LiteralPath $dist -DestinationPath '.\runnermesh-1.0.0' -Force
-& '.\runnermesh-1.0.0\Install.cmd'
+Expand-Archive -LiteralPath $dist -DestinationPath '.\runnermesh-1.2.1' -Force
+& '.\runnermesh-1.2.1\Install.cmd'
 ```
 
 3. Start the installed Agent and Desktop, then verify health with the installed CLI:
@@ -117,7 +132,7 @@ $root = Join-Path $env:LOCALAPPDATA 'RunnerMesh'
 Start-Process -FilePath (Join-Path $root 'bin\runnermesh-agent.exe') -WindowStyle Hidden
 Start-Process -FilePath (Join-Path $root 'bin\runnermesh-desktop.exe') -ArgumentList '--start-in-tray'
 
-$cli = Join-Path $root 'versions\1.0.0\runnermesh.exe'
+$cli = Join-Path $root 'versions\1.2.1\runnermesh.exe'
 & $cli doctor
 & $cli status --json
 ```

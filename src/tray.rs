@@ -318,7 +318,8 @@ impl<T: AgentTransport> NativeTrayEventLoop<T> {
             | AgentResponse::InventoryStatuses(_)
             | AgentResponse::AutoPolicySimulation(_)
             | AgentResponse::NodeSnapshot(_)
-            | AgentResponse::RunnerOnboarding(_) => Ok(TrayActionResult::NoOp),
+            | AgentResponse::RunnerOnboarding(_)
+            | AgentResponse::LocalInsights(_) => Ok(TrayActionResult::NoOp),
         }
     }
 

@@ -742,6 +742,8 @@ pub enum AgentCommand {
     },
     /// Read-only clean user-session runner onboarding & preflight guidance (v1.2).
     GetRunnerOnboarding,
+    /// Read-only privacy-safe local capacity & protection insights summary (v1.3).
+    GetLocalInsights,
     AuthorizeOwnerMutation {
         request: crate::windows_scm_executor::TrustedOwnerAuthorizationRequest,
     },
@@ -785,6 +787,7 @@ pub enum AgentResponse {
     AutoPolicySimulation(crate::AutoPolicySimulationResult),
     NodeSnapshot(crate::NodeSnapshot),
     RunnerOnboarding(crate::RunnerOnboardingReport),
+    LocalInsights(crate::LocalInsightsSummary),
 }
 
 #[cfg(test)]

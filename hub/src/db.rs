@@ -13,7 +13,8 @@ use runnermesh_protocol::{
     compute_presence, history_point_from_snapshot, summarize_fleet, validate_command_id,
     validate_display_alias, validate_node_id, CommandReceiptRequest, CoordinationDecisionRecord,
     CoordinationPolicy, CoordinationStatusResponse, CreateRemoteCommandRequest, DemandSignalRecord,
-    DemandSignalRequest, DemandSignalResponse, EvaluateCoordinationResponse, MeshCommandStatus,
+    DemandSignalRequest, DemandSignalResponse, EvaluateCoordinationResponse,
+    FleetCoordinationInsights, FleetInsightsResponse, FleetInsightsWindow, MeshCommandStatus,
     MeshHistoryPoint, MeshNodeHistoryResponse, MeshNodeSnapshotUpload, MeshNodeView,
     MeshNodesListResponse, MeshRemoteCommandKind, MeshRemoteCommandRecord,
     NodeCommandsListResponse, NodeRegisterRequest, NodeRegisterResponse, PendingCommandsResponse,
@@ -2152,6 +2153,56 @@ impl HubStore {
         })
     }
 
+    /// Collects strictly redacted 24h & 7d fleet capacity insights (`viewer-read` / `manager-control`).
+    /// Never exports hostnames, node IDs, aliases, paths, repo scopes, or credentials.
+    pub fn collect_fleet_insights(
+        &self,
+        principal: &AuthenticatedPrincipal,
+        now_ms: u64,
+    ) -> Result<FleetInsightsResponse, HubStoreError> {
+        if !principal.scope.can_read_fleet() {
+            return Err(HubStoreError::Forbidden("hub-viewer-read-scope-required"));
+        }
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let (nodes, _, _, _, _, _) = load_coordination_inputs(&conn, &self.bounds, now_ms)?;
+        let fleet = summarize_fleet(&nodes);
+
+        let mut nodes_by_environment: BTreeMap<String, usize> = BTreeMap::new();
+        for node in &nodes {
+            let env_label = sanitize_environment_label(
+                node.latest_snapshot
+                    .as_ref()
+                    .and_then(|s| s.host.environment.as_deref()),
+            );
+            *nodes_by_environment
+                .entry(env_label.to_owned())
+                .or_insert(0) += 1;
+        }
+
+        const WINDOW_24H_MS: u64 = 24 * 60 * 60 * 1_000;
+        const WINDOW_7D_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
+        let cutoff_24h = now_ms.saturating_sub(WINDOW_24H_MS);
+        let cutoff_7d = now_ms.saturating_sub(WINDOW_7D_MS);
+
+        let (window_24h, window_7d) = collect_history_windows(&conn, cutoff_24h, cutoff_7d)?;
+        let coordination_24h = collect_coordination_window(&conn, cutoff_24h)?;
+        let coordination_7d = collect_coordination_window(&conn, cutoff_7d)?;
+
+        Ok(FleetInsightsResponse {
+            schema_version: MESH_PROTOCOL_SCHEMA_VERSION,
+            server_time_unix_ms: now_ms,
+            total_registered_nodes: fleet.total_nodes,
+            online_nodes: fleet.online_nodes,
+            stale_nodes: fleet.stale_nodes,
+            offline_nodes: fleet.offline_nodes,
+            nodes_by_environment,
+            window_24h,
+            window_7d,
+            coordination_24h,
+            coordination_7d,
+        })
+    }
+
     /// Validates and persists the fleet-wide v0.5 coordination policy (`manager-control` ONLY).
     pub fn update_coordination_policy(
         &self,
@@ -3001,4 +3052,149 @@ fn migrate(conn: &mut Connection) -> Result<(), HubStoreError> {
         .map_err(|e| HubStoreError::Internal(format!("record migration failed: {e}")))?;
     }
     Ok(())
+}
+
+#[derive(Default)]
+struct WindowAcc {
+    samples: u64,
+    unique_nodes: BTreeSet<String>,
+    busy_samples: u64,
+    admitted_idle_samples: u64,
+    total_busy_runners: u64,
+    total_admitted_idle_runners: u64,
+}
+
+impl WindowAcc {
+    fn record(&mut self, node_id: &str, pt: &MeshHistoryPoint) {
+        self.samples = self.samples.saturating_add(1);
+        self.unique_nodes.insert(node_id.to_owned());
+        if pt.runners_busy > 0 {
+            self.busy_samples = self.busy_samples.saturating_add(1);
+        }
+        if pt.runners_admitted_idle > 0 {
+            self.admitted_idle_samples = self.admitted_idle_samples.saturating_add(1);
+        }
+        self.total_busy_runners = self
+            .total_busy_runners
+            .saturating_add(pt.runners_busy as u64);
+        self.total_admitted_idle_runners = self
+            .total_admitted_idle_runners
+            .saturating_add(pt.runners_admitted_idle as u64);
+    }
+
+    fn finish(self) -> FleetInsightsWindow {
+        let (busy_sample_ratio_percent, avg_admitted_idle_x100, avg_busy_x100) = match self
+            .busy_samples
+            .saturating_mul(100)
+            .saturating_add(self.samples / 2)
+            .checked_div(self.samples)
+        {
+            Some(ratio) => {
+                let avg_idle = self
+                    .total_admitted_idle_runners
+                    .saturating_mul(100)
+                    .saturating_add(self.samples / 2)
+                    .checked_div(self.samples)
+                    .unwrap_or(0);
+                let avg_busy = self
+                    .total_busy_runners
+                    .saturating_mul(100)
+                    .saturating_add(self.samples / 2)
+                    .checked_div(self.samples)
+                    .unwrap_or(0);
+                (
+                    Some(ratio.min(100) as u8),
+                    avg_idle.min(u64::from(u32::MAX)) as u32,
+                    avg_busy.min(u64::from(u32::MAX)) as u32,
+                )
+            }
+            None => (None, 0, 0),
+        };
+        FleetInsightsWindow {
+            snapshot_samples: self.samples,
+            unique_reporting_nodes: self.unique_nodes.len(),
+            busy_runner_samples: self.busy_samples,
+            admitted_idle_runner_samples: self.admitted_idle_samples,
+            busy_sample_ratio_percent,
+            avg_admitted_idle_x100,
+            avg_busy_x100,
+        }
+    }
+}
+
+/// Aggregates both 24h and 7d history windows in a single pass over the 7d range.
+fn collect_history_windows(
+    conn: &Connection,
+    cutoff_24h: u64,
+    cutoff_7d: u64,
+) -> Result<(FleetInsightsWindow, FleetInsightsWindow), HubStoreError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT node_id, received_at_ms, point_json FROM snapshot_history
+             WHERE received_at_ms >= ?1",
+        )
+        .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+    let mut rows = stmt
+        .query(params![cutoff_7d as i64])
+        .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+
+    let mut acc_24h = WindowAcc::default();
+    let mut acc_7d = WindowAcc::default();
+
+    while let Some(row) = rows
+        .next()
+        .map_err(|e| HubStoreError::Internal(e.to_string()))?
+    {
+        let node_id: String = row
+            .get(0)
+            .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+        let received_at_ms: i64 = row
+            .get(1)
+            .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+        let point_json: String = row
+            .get(2)
+            .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+        if let Ok(pt) = serde_json::from_str::<MeshHistoryPoint>(&point_json) {
+            acc_7d.record(&node_id, &pt);
+            if received_at_ms >= cutoff_24h as i64 {
+                acc_24h.record(&node_id, &pt);
+            }
+        }
+    }
+
+    Ok((acc_24h.finish(), acc_7d.finish()))
+}
+
+fn collect_coordination_window(
+    conn: &Connection,
+    cutoff_ms: u64,
+) -> Result<FleetCoordinationInsights, HubStoreError> {
+    let (total, deficit, emitted, rate_limited): (i64, i64, i64, i64) = conn
+        .query_row(
+            "SELECT COUNT(*),
+                    COALESCE(SUM(CASE WHEN admitted_idle < target_warm THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(emitted_count), 0),
+                    COALESCE(SUM(CASE WHEN rate_limited != 0 THEN 1 ELSE 0 END), 0)
+             FROM coordination_decisions
+             WHERE evaluated_at_ms >= ?1",
+            params![cutoff_ms as i64],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .map_err(|e| HubStoreError::Internal(e.to_string()))?;
+
+    let evaluations_total = total.max(0) as u64;
+    let warm_deficit_evaluations = deficit.max(0) as u64;
+    let warm_deficit_ratio_percent = warm_deficit_evaluations
+        .saturating_mul(100)
+        .saturating_add(evaluations_total / 2)
+        .checked_div(evaluations_total)
+        .map(|pct| pct.min(100) as u8);
+
+    Ok(FleetCoordinationInsights {
+        evaluations_total,
+        warm_deficit_evaluations,
+        warm_deficit_ratio_percent,
+        commands_emitted_total: emitted.max(0) as u64,
+        rate_limited_evaluations: rate_limited.max(0) as u64,
+    })
 }

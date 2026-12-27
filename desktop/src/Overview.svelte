@@ -47,6 +47,24 @@
     !stale && candidate.enrollment_eligible && !candidate.same_scope_collision
       && !managedKeys.has(candidate.local_discovery_key)).length ?? 0)
   const github = $derived(snapshot?.links.find((link) => link.kind === 'github-actions'))
+  const isEn = $derived(snapshot?.effective_ui_preferences.locale === 'en-US')
+  const budgetStatus = $derived(snapshot?.supply_budget_status)
+  const dailyUsedMin = $derived(Math.floor((budgetStatus?.daily_used_secs ?? 0) / 60))
+  const dailyBudgetMin = $derived(Math.floor((budgetStatus?.daily_budget_secs ?? 0) / 60))
+  const budgetPct = $derived(
+    budgetStatus && budgetStatus.daily_budget_secs > 0
+      ? Math.min(100, Math.round((budgetStatus.daily_used_secs * 100) / budgetStatus.daily_budget_secs))
+      : null,
+  )
+  const protectedEvents = $derived((snapshot?.policy_history ?? []).filter((e) => !e.allow_new_work))
+  const enforcedRunners = $derived(
+    (snapshot?.runner_resource_controls ?? []).filter(
+      (r) => r.effective_state === 'ENFORCED' || r.effective_state === 'PARTIALLY_ENFORCED',
+    ).length,
+  )
+  const observeOnlyRunners = $derived(
+    (snapshot?.runner_resource_controls ?? []).filter((r) => r.effective_state === 'OBSERVE_ONLY').length,
+  )
 
   const capacity: Record<string, string> = { FULL:'完整容量', THROTTLED:'限量', DRAINED:'已排空', OFFLINE:'离线' }
   const linkNames: Record<string, string> = { CONNECTED:'已连接', CONNECTING:'连接中', DISCONNECTED:'已断开', UNKNOWN:'待核验', NOT_CONFIGURED:'未配置' }
@@ -155,6 +173,37 @@
         {#if inventory.cache_write_failed}<p class="muted">Agent 未能保存本次扫描缓存。</p>{/if}
       {:else}
         <p class="muted">暂无缓存扫描记录。</p>
+      {/if}
+    </div>
+  </section>
+
+  <section class="card" aria-label={isEn ? 'Capacity & Protection Insights' : '容量与保护洞察'}>
+    <header class="card-head">
+      <h2>{isEn ? 'Capacity & Protection Insights' : '今日容量与保护洞察'}</h2>
+      <button type="button" class="subtle jump" onclick={onPolicy}>{isEn ? 'Budget & Policy ›' : '预算与策略 ›'}</button>
+    </header>
+    <div class="overview-detail">
+      {#if snapshot}
+        <dl class="facts">
+          <div>
+            <dt>{isEn ? 'Daily CI Contributed' : '今日贡献 CI 时长'}</dt>
+            <dd>
+              {dailyUsedMin}m{#if budgetStatus?.enabled && dailyBudgetMin > 0} / {dailyBudgetMin}m ({budgetPct ?? 0}%){:else} · {isEn ? 'Budget Off' : '未启用日限额'}{/if}
+            </dd>
+          </div>
+          <div>
+            <dt>{isEn ? 'Protection Triggers (Recent)' : '近期触发保护次数'}</dt>
+            <dd>{protectedEvents.length} / {(snapshot.policy_history ?? []).length}</dd>
+          </div>
+          <div>
+            <dt>{isEn ? 'Resource Control Coverage' : '资源管控覆盖'}</dt>
+            <dd>
+              {enforcedRunners} {isEn ? 'Enforced' : '强制受控'} · {observeOnlyRunners} {isEn ? 'Observe-Only' : '仅监测'}
+            </dd>
+          </div>
+        </dl>
+      {:else}
+        <p class="muted">{isEn ? 'Waiting for Agent snapshot.' : '等待 Agent 返回状态。'}</p>
       {/if}
     </div>
   </section>

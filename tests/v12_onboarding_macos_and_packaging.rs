@@ -231,7 +231,7 @@ fn shipped_macos_winget_and_scoop_packaging_manifests_are_valid_and_hash_consist
     assert_eq!(mac_cfg.node_profile, NodeProfile::MacosWorkstation);
     assert!(!mac_cfg.mesh.enabled);
 
-    // 2. Verify WinGet & Scoop hashes exactly match packaging/channel/stable.json (v1.0.0).
+    // 2. Verify WinGet & Scoop hashes exactly match packaging/channel/stable.json (v1.2.1).
     let stable_raw = std::fs::read_to_string(root.join("packaging/channel/stable.json"))
         .expect("read stable.json");
     let stable: serde_json::Value = serde_json::from_str(&stable_raw).expect("parse stable.json");
@@ -242,7 +242,7 @@ fn shipped_macos_winget_and_scoop_packaging_manifests_are_valid_and_hash_consist
     let scoop_raw =
         std::fs::read_to_string(root.join("packaging/scoop/runnermesh.json")).expect("read scoop");
     let scoop: serde_json::Value = serde_json::from_str(&scoop_raw).expect("parse scoop JSON");
-    assert_eq!(scoop["version"], "1.0.0");
+    assert_eq!(scoop["version"], "1.2.1");
     assert_eq!(
         scoop["architecture"]["64bit"]["hash"].as_str(),
         Some(expected_win_sha)

@@ -6,8 +6,8 @@
   import AutoPolicyPanel from './AutoPolicyPanel.svelte'
   import MeshPanel from './MeshPanel.svelte'
   import ResourcePolicyPanel from './ResourcePolicyPanel.svelte'
-  import { cachedInventory, call, checkForUpdates, hostMetrics, isSandbox, takeTrayNavigation, traySnapshot } from './bridge'
-  import type { Action, Candidate, Doctor, FleetBucket, HostMetrics, Inventory, InventorySource, InventoryStatus, Locations, ResourceSample, Runner, RunnerOnboardingReport, Snapshot, TraySnapshot, UiPreferences, UpdateCheckResult } from './bridge'
+  import { cachedInventory, call, checkForUpdates, hostMetrics, isSandbox, runnerSetupScaffold, takeTrayNavigation, traySnapshot } from './bridge'
+  import type { Action, Candidate, Doctor, FleetBucket, HostMetrics, Inventory, InventorySource, InventoryStatus, Locations, ResourceSample, Runner, RunnerOnboardingReport, RunnerSetupReport, Snapshot, TraySnapshot, UiPreferences, UpdateCheckResult } from './bridge'
   import { fleetBucket, fleetLabels, fleetOrder, runnerDisplayState } from './fleet'
   import { inventoryRevision, lastRetryStatus, lastScanStatus, observationReasons as collectObservationReasons, scanSources, scanStatus } from './inventory'
 
@@ -97,6 +97,10 @@
   let onboardingReport = $state<RunnerOnboardingReport | null>(null)
   let onboardingLoading = $state(false)
   let onboardingError = $state('')
+  let setupTargetDir = $state('C:\\runners\\user-session')
+  let setupBusy = $state(false)
+  let setupReport = $state<RunnerSetupReport | null>(null)
+  let setupError = $state('')
   let dialogs: HTMLDialogElement
   let pending = $state<{ title: string; explanation: string; action: Action }>()
   let history = $state<{ time: string; label: string; result: string }[]>([])
@@ -421,10 +425,27 @@
     onboardingError = ''
     try {
       onboardingReport = await call({ action: 'runner-onboarding' }, 'runner-onboarding')
+      if (onboardingReport?.suggested_runner_root) {
+        setupTargetDir = onboardingReport.suggested_runner_root
+      }
     } catch (error) {
       onboardingError = explain(error)
     } finally {
       onboardingLoading = false
+    }
+  }
+
+  async function runRunnerSetupScaffold(apply: boolean) {
+    const dir = setupTargetDir.trim()
+    if (!dir || setupBusy) return
+    setupBusy = true
+    setupError = ''
+    try {
+      setupReport = await runnerSetupScaffold(dir, apply)
+    } catch (error) {
+      setupError = explain(error)
+    } finally {
+      setupBusy = false
     }
   }
 
@@ -594,6 +615,33 @@
               </div>
             {/each}
           {/if}
+          <div class="settings" style="margin-top:0.9rem; padding-top:0.75rem; border-top:1px solid var(--border, #333)">
+            <strong>{isEnRunners ? 'Reversible User-Session Folder Scaffold (v1.3)' : '可回滚的用户态 Runner 目录脚手架（v1.3）'}</strong>
+            <p class="muted">
+              {isEnRunners
+                ? 'Standard-user only (zero UAC, zero Windows Service edits, zero PATs). Refuses existing .runner folders, symlinks, or system paths.'
+                : '纯普通用户操作（零 UAC、零 Windows 服务改动、零 PAT 经手）。自动拒绝已有 .runner 注册目录、符号链接或系统目录。'}
+            </p>
+            <label for="setup-target-dir">{isEnRunners ? 'Dedicated Runner Folder' : '独立用户态目录路径'}</label>
+            <input id="setup-target-dir" bind:value={setupTargetDir} placeholder="C:\runners\user-session" />
+            <div class="actions">
+              <button disabled={setupBusy || !setupTargetDir.trim()} onclick={() => void runRunnerSetupScaffold(false)}>
+                {setupBusy ? (isEnRunners ? 'Checking…' : '正在检查…') : (isEnRunners ? 'Preflight Check (Dry-Run)' : '预检目录（Dry-Run）')}
+              </button>
+              <button disabled={setupBusy || !setupTargetDir.trim()} onclick={() => void runRunnerSetupScaffold(true)}>
+                {isEnRunners ? 'Create Reversible Scaffold' : '创建用户态目录脚手架'}
+              </button>
+            </div>
+            {#if setupError}<p class="notice" role="alert">{setupError}</p>{/if}
+            {#if setupReport}
+              <dl class="facts" style="margin-top:0.5rem">
+                <div><dt>{isEnRunners ? 'Mode' : '执行模式'}</dt><dd>{setupReport.mode}</dd></div>
+                <div><dt>{isEnRunners ? 'Created Items' : '已创建项'}</dt><dd>{setupReport.created_items.length ? setupReport.created_items.join(', ') : (isEnRunners ? 'None (Dry-Run)' : '无（仅预检）')}</dd></div>
+              </dl>
+              {#each setupReport.warnings as w}<p class="muted">⚠ {w}</p>{/each}
+              {#each setupReport.next_steps as ns}<small class="muted">• {ns}</small>{/each}
+            {/if}
+          </div>
         </div>
       </section>
     {:else if page === 'discover'}

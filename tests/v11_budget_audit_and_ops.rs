@@ -218,7 +218,8 @@ fn cli_parses_and_executes_budget_and_workflow_audit_commands() {
         ])),
         Ok(CliCommand::WorkflowAudit {
             path: Some(_),
-            json: true
+            fix_hint: false,
+            json: true,
         })
     ));
 
@@ -300,8 +301,8 @@ fn official_grafana_dashboard_and_stable_release_channel_catalog_are_valid() {
     .expect("read stable.json");
     let up_to_date = evaluate_release_manifest_bytes(
         catalog_raw.as_bytes(),
-        "1.0.0",
-        "9a984353b3addaf9b56429cd198492ab808f2997",
+        "1.2.1",
+        "2c5b791b48edf892c236aef515b610b5b45500f4",
         "x86_64-pc-windows-msvc",
     );
     assert_eq!(up_to_date.status, UpdateCheckStatus::UpToDate);
@@ -314,8 +315,18 @@ fn official_grafana_dashboard_and_stable_release_channel_catalog_are_valid() {
         "x86_64-pc-windows-msvc",
     );
     assert_eq!(upgrade_avail.status, UpdateCheckStatus::UpdateAvailable);
-    assert_eq!(upgrade_avail.latest_version.as_deref(), Some("1.0.0"));
+    assert_eq!(upgrade_avail.latest_version.as_deref(), Some("1.2.1"));
     assert!(upgrade_avail.provenance_verified);
+
+    let mac_avail = evaluate_release_manifest_bytes(
+        catalog_raw.as_bytes(),
+        "1.0.0",
+        "9a984353b3addaf9b56429cd198492ab808f2997",
+        "aarch64-apple-darwin",
+    );
+    assert_eq!(mac_avail.status, UpdateCheckStatus::UpdateAvailable);
+    assert_eq!(mac_avail.latest_version.as_deref(), Some("1.2.1"));
+    assert!(mac_avail.provenance_verified);
     assert_eq!(
         ReasonCode::new("supply-daily-budget-exhausted")
             .unwrap()

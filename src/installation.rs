@@ -2970,17 +2970,22 @@ pub(crate) fn is_macos_sealed_root_symlink(_path: &Path, _metadata: &fs::Metadat
     false
 }
 
+pub(crate) fn is_reparse_or_symlink_meta(path: &Path, metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        let _ = path;
+        metadata.file_type().is_symlink() || (metadata.file_attributes() & 0x400) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink() && !is_macos_sealed_root_symlink(path, metadata)
+    }
+}
+
 pub(crate) fn is_reparse_point(path: &Path) -> Result<bool, InstallError> {
     match fs::symlink_metadata(path) {
-        Ok(metadata) => {
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::MetadataExt;
-                Ok(metadata.file_type().is_symlink() || metadata.file_attributes() & 0x400 != 0)
-            }
-            #[cfg(not(windows))]
-            Ok(metadata.file_type().is_symlink() && !is_macos_sealed_root_symlink(path, &metadata))
-        }
+        Ok(metadata) => Ok(is_reparse_or_symlink_meta(path, &metadata)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(InstallError::io(error)),
     }

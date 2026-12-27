@@ -197,6 +197,7 @@ pub fn build_router(state: Arc<HubAppState>) -> Router {
             post(post_demand_signal),
         )
         .route("/api/v1/metrics", get(get_metrics))
+        .route("/api/v1/insights", get(get_insights))
         .layer(DefaultBodyLimit::max(MAX_SNAPSHOT_PAYLOAD_BYTES))
         .with_state(state)
 }
@@ -648,6 +649,20 @@ async fn get_metrics(
     )
         .into_response();
     Ok(resp)
+}
+
+/// Authenticated redacted 24h & 7d fleet capacity insights (`viewer-read` or `manager-control`).
+async fn get_insights(
+    State(state): State<Arc<HubAppState>>,
+    headers: HeaderMap,
+    Query(raw_q): Query<HashMap<String, String>>,
+) -> Result<Json<runnermesh_protocol::FleetInsightsResponse>, ApiError> {
+    reject_query_secrets(&raw_q)?;
+    let token = extract_bearer(&headers)?;
+    let now = (state.clock)();
+    let principal = authenticate_with_rate_limit(&state, token, now)?;
+    let insights = state.store.collect_fleet_insights(&principal, now)?;
+    Ok(Json(insights))
 }
 
 #[cfg(test)]
@@ -1360,6 +1375,138 @@ mod tests {
             .find(|c| c.command_id == exp_rec.command_id)
             .unwrap();
         assert_eq!(expired_row.status, MeshCommandStatus::Expired);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn insights_endpoint_enforces_auth_and_aggregates_24h_7d_without_pii() {
+        let dir = temp_hub_dir("insights");
+        let db_path = dir.join("hub.sqlite");
+        let store = Arc::new(HubStore::open(&db_path, HubPolicyBounds::default()).unwrap());
+        let now = 1_798_000_000_000u64;
+        let clock_ms = Arc::new(AtomicU64::new(now));
+        let clk = Arc::clone(&clock_ms);
+        let state = HubAppState::with_clock(
+            Arc::clone(&store),
+            Arc::new(move || clk.load(Ordering::SeqCst)),
+        );
+        let app = build_router(state);
+
+        // Create bootstrap + register one node + create viewer token.
+        let boot = store
+            .provision_node_bootstrap(
+                "node-alpha-0001",
+                Some("SecretAliasShouldNotLeak".to_owned()),
+                3600,
+                now,
+            )
+            .unwrap();
+        let viewer = store.provision_viewer("v1", None, now).unwrap();
+        let reg_req = NodeRegisterRequest {
+            schema_version: MESH_PROTOCOL_SCHEMA_VERSION,
+            node_id: "node-alpha-0001".to_owned(),
+            display_alias: Some("SecretAliasShouldNotLeak".to_owned()),
+            agent_version: "1.3.0".to_owned(),
+        };
+        let (st, reg_body) = send_json(
+            &app,
+            Method::POST,
+            "/api/v1/nodes/register",
+            Some(&boot.bootstrap_token),
+            Some(serde_json::to_string(&reg_req).unwrap()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let reg: NodeRegisterResponse = serde_json::from_str(&reg_body).unwrap();
+
+        // 1. Unauthenticated -> 401; query secret -> 400; node-write token -> 403.
+        let (st, _) = send_json(&app, Method::GET, "/api/v1/insights", None, None).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+        let (st, _) = send_json(
+            &app,
+            Method::GET,
+            "/api/v1/insights?token=rmv_fake",
+            Some(&viewer.viewer_token),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        let (st, _) = send_json(
+            &app,
+            Method::GET,
+            "/api/v1/insights",
+            Some(&reg.node_token),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        // 2. Upload 1 busy snapshot, advance 2 minutes, upload 1 idle snapshot.
+        let mut s1 = sample_snapshot("node-alpha-0001", 1, 1, "scope-a", 1);
+        s1.host.environment = Some("macos-workstation".to_owned());
+        s1.runners[0].reachability = MeshRunnerReachability::Busy;
+        s1.runners[0].worker_busy = Some(true);
+        let (st, _) = send_json(
+            &app,
+            Method::POST,
+            "/api/v1/nodes/node-alpha-0001/snapshot",
+            Some(&reg.node_token),
+            Some(serde_json::to_string(&s1).unwrap()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        clock_ms.fetch_add(120_000, Ordering::SeqCst);
+        let mut s2 = sample_snapshot("node-alpha-0001", 1, 2, "scope-a", 1);
+        s2.host.environment = Some("macos-workstation".to_owned());
+        s2.runners[0].reachability = MeshRunnerReachability::Listening;
+        s2.runners[0].worker_busy = Some(false);
+        s2.runners[0].selector_present = Some(true);
+        let (st, _) = send_json(
+            &app,
+            Method::POST,
+            "/api/v1/nodes/node-alpha-0001/snapshot",
+            Some(&reg.node_token),
+            Some(serde_json::to_string(&s2).unwrap()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        // 3. Viewer fetches GET /api/v1/insights -> 200 OK with exact redacted aggregates.
+        let (st, body) = send_json(
+            &app,
+            Method::GET,
+            "/api/v1/insights",
+            Some(&viewer.viewer_token),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(
+            !body.contains("node-alpha-0001"),
+            "node_id must never leak in /insights"
+        );
+        assert!(
+            !body.contains("SecretAliasShouldNotLeak"),
+            "alias must never leak in /insights"
+        );
+
+        let insights: runnermesh_protocol::FleetInsightsResponse =
+            serde_json::from_str(&body).unwrap();
+        assert_eq!(insights.total_registered_nodes, 1);
+        assert_eq!(insights.online_nodes, 1);
+        assert_eq!(
+            insights.nodes_by_environment.get("macos-workstation"),
+            Some(&1)
+        );
+        assert_eq!(insights.window_24h.snapshot_samples, 2);
+        assert_eq!(insights.window_24h.unique_reporting_nodes, 1);
+        assert_eq!(insights.window_24h.busy_runner_samples, 1);
+        assert_eq!(insights.window_24h.admitted_idle_runner_samples, 1);
+        assert_eq!(insights.window_24h.busy_sample_ratio_percent, Some(50));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
