@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte'
   import {
+    meshAlertsStatus,
     meshCoordinationStatus,
     meshDisconnectViewer,
     meshEvaluateCoordination,
@@ -24,6 +25,7 @@
     Action,
     CoordinationStatusResponse,
     FleetInsightsResponse,
+    HubAlertStatusResponse,
     HubHealthResponse,
     MeshConnectorConfig,
     MeshHistoryPoint,
@@ -86,6 +88,7 @@
   let connCheck = $state<ViewerConnectionCheck | null>(null)
   let fleet = $state<MeshNodesListResponse | null>(null)
   let fleetInsights = $state<FleetInsightsResponse | null>(null)
+  let alertStatus = $state<HubAlertStatusResponse | null>(null)
   let presenceFilter = $state<MeshPresenceState | 'ALL'>('ALL')
   let search = $state('')
   let selectedNodeId = $state('')
@@ -359,6 +362,17 @@
       })
       .catch(() => {
         fleetInsights = null
+      })
+    void meshAlertsStatus(
+      viewerCfg.hub_url.trim(),
+      viewerCfg.credential_key.trim(),
+      viewerCfg.allow_insecure_loopback,
+    )
+      .then((al) => {
+        alertStatus = al
+      })
+      .catch(() => {
+        alertStatus = null
       })
     const nextId = data.nodes.some((n) => n.node_id === selectedNodeId)
       ? selectedNodeId
@@ -788,7 +802,24 @@
             {fleetInsights.coordination_7d.rate_limited_evaluations} {isEn ? 'limited' : '限流'}
           </dd>
         </div>
+        {#if alertStatus}
+          <div>
+            <dt>{isEn ? 'Hub Webhook Alerts (v1.4)' : 'Hub 脱敏 Webhook 告警（v1.4）'}</dt>
+            <dd>
+              {alertStatus.enabled ? (isEn ? 'Enabled' : '已启用') : (isEn ? 'Disabled' : '未启用')} ·
+              {alertStatus.sent_total} {isEn ? 'sent' : '已发送'} /
+              {alertStatus.suppressed_cooldown_total} {isEn ? 'cooled' : '冷却抑制'} /
+              {alertStatus.failed_total} {isEn ? 'failed' : '失败'}
+            </dd>
+          </div>
+        {/if}
       </dl>
+      <svg viewBox="0 0 240 30" style="width:100%;max-width:260px;height:30px;margin-top:6px;display:block" role="img" aria-label={isEn ? '24h vs 7d busy ratio bar' : '24h 与 7d 忙碌占比条形图'}>
+        <rect x="0" y="3" width="240" height="9" rx="4" fill="var(--bg)" />
+        <rect x="0" y="3" width={Math.max(4, Math.round(((fleetInsights.window_24h.busy_sample_ratio_percent ?? 0) / 100) * 240))} height="9" rx="4" fill="var(--accent)" />
+        <rect x="0" y="17" width="240" height="9" rx="4" fill="var(--bg)" />
+        <rect x="0" y="17" width={Math.max(4, Math.round(((fleetInsights.window_7d.busy_sample_ratio_percent ?? 0) / 100) * 240))} height="9" rx="4" fill="var(--accent)" opacity="0.55" />
+      </svg>
     </div>
   </section>
 {/if}

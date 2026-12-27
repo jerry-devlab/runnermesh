@@ -2273,6 +2273,11 @@ pub struct AgentCore<O, R, S> {
     last_host_hint_written: Option<(crate::HostActivityHint, std::time::Instant)>,
     last_wsl_bridge_eval: crate::WslHostBridgeEvaluation,
     supply_budget_tracker: crate::SupplyBudgetTracker,
+    budget_ledger_path: Option<std::path::PathBuf>,
+    budget_ledger: crate::LocalContributionLedger,
+    last_budget_ledger_flush: Option<std::time::Instant>,
+    last_budget_state: crate::SupplyBudgetState,
+    last_allow_new_work: Option<bool>,
 }
 
 impl<O, R, S> AgentCore<O, R, S>
@@ -2376,9 +2381,44 @@ where
             last_host_hint_written: None,
             last_wsl_bridge_eval: crate::WslHostBridgeEvaluation::inactive(),
             supply_budget_tracker: crate::SupplyBudgetTracker::new(),
+            budget_ledger_path: None,
+            budget_ledger: crate::LocalContributionLedger::default(),
+            last_budget_ledger_flush: None,
+            last_budget_state: crate::SupplyBudgetState::Disabled,
+            last_allow_new_work: None,
         };
         core.reconfigure_mesh_connector();
         Ok(core)
+    }
+
+    /// Attaches a persistent 7-day budget ledger file path and hydrates today's busy seconds.
+    /// Fails closed on corrupt/symlink files without disrupting Agent startup.
+    pub fn attach_budget_ledger_path(&mut self, path: std::path::PathBuf) {
+        if let Ok(Some(loaded)) = crate::load_budget_ledger(&path) {
+            let wall_unix_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let today_key = crate::local_day_key(
+                wall_unix_ms,
+                self.config.supply_budget.reset_utc_offset_minutes,
+            );
+            let used_secs = loaded.daily_used_secs_for(today_key);
+            if used_secs > 0 {
+                self.supply_budget_tracker
+                    .restore_daily_usage(today_key, used_secs);
+            }
+            self.budget_ledger = loaded;
+        }
+        self.budget_ledger_path = Some(path);
+    }
+
+    /// Best-effort atomic flush of the persisted 7-day contribution ledger (e.g. on shutdown).
+    pub fn flush_budget_ledger(&mut self) {
+        if let Some(ref path) = self.budget_ledger_path {
+            let _ = crate::save_budget_ledger(path, &self.budget_ledger);
+            self.last_budget_ledger_flush = Some(std::time::Instant::now());
+        }
     }
 
     /// Attaches an explicit `MeshTokenSource` (used by isolated loopback E2E tests and Windows runtime).
@@ -4266,6 +4306,43 @@ where
         }
         let desired = DesiredAdmissionState::from_decision(&decision);
         self.last_auto_eval = Some(eval);
+
+        // v1.4 persistent 7-day local contribution & protection ledger updates:
+        let ledger_usage_changed = self.budget_ledger.record_day_usage(
+            budget_status.day_key,
+            budget_status.daily_used_secs,
+            wall_unix_ms,
+        );
+        let entered_protected = self.last_allow_new_work == Some(true) && !decision.allow_new_work;
+        let entered_cooldown = self.last_budget_state != crate::SupplyBudgetState::ThermalCooldown
+            && budget_status.state == crate::SupplyBudgetState::ThermalCooldown;
+        let entered_exhausted = self.last_budget_state != crate::SupplyBudgetState::BudgetExhausted
+            && budget_status.state == crate::SupplyBudgetState::BudgetExhausted;
+        let ledger_event_changed = entered_protected || entered_cooldown || entered_exhausted;
+        if ledger_event_changed {
+            self.budget_ledger.record_event(
+                budget_status.day_key,
+                u32::from(entered_protected),
+                u32::from(entered_cooldown),
+                u32::from(entered_exhausted),
+                wall_unix_ms,
+            );
+        }
+        self.last_allow_new_work = Some(decision.allow_new_work);
+        self.last_budget_state = budget_status.state;
+        if let Some(ref path) = self.budget_ledger_path {
+            let flush_due = ledger_event_changed
+                || (ledger_usage_changed
+                    && self
+                        .last_budget_ledger_flush
+                        .map(|t| t.elapsed() >= std::time::Duration::from_secs(30))
+                        .unwrap_or(true));
+            if flush_due {
+                let _ = crate::save_budget_ledger(path, &self.budget_ledger);
+                self.last_budget_ledger_flush = Some(now_instant);
+            }
+        }
+
         self.decision = decision;
 
         // Refresh receipt observed_allow_new_work from authoritative post-auto_engine decision, then submit.
@@ -4439,10 +4516,16 @@ where
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_millis() as u64)
                     .unwrap_or(0);
+                let today_key = crate::local_day_key(
+                    wall_unix_ms,
+                    self.config.supply_budget.reset_utc_offset_minutes,
+                );
                 self.supply_budget_tracker.reset_counters(
                     wall_unix_ms,
                     self.config.supply_budget.reset_utc_offset_minutes,
                 );
+                self.budget_ledger.reset_day_usage(today_key, wall_unix_ms);
+                self.flush_budget_ledger();
                 self.accept_after_reconcile()
             }
             AgentCommand::ResetMeshConfig => {
@@ -4507,9 +4590,9 @@ where
             }
             AgentCommand::GetLocalInsights => {
                 let snapshot = self.snapshot();
-                Ok(AgentResponse::LocalInsights(crate::build_local_insights(
-                    &snapshot,
-                )))
+                Ok(AgentResponse::LocalInsights(
+                    crate::build_local_insights_with_ledger(&snapshot, &self.budget_ledger),
+                ))
             }
             AgentCommand::AuthorizeOwnerMutation { request } => {
                 self.handle_authorize_owner_mutation(request)

@@ -821,6 +821,14 @@ export type RunnerSetupReport = {
   next_steps: string[]
 }
 
+export type DailyContributionRecord = {
+  day_key: number
+  ci_busy_secs: number
+  protected_events: number
+  cooldown_triggers: number
+  budget_exhausted_events: number
+}
+
 export type LocalInsightsSummary = {
   schema_version: number
   supply_budget_enabled: boolean
@@ -841,6 +849,58 @@ export type LocalInsightsSummary = {
   host_cpu_percent?: number | null
   non_runner_cpu_percent?: number | null
   host_gpu_percent?: number | null
+  total_7d_ci_secs?: number
+  daily_history?: DailyContributionRecord[]
+}
+
+export type WorkflowAuditSeverity = 'CRITICAL' | 'HIGH' | 'MEDIUM' | 'LOW'
+
+export type WorkflowAuditFinding = {
+  rule_id: string
+  severity: WorkflowAuditSeverity
+  file: string
+  job?: string | null
+  line?: number | null
+  message: string
+  remediation: string
+  fix_hint?: string | null
+}
+
+export type WorkflowAuditReport = {
+  schema_version: number
+  scanned_files: number
+  passed: boolean
+  critical_count: number
+  high_count: number
+  medium_count: number
+  low_count: number
+  findings: WorkflowAuditFinding[]
+}
+
+export type WorkflowInitFileResult = {
+  file_name: string
+  status: 'CREATED' | 'OVERWRITTEN' | 'SKIPPED_EXISTING'
+  bytes: number
+}
+
+export type WorkflowInitReport = {
+  schema_version: number
+  preset: string
+  files: WorkflowInitFileResult[]
+}
+
+export type HubAlertStatusResponse = {
+  schema_version: number
+  enabled: boolean
+  endpoint_configured: boolean
+  signing_enabled: boolean
+  cooldown_secs: number
+  sent_total: number
+  failed_total: number
+  suppressed_cooldown_total: number
+  last_event_type?: string | null
+  last_sent_at_unix_ms?: number | null
+  last_error_code?: string | null
 }
 
 export type FleetInsightsWindow = {
@@ -1053,6 +1113,17 @@ export const meshInsights = (
     allowInsecureLoopback,
   })
 
+export const meshAlertsStatus = (
+  hubUrl: string,
+  credentialKey: string,
+  allowInsecureLoopback: boolean,
+) =>
+  invoke<HubAlertStatusResponse>('mesh_alerts_status', {
+    hubUrl,
+    credentialKey,
+    allowInsecureLoopback,
+  })
+
 export const runnerSetupScaffold = (
   targetDir: string,
   apply: boolean,
@@ -1060,6 +1131,20 @@ export const runnerSetupScaffold = (
   invoke<RunnerSetupReport>('runner_setup_scaffold', {
     targetDir,
     apply,
+  })
+
+export const workflowAuditPath = (path: string) =>
+  invoke<WorkflowAuditReport>('workflow_audit_path', { path })
+
+export const workflowInitTemplates = (
+  outputDir: string,
+  preset: string,
+  force: boolean,
+) =>
+  invoke<WorkflowInitReport>('workflow_init_templates', {
+    outputDir,
+    preset,
+    force,
   })
 
 export const checkForUpdates = (

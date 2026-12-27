@@ -1,6 +1,6 @@
 [package]
 name = "runnermesh-hub"
-version = "1.3.0"
+version = "1.4.0"
 edition = "2021"
 build = "build.rs"
 license = "MIT"
@@ -9,8 +9,11 @@ description = "Pure headless observation & opt-in remote management Hub for Runn
 [dependencies]
 axum = "0.8.4"
 getrandom = "0.3.3"
+hmac = "0.12.1"
 runnermesh-protocol = { path = "../crates/protocol" }
 rusqlite = { version = "0.32.1", features = ["bundled", "backup"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 sha2 = "0.10.9"

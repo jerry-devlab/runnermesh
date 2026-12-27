@@ -9,7 +9,10 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{AgentSnapshot, ResourceEnforcementState, ResourcePolicyProfileKey, SupplyBudgetState};
+use crate::{
+    AgentSnapshot, DailyContributionRecord, LocalContributionLedger, ResourceEnforcementState,
+    ResourcePolicyProfileKey, SupplyBudgetState,
+};
 
 pub const LOCAL_INSIGHTS_SCHEMA_VERSION: u32 = 1;
 
@@ -41,10 +44,22 @@ pub struct LocalInsightsSummary {
     pub non_runner_cpu_percent: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_gpu_percent: Option<u8>,
+    #[serde(default)]
+    pub total_7d_ci_secs: u64,
+    #[serde(default)]
+    pub daily_history: Vec<DailyContributionRecord>,
 }
 
 /// Computes a deterministic, strictly redacted `LocalInsightsSummary` from `AgentSnapshot`.
 pub fn build_local_insights(snapshot: &AgentSnapshot) -> LocalInsightsSummary {
+    build_local_insights_with_ledger(snapshot, &LocalContributionLedger::default())
+}
+
+/// Computes `LocalInsightsSummary` enriched with the persisted 7-day contribution ledger.
+pub fn build_local_insights_with_ledger(
+    snapshot: &AgentSnapshot,
+    ledger: &LocalContributionLedger,
+) -> LocalInsightsSummary {
     let budget = &snapshot.supply_budget_status;
     let daily_budget_utilization_percent = budget
         .daily_used_secs
@@ -111,6 +126,8 @@ pub fn build_local_insights(snapshot: &AgentSnapshot) -> LocalInsightsSummary {
             .host_metrics
             .as_ref()
             .and_then(|m| m.gpu_utilization_percent),
+        total_7d_ci_secs: ledger.total_ci_secs(),
+        daily_history: ledger.days.clone(),
     }
 }
 
@@ -172,6 +189,13 @@ pub fn render_local_insights_text(summary: &LocalInsightsSummary) -> String {
                 .host_gpu_percent
                 .map(|v| v.to_string())
                 .unwrap_or_else(|| "-".to_owned()),
+        ));
+    }
+    if !summary.daily_history.is_empty() {
+        lines.push(format!(
+            "history_7d days={} total_ci={}m",
+            summary.daily_history.len(),
+            summary.total_7d_ci_secs / 60
         ));
     }
     lines.join("\n")

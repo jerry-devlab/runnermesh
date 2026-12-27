@@ -9,5 +9,13 @@
     "history_retention_hours": 168,
     "max_history_per_node": 12000,
     "max_nodes": 128
+  },
+  "webhook": {
+    "enabled": false,
+    "url": "",
+    "allow_insecure_loopback": false,
+    "cooldown_secs": 300,
+    "timeout_secs": 5,
+    "signing_secret_file": null
   }
 }

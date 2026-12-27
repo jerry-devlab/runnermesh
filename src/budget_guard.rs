@@ -144,6 +144,16 @@ impl SupplyBudgetTracker {
         self.last_status.clone()
     }
 
+    /// Hydrates today's persisted busy seconds on Agent startup so restarting does not
+    /// reset cumulative daily CI contribution counters.
+    pub fn restore_daily_usage(&mut self, day_key: i64, daily_used_secs: u64) {
+        let clamped_secs = daily_used_secs.min(86_400);
+        self.day_key = Some(day_key);
+        self.daily_used_ms = clamped_secs.saturating_mul(1_000);
+        self.last_status.day_key = day_key;
+        self.last_status.daily_used_secs = clamped_secs;
+    }
+
     /// Manually resets daily usage, continuous busy streak, and any active cool-down.
     pub fn reset_counters(&mut self, wall_unix_ms: u64, offset_minutes: i16) {
         self.day_key = Some(local_day_key(wall_unix_ms, offset_minutes));
@@ -285,7 +295,7 @@ impl SupplyBudgetTracker {
     }
 }
 
-fn local_day_key(wall_unix_ms: u64, offset_minutes: i16) -> i64 {
+pub fn local_day_key(wall_unix_ms: u64, offset_minutes: i16) -> i64 {
     let unix_secs = (wall_unix_ms / 1000) as i64;
     let offset_secs = i64::from(offset_minutes) * 60;
     unix_secs.saturating_add(offset_secs).div_euclid(86_400)

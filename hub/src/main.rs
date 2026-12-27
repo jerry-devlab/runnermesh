@@ -7,6 +7,7 @@ use std::{env, fs, net::SocketAddr, path::PathBuf, process, sync::Arc};
 use runnermesh_hub::{
     api::{build_router, HubAppState},
     db::{now_unix_ms, HubPolicyBounds, HubStore},
+    webhook::{HubWebhookConfig, WebhookDispatcher},
     HUB_CHANNEL, HUB_COMMIT, HUB_TARGET, HUB_VERSION,
 };
 use runnermesh_protocol::MESH_PROTOCOL_SCHEMA_VERSION;
@@ -20,6 +21,8 @@ struct HubFileConfig {
     data_dir: PathBuf,
     #[serde(default)]
     bounds: HubPolicyBounds,
+    #[serde(default)]
+    webhook: Option<HubWebhookConfig>,
 }
 
 fn default_bind() -> String {
@@ -375,6 +378,7 @@ async fn run_serve(args: &[String]) -> Result<(), String> {
             bind: default_bind(),
             data_dir: resolve_store_config(args)?.0,
             bounds: HubPolicyBounds::default(),
+            webhook: None,
         }
     };
 
@@ -407,17 +411,31 @@ async fn run_serve(args: &[String]) -> Result<(), String> {
         }
     });
 
+    let webhook = match cfg.webhook.clone() {
+        Some(wh_cfg) => Arc::new(WebhookDispatcher::from_config(wh_cfg)?),
+        None => Arc::new(WebhookDispatcher::disabled()),
+    };
+
     let coord_store = Arc::clone(&store);
+    let coord_webhook = Arc::clone(&webhook);
     let coord_task = tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(15));
         interval.tick().await;
         loop {
             interval.tick().await;
-            let _ = coord_store.reconcile_coordination_tick(now_unix_ms());
+            let now = now_unix_ms();
+            let _ = coord_store.reconcile_coordination_tick(now);
+            if coord_webhook.is_enabled() {
+                if let Ok((online, stale, offline, warm_gap)) =
+                    coord_store.collect_alert_counters(now)
+                {
+                    coord_webhook.evaluate_periodic_counters(online, stale, offline, warm_gap, now);
+                }
+            }
         }
     });
 
-    let state = HubAppState::new(Arc::clone(&store));
+    let state = HubAppState::with_webhook(Arc::clone(&store), webhook);
     let router = build_router(state);
 
     let listener = tokio::net::TcpListener::bind(addr)

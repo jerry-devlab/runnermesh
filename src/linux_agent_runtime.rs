@@ -280,6 +280,7 @@ pub fn run_linux_headless_agent(launch: LinuxAgentLaunchConfig) -> Result<(), St
     if let Some(profile_override) = launch.node_profile_override {
         core.set_runtime_node_profile_override(profile_override);
     }
+    core.attach_budget_ledger_path(launch.state_dir.join("budget-ledger.json"));
 
     let _env_detected = detect_host_environment(
         launch

@@ -153,6 +153,8 @@ pub enum MeshCliSubcommand {
     },
     Metrics,
     Insights,
+    AlertsStatus,
+    AlertsTest,
     DeleteCredential,
 }
 
@@ -782,6 +784,8 @@ fn parse_mesh_cli(arguments: &[String]) -> Result<CliCommand, CliError> {
         }
         ["metrics"] => MeshCliSubcommand::Metrics,
         ["insights"] => MeshCliSubcommand::Insights,
+        ["alerts", "status"] => MeshCliSubcommand::AlertsStatus,
+        ["alerts", "test"] => MeshCliSubcommand::AlertsTest,
         ["delete-credential"] => {
             if credential_key.is_none() {
                 return Err(CliError::Usage);
@@ -1987,6 +1991,39 @@ fn execute_mesh_cli(
                 render_json(&resp)
             } else {
                 Ok(render_fleet_insights_text(&resp))
+            }
+        }
+        MeshCliSubcommand::AlertsStatus => {
+            let lease = resolve_mesh_cli_viewer_token(credential_key)
+                .or_else(|_| resolve_mesh_cli_manager_token(credential_key))?;
+            let resp = client.get_alert_status(&lease).map_err(CliError::Mesh)?;
+            if json {
+                render_json(&resp)
+            } else {
+                Ok(format!(
+                    "mesh alerts enabled={} configured={} signing={} cooldown={}s sent={} failed={} suppressed={}",
+                    resp.enabled,
+                    resp.endpoint_configured,
+                    resp.signing_enabled,
+                    resp.cooldown_secs,
+                    resp.sent_total,
+                    resp.failed_total,
+                    resp.suppressed_cooldown_total
+                ))
+            }
+        }
+        MeshCliSubcommand::AlertsTest => {
+            let lease = resolve_mesh_cli_manager_token(credential_key)?;
+            let resp = client.send_test_alert(&lease).map_err(CliError::Mesh)?;
+            if json {
+                render_json(&resp)
+            } else {
+                Ok(format!(
+                    "mesh alerts test sent={} failed={} last_error={}",
+                    resp.sent_total,
+                    resp.failed_total,
+                    resp.last_error_code.as_deref().unwrap_or("none")
+                ))
             }
         }
         MeshCliSubcommand::InitIdentity { .. }

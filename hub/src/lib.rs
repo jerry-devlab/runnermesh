@@ -11,6 +11,7 @@
 pub mod api;
 pub mod coordinator;
 pub mod db;
+pub mod webhook;
 
 pub const HUB_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const HUB_COMMIT: &str = env!("RUNNERMESH_HUB_BUILD_COMMIT");

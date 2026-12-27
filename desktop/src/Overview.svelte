@@ -1,10 +1,10 @@
 <script lang="ts">
-  import type { FleetBucket, HostMetrics, Inventory, InventorySource, InventoryStatus, Runner, Snapshot } from './bridge'
+  import type { FleetBucket, HostMetrics, Inventory, InventorySource, InventoryStatus, LocalInsightsSummary, Runner, Snapshot } from './bridge'
   import { fleetLabels, fleetOrder, fleetOverview, runnerMemory } from './fleet'
   import { lastScanStatus, scanSources } from './inventory'
 
   let {
-    snapshot, connected, lastObserved, sampleClock, host, inventory, records, services, mode, health,
+    snapshot, connected, lastObserved, sampleClock, host, localInsights, inventory, records, services, mode, health,
     onRunners, onScan, onPolicy, onConnection, reasonText
   }: {
     snapshot?: Snapshot
@@ -12,6 +12,7 @@
     lastObserved?: number
     sampleClock: number
     host: HostMetrics | null
+    localInsights?: LocalInsightsSummary | null
     inventory?: Inventory
     records: Runner[]
     services: InventoryStatus[]
@@ -65,6 +66,24 @@
   const observeOnlyRunners = $derived(
     (snapshot?.runner_resource_controls ?? []).filter((r) => r.effective_state === 'OBSERVE_ONLY').length,
   )
+  const historyDays = $derived(localInsights?.daily_history ?? [])
+  const total7dMin = $derived(Math.floor((localInsights?.total_7d_ci_secs ?? 0) / 60))
+  const maxDaySecs = $derived(Math.max(60, ...historyDays.map((d) => d.ci_busy_secs)))
+  const budgetAlertBanner = $derived.by(() => {
+    if (!connected || !budgetStatus?.enabled) return ''
+    if (budgetStatus.state === 'BUDGET_EXHAUSTED') {
+      return isEn
+        ? 'Daily CI supply budget reached — new admission is paused until local midnight (active jobs are never killed).'
+        : '今日 CI 算力配额已用完 — 已自动暂停接新任务，等待次日重置（绝不强杀活跃任务）。'
+    }
+    if (budgetStatus.state === 'THERMAL_COOLDOWN') {
+      const rem = Math.ceil((budgetStatus.cooldown_remaining_secs ?? 0) / 60)
+      return isEn
+        ? `Thermal cooldown active (${rem}m remaining) — letting workstation cool down without killing active jobs.`
+        : `连续满载散热冷却中（剩余约 ${rem} 分钟）— 暂停接新任务，绝不强杀活跃任务。`
+    }
+    return ''
+  })
 
   const capacity: Record<string, string> = { FULL:'完整容量', THROTTLED:'限量', DRAINED:'已排空', OFFLINE:'离线' }
   const linkNames: Record<string, string> = { CONNECTED:'已连接', CONNECTING:'连接中', DISCONNECTED:'已断开', UNKNOWN:'待核验', NOT_CONFIGURED:'未配置' }
@@ -82,6 +101,10 @@
   </div></div>
   <button type="button" class="primary" onclick={() => onRunners()}>打开 Runner 列表</button>
 </header>
+
+{#if budgetAlertBanner}
+  <p class="notice" role="status" style="margin-bottom:10px">{budgetAlertBanner}</p>
+{/if}
 
 <section class="card fleet-summary" aria-label="在管 Runner 状态">
   <header class="card-head"><h2>{observed ? overview.fleet.length + ' 台在管 Runner' : '在管 Runner'}</h2>{#if observed && !connected}<small>上次已知</small>{/if}</header>
@@ -201,7 +224,24 @@
               {enforcedRunners} {isEn ? 'Enforced' : '强制受控'} · {observeOnlyRunners} {isEn ? 'Observe-Only' : '仅监测'}
             </dd>
           </div>
+          {#if historyDays.length > 0}
+            <div>
+              <dt>{isEn ? '7-Day Persisted CI Total' : '近 7 天累计贡献'}</dt>
+              <dd>{total7dMin}m ({historyDays.length} {isEn ? 'days' : '天'})</dd>
+            </div>
+          {/if}
         </dl>
+        {#if historyDays.length > 0}
+          <svg class="mini-bars" viewBox="0 0 210 38" role="img" aria-label={isEn ? '7-day CI contribution bars' : '近 7 天 CI 贡献柱状图'}>
+            {#each historyDays as day, idx (day.day_key)}
+              {@const h = Math.max(3, Math.round((day.ci_busy_secs / maxDaySecs) * 28))}
+              {@const x = idx * 29 + 4}
+              <rect {x} y={32 - h} width="22" height={h} rx="3" fill="var(--accent)" opacity={idx === historyDays.length - 1 ? 1 : 0.6}>
+                <title>{Math.floor(day.ci_busy_secs / 60)}m · {day.protected_events} protected</title>
+              </rect>
+            {/each}
+          </svg>
+        {/if}
       {:else}
         <p class="muted">{isEn ? 'Waiting for Agent snapshot.' : '等待 Agent 返回状态。'}</p>
       {/if}
@@ -228,6 +268,7 @@
   .attention-row strong, .attention-row small { display: block; overflow-wrap: anywhere; }
   .attention-state, .source-link { color: var(--warning); }
   .attention-state { flex: none; font-size: 12px; }
+  .mini-bars { width: 100%; max-width: 220px; height: 38px; margin-top: 4px; display: block; }
   @media (max-width: 850px) { .overview-grid { grid-template-columns: minmax(0, 1fr); } }
   @media (max-width: 560px) { .fleet-statuses { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
 </style>

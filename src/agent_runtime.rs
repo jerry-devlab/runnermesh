@@ -279,6 +279,11 @@ pub fn assemble_installed_core(
     if let Some(backend) = multi_runner_backend {
         core.set_multi_runner_backend(backend);
     }
+    let ledger_path = config_path
+        .parent()
+        .map(|parent| parent.join("budget-ledger.json"))
+        .unwrap_or_else(|| PathBuf::from("budget-ledger.json"));
+    core.attach_budget_ledger_path(ledger_path);
     Ok(core)
 }
 
