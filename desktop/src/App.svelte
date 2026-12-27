@@ -6,8 +6,9 @@
   import AutoPolicyPanel from './AutoPolicyPanel.svelte'
   import MeshPanel from './MeshPanel.svelte'
   import ResourcePolicyPanel from './ResourcePolicyPanel.svelte'
+  import WorkflowPanel from './WorkflowPanel.svelte'
   import { cachedInventory, call, checkForUpdates, hostMetrics, isSandbox, runnerSetupScaffold, takeTrayNavigation, traySnapshot } from './bridge'
-  import type { Action, Candidate, Doctor, FleetBucket, HostMetrics, Inventory, InventorySource, InventoryStatus, Locations, ResourceSample, Runner, RunnerOnboardingReport, RunnerSetupReport, Snapshot, TraySnapshot, UiPreferences, UpdateCheckResult } from './bridge'
+  import type { Action, Candidate, Doctor, FleetBucket, HostMetrics, Inventory, InventorySource, InventoryStatus, LocalInsightsSummary, Locations, ResourceSample, Runner, RunnerOnboardingReport, RunnerSetupReport, Snapshot, TraySnapshot, UiPreferences, UpdateCheckResult } from './bridge'
   import { fleetBucket, fleetLabels, fleetOrder, runnerDisplayState } from './fleet'
   import { inventoryRevision, lastRetryStatus, lastScanStatus, observationReasons as collectObservationReasons, scanSources, scanStatus } from './inventory'
 
@@ -18,6 +19,7 @@
     { name: 'discover', label: '发现与接管', icon: 'M8 4H4v4m12-4h4v4M4 16v4h4m12-4v4h-4M7 12h10' },
     { name: 'auto-policy', label: '自动策略', icon: 'M12 3l2.2 4.5 5 .7-3.6 3.5.9 5-4.5-2.4-4.5 2.4.9-5-3.6-3.5 5-.7z' },
     { name: 'policy', label: '资源策略', icon: 'M4 7h16M4 12h16M4 17h16M8 5v4m8 1v4m-6 1v4' },
+    { name: 'workflow', label: '工作流安全', icon: 'M12 3l7 3v5c0 4.5-3 8.3-7 10-4-1.7-7-5.5-7-10V6l7-3z M9 12l2 2 4-4' },
     { name: 'activity', label: '操作轨迹', icon: 'M2 12h5l3-7 4 14 3-7h5' },
     { name: 'connection', label: '连接与诊断', icon: 'M9 12h6m-6-4H7a4 4 0 0 0 0 8h2m6-8h2a4 4 0 0 1 0 8h-2' },
     { name: 'settings', label: '设置与外观', icon: 'M12 2v3m0 14v3M2 12h3m14 0h3M5 5l2 2m10 10 2 2M19 5l-2 2M7 17l-2 2M12 7a5 5 0 1 0 0 10 5 5 0 0 0 0-10z' },
@@ -75,6 +77,7 @@
   let lastObserved = $state<number>()
   let sampleClock = $state(Date.now())
   let host = $state<HostMetrics | null>(null)
+  let localInsights = $state<LocalInsightsSummary | null>(null)
   let highlightedSource = $state<InventorySource>()
   let retryingSource = $state<InventorySource>()
   let connectionProblem = $state('')
@@ -224,7 +227,12 @@
     try {
       applyView(await traySnapshot())
       if (disposed || busy) return
-      if (page === 'overview') host = await hostMetrics().catch(() => null)
+      if (page === 'overview') {
+        host = await hostMetrics().catch(() => null)
+        if (connected) {
+          localInsights = await call({ action: 'local-insights' }, 'local-insights').catch(() => localInsights)
+        }
+      }
       if (page === 'discover' && connected) await refreshInventory().catch(() => {})
     } catch (error) {
       if (!disposed) { connected = false; connectionProblem = explain(error) }
@@ -726,12 +734,14 @@
         {:else}<p class="muted">选择发现结果以检查。</p>{/if}</div></section>
       </div>
     {:else if page === 'overview'}
-      <Overview {snapshot} {connected} {lastObserved} {sampleClock} {host} inventory={hostInventory}
+      <Overview {snapshot} {connected} {lastObserved} {sampleClock} {host} {localInsights} inventory={hostInventory}
         records={rows} services={Object.values(registeredStatuses)}
         mode={modes.find(([key]) => key === snapshot?.user_mode)?.[1] ?? snapshot?.user_mode}
         health={snapshot ? format(snapshot.health) : undefined}
         onRunners={openRunners} onScan={openScan} onPolicy={() => go('policy')} onConnection={() => go('connection')}
         reasonText={(code) => observationReasons[code] ?? code}/>
+    {:else if page === 'workflow'}
+      <WorkflowPanel {snapshot} />
     {:else if page === 'mesh'}
       <header class="heading"><div><h1>{snapshot?.effective_ui_preferences.locale === 'en-US' ? 'Mesh Observation' : '网格观测 (Mesh)'}</h1><p>{snapshot?.effective_ui_preferences.locale === 'en-US' ? 'Read-only fleet observation from a headless RunnerMesh Hub (works with or without a local Agent).' : '只读查看无头 RunnerMesh Hub 聚合的节点状态与有限历史（支持无本机 Agent 的纯管理模式）。'}</p></div></header>
       <MeshPanel {snapshot} {connected} {busy} onRun={run} />

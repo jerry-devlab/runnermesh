@@ -30,6 +30,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     db::{now_unix_ms, HubStore, HubStoreError},
+    webhook::WebhookDispatcher,
     HUB_COMMIT, HUB_VERSION,
 };
 
@@ -91,6 +92,7 @@ impl RateLimiter {
 
 pub struct HubAppState {
     pub store: Arc<HubStore>,
+    pub webhook: Arc<WebhookDispatcher>,
     pub rate_limiter: RateLimiter,
     pub clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     pub started_at_unix_ms: u64,
@@ -98,9 +100,14 @@ pub struct HubAppState {
 
 impl HubAppState {
     pub fn new(store: Arc<HubStore>) -> Arc<Self> {
+        Self::with_webhook(store, Arc::new(WebhookDispatcher::disabled()))
+    }
+
+    pub fn with_webhook(store: Arc<HubStore>, webhook: Arc<WebhookDispatcher>) -> Arc<Self> {
         let started_at_unix_ms = now_unix_ms();
         Arc::new(Self {
             store,
+            webhook,
             rate_limiter: RateLimiter::new(60, 4.0),
             clock: Arc::new(now_unix_ms),
             started_at_unix_ms,
@@ -114,6 +121,7 @@ impl HubAppState {
         let started_at_unix_ms = (clock)();
         Arc::new(Self {
             store,
+            webhook: Arc::new(WebhookDispatcher::disabled()),
             rate_limiter: RateLimiter::new(120, 20.0),
             clock,
             started_at_unix_ms,
@@ -198,6 +206,8 @@ pub fn build_router(state: Arc<HubAppState>) -> Router {
         )
         .route("/api/v1/metrics", get(get_metrics))
         .route("/api/v1/insights", get(get_insights))
+        .route("/api/v1/alerts/status", get(get_alerts_status))
+        .route("/api/v1/alerts/test", post(post_alerts_test))
         .layer(DefaultBodyLimit::max(MAX_SNAPSHOT_PAYLOAD_BYTES))
         .with_state(state)
 }
@@ -486,6 +496,13 @@ async fn post_command_receipt(
     let rec = state
         .store
         .submit_command_receipt(&principal, &id, &receipt, now)?;
+    if matches!(
+        rec.status,
+        runnermesh_protocol::MeshCommandStatus::Failed
+            | runnermesh_protocol::MeshCommandStatus::Rejected
+    ) {
+        state.webhook.notify_command_failed(now);
+    }
     Ok(Json(rec))
 }
 
@@ -663,6 +680,53 @@ async fn get_insights(
     let principal = authenticate_with_rate_limit(&state, token, now)?;
     let insights = state.store.collect_fleet_insights(&principal, now)?;
     Ok(Json(insights))
+}
+
+/// Authenticated redacted webhook alert status (`viewer-read` or `manager-control`).
+async fn get_alerts_status(
+    State(state): State<Arc<HubAppState>>,
+    headers: HeaderMap,
+    Query(raw_q): Query<HashMap<String, String>>,
+) -> Result<Json<runnermesh_protocol::HubAlertStatusResponse>, ApiError> {
+    reject_query_secrets(&raw_q)?;
+    let token = extract_bearer(&headers)?;
+    let now = (state.clock)();
+    let principal = authenticate_with_rate_limit(&state, token, now)?;
+    if !principal.scope.can_read_fleet() {
+        return Err(ApiError {
+            status: StatusCode::FORBIDDEN,
+            code: "hub-viewer-read-scope-required",
+        });
+    }
+    Ok(Json(state.webhook.status()))
+}
+
+/// Explicit manager-triggered redacted webhook test alert (`manager-control` scope ONLY).
+async fn post_alerts_test(
+    State(state): State<Arc<HubAppState>>,
+    headers: HeaderMap,
+    Query(raw_q): Query<HashMap<String, String>>,
+) -> Result<Json<runnermesh_protocol::HubAlertStatusResponse>, ApiError> {
+    reject_query_secrets(&raw_q)?;
+    let token = extract_bearer(&headers)?;
+    let now = (state.clock)();
+    let principal = authenticate_with_rate_limit(&state, token, now)?;
+    if principal.scope != crate::db::CredentialScope::ManagerControl {
+        return Err(ApiError {
+            status: StatusCode::FORBIDDEN,
+            code: "hub-manager-control-scope-required",
+        });
+    }
+    let (online, stale, offline, warm_gap) = state.store.collect_alert_counters(now)?;
+    let status = state
+        .webhook
+        .send_test_alert(online, stale, offline, warm_gap, now)
+        .await
+        .map_err(|code| ApiError {
+            status: StatusCode::CONFLICT,
+            code,
+        })?;
+    Ok(Json(status))
 }
 
 #[cfg(test)]
@@ -1507,6 +1571,56 @@ mod tests {
         assert_eq!(insights.window_24h.busy_runner_samples, 1);
         assert_eq!(insights.window_24h.admitted_idle_runner_samples, 1);
         assert_eq!(insights.window_24h.busy_sample_ratio_percent, Some(50));
+
+        // 4. Alerts endpoints: unauth -> 401; node-write -> 403; viewer -> 200 status, 403 test; manager -> 409 disabled test.
+        let (st, _) = send_json(&app, Method::GET, "/api/v1/alerts/status", None, None).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+        let (st, _) = send_json(
+            &app,
+            Method::GET,
+            "/api/v1/alerts/status",
+            Some(&reg.node_token),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        let (st, al_body) = send_json(
+            &app,
+            Method::GET,
+            "/api/v1/alerts/status",
+            Some(&viewer.viewer_token),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let al: runnermesh_protocol::HubAlertStatusResponse =
+            serde_json::from_str(&al_body).unwrap();
+        assert!(!al.enabled);
+
+        let (st, _) = send_json(
+            &app,
+            Method::POST,
+            "/api/v1/alerts/test",
+            Some(&viewer.viewer_token),
+            Some("{}".to_owned()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        let mgr = store.provision_manager("m1", None, now).unwrap();
+        let (st, _) = send_json(
+            &app,
+            Method::POST,
+            "/api/v1/alerts/test",
+            Some(&mgr.manager_token),
+            Some("{}".to_owned()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT);
+
+        // Disabled coordination policy MUST NOT report a positive warm_gap for alerts.
+        let (_online, _stale, _offline, warm_gap) = store.collect_alert_counters(now).unwrap();
+        assert_eq!(warm_gap, 0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -20,7 +20,7 @@ shasum -a 256 -c SHA256SUMS
 
 # 2. Install binaries & default config
 mkdir -p ~/.local/bin ~/.config/runnermesh ~/.local/state/runnermesh
-tar -xzf runnermesh-node-1.3.0-macos-arm64.tar.gz
+tar -xzf runnermesh-node-1.4.0-macos-arm64.tar.gz
 install -m 0755 runnermesh-agent runnermesh ~/.local/bin/
 cp -n config.example.json ~/.config/runnermesh/agent.json
 

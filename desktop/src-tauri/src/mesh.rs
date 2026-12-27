@@ -18,9 +18,9 @@ use runnermesh::{
     runnermesh_protocol::{
         looks_like_secret, CoordinationPolicy, CoordinationStatusResponse,
         CreateRemoteCommandRequest, EvaluateCoordinationResponse, FleetInsightsResponse,
-        HubHealthResponse, MeshNodeHistoryResponse, MeshNodeView, MeshNodesListResponse,
-        MeshRemoteCommandKind, MeshRemoteCommandRecord, NodeCommandsListResponse,
-        DEFAULT_COMMAND_TTL_SECS, MESH_PROTOCOL_SCHEMA_VERSION,
+        HubAlertStatusResponse, HubHealthResponse, MeshNodeHistoryResponse, MeshNodeView,
+        MeshNodesListResponse, MeshRemoteCommandKind, MeshRemoteCommandRecord,
+        NodeCommandsListResponse, DEFAULT_COMMAND_TTL_SECS, MESH_PROTOCOL_SCHEMA_VERSION,
     },
     save_viewer_config_file, validate_owned_mesh_credential_key, AgentCommand, AgentResponse,
     MeshHttpClient, MeshViewerConfig, NodeEnrollmentReceipt, PreparedNodeIdentity,
@@ -623,6 +623,22 @@ pub async fn mesh_insights(
             MeshHttpClient::new(&hub_url, allow_insecure_loopback).map_err(|e| e.to_string())?;
         let lease = resolve_viewer_lease(&credential_key)?;
         client.get_fleet_insights(&lease).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn mesh_alerts_status(
+    hub_url: String,
+    credential_key: String,
+    allow_insecure_loopback: bool,
+) -> Result<HubAlertStatusResponse, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let client =
+            MeshHttpClient::new(&hub_url, allow_insecure_loopback).map_err(|e| e.to_string())?;
+        let lease = resolve_viewer_lease(&credential_key)?;
+        client.get_alert_status(&lease).map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?

@@ -1,0 +1,185 @@
+name: Release Assemble (Manual 6-Platform Bundle)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Exact SemVer version (must match Cargo.toml and artifacts)"
+        required: true
+      ci_run_id:
+        description: "Exact post-merge main CI workflow run ID (5 Windows/Linux bundles)"
+        required: true
+      macos_run_id:
+        description: "Exact post-merge main macOS ARM64 Node workflow run ID"
+        required: true
+      create_draft_release:
+        description: "Create a GitHub DRAFT Release (never auto-publishes without Owner review)"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  assemble:
+    name: Verify & Assemble 6-Platform Release Bundle
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      - name: Validate single-source version consistency
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          python3 tools/quality/version_sync_check.py .
+          actual_ver="$(python3 -c 'import pathlib, re; print(re.search(r"(?ms)^\[package\]\s+.*?^version\s*=\s*\"([^\"]+)\"", pathlib.Path("Cargo.toml").read_text()).group(1))')"
+          if [ "$actual_ver" != "$INPUT_VERSION" ]; then
+            echo "Input version ($INPUT_VERSION) does not match Cargo.toml ($actual_ver)" >&2
+            exit 1
+          fi
+
+      - name: Download & cryptographically verify all 6 exact-commit hosted artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VER: ${{ inputs.version }}
+          CI_RUN: ${{ inputs.ci_run_id }}
+          MAC_RUN: ${{ inputs.macos_run_id }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          case "$CI_RUN" in ''|*[!0-9]*) echo "invalid ci_run_id" >&2; exit 1;; esac
+          case "$MAC_RUN" in ''|*[!0-9]*) echo "invalid macos_run_id" >&2; exit 1;; esac
+
+          mkdir -p dist-stage/raw dist-stage/release
+          gh run download "$CI_RUN" -n "runnermesh-desktop-${VER}-windows-x64-${HEAD_SHA}" -D dist-stage/raw/win
+          gh run download "$CI_RUN" -n "runnermesh-hub-${VER}-linux-x64-${HEAD_SHA}" -D dist-stage/raw/hub-x64
+          gh run download "$CI_RUN" -n "runnermesh-node-${VER}-linux-x64-${HEAD_SHA}" -D dist-stage/raw/node-x64
+          gh run download "$CI_RUN" -n "runnermesh-hub-${VER}-linux-arm64-${HEAD_SHA}" -D dist-stage/raw/hub-arm64
+          gh run download "$CI_RUN" -n "runnermesh-node-${VER}-linux-arm64-${HEAD_SHA}" -D dist-stage/raw/node-arm64
+          gh run download "$MAC_RUN" -n "runnermesh-node-${VER}-macos-arm64-${HEAD_SHA}" -D dist-stage/raw/node-mac
+
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, shutil
+
+          ver = os.environ["VER"]
+          sha = os.environ["HEAD_SHA"]
+          raw_root = pathlib.Path("dist-stage/raw")
+          out_root = pathlib.Path("dist-stage/release")
+
+          def sha256_file(p: pathlib.Path) -> str:
+              h = hashlib.sha256()
+              with p.open("rb") as f:
+                  for chunk in iter(lambda: f.read(65536), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          prov_files = sorted(raw_root.glob("*/*.provenance.json"))
+          assert len(prov_files) == 6, f"expected 6 provenance files, got {len(prov_files)}"
+          for pf in prov_files:
+              data = json.loads(pf.read_text(encoding="utf-8"))
+              p = data["provenance"]
+              assert p["version"] == ver, f"version mismatch in {pf}"
+              assert p["commit"] == sha, f"commit mismatch in {pf}"
+              archive_name = data["archive"]
+              assert pathlib.Path(archive_name).name == archive_name, f"invalid archive basename in {pf}"
+              arch = pf.parent / archive_name
+              assert sha256_file(arch) == data["archive_sha256"].lower(), f"archive sha mismatch in {pf}"
+              verified_names = {archive_name, pf.name}
+
+              if "operator_helper" in data and "operator_helper_sha256" in data:
+                  helper_name = data["operator_helper"]
+                  assert pathlib.Path(helper_name).name == helper_name, f"invalid helper basename in {pf}"
+                  assert sha256_file(pf.parent / helper_name) == data["operator_helper_sha256"].lower(), f"helper sha mismatch in {pf}"
+                  verified_names.add(helper_name)
+
+              for sha_file in sorted(pf.parent.glob("*.sha256")):
+                  line = sha_file.read_text(encoding="utf-8").strip()
+                  parts = line.split()
+                  assert len(parts) >= 2, f"malformed sidecar {sha_file}"
+                  expected_digest = parts[0].lower()
+                  target_name = sha_file.name[:-len(".sha256")]
+                  target_path = pf.parent / target_name
+                  assert target_path.is_file(), f"missing target for {sha_file}"
+                  assert sha256_file(target_path) == expected_digest, f"sidecar sha mismatch for {target_name}"
+                  verified_names.add(target_name)
+                  verified_names.add(sha_file.name)
+
+              sums_file = pf.parent / "SHA256SUMS"
+              if sums_file.is_file():
+                  for line in sums_file.read_text(encoding="utf-8").splitlines():
+                      line = line.strip()
+                      if not line:
+                          continue
+                      digest, fname = line.split(None, 1)
+                      fname = fname.lstrip("*").strip()
+                      assert pathlib.Path(fname).name == fname, f"invalid SHA256SUMS name {fname}"
+                      assert sha256_file(pf.parent / fname) == digest.lower(), f"SHA256SUMS mismatch for {fname}"
+                      verified_names.add(fname)
+
+              for item in sorted(pf.parent.iterdir()):
+                  if item.is_file() and item.name != "SHA256SUMS":
+                      assert item.name in verified_names, f"unverified artifact file {item} in {pf.parent}"
+                      shutil.copy2(item, out_root / item.name)
+          print("ALL_6_PROVENANCES_AND_FILES_VERIFIED=PASS")
+          PY
+
+          python3 tools/release/generate_sbom.py \
+            --repo-root . \
+            --version "$VER" \
+            --commit "$HEAD_SHA" \
+            --output "dist-stage/release/runnermesh-${VER}-sbom.cdx.json"
+
+          (
+            cd dist-stage/release
+            LC_ALL=C ls -1 | LC_ALL=C sort | xargs sha256sum > ../SHA256SUMS
+            mv ../SHA256SUMS ./SHA256SUMS
+            sha256sum -c SHA256SUMS
+          )
+          cat dist-stage/release/SHA256SUMS
+
+      - name: Upload assembled 6-platform release bundle + SBOM
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: runnermesh-release-assembled-${{ inputs.version }}-${{ github.sha }}
+          path: dist-stage/release/
+          if-no-files-found: error
+          retention-days: 30
+
+  draft_release:
+    name: Create Draft GitHub Release (Optional)
+    needs: assemble
+    if: ${{ inputs.create_draft_release == true }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Download assembled bundle, re-verify SHA256SUMS, and create Draft Release (never auto-published)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          VER: ${{ inputs.version }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist-stage/release
+          gh run download "$RUN_ID" -R "$GH_REPO" -n "runnermesh-release-assembled-${VER}-${HEAD_SHA}" -D dist-stage/release
+          (
+            cd dist-stage/release
+            sha256sum -c SHA256SUMS
+          )
+          gh release create "v${VER}" dist-stage/release/* \
+            -R "$GH_REPO" \
+            --draft \
+            --target "$HEAD_SHA" \
+            --title "RunnerMesh v${VER}" \
+            --notes "Draft 6-platform release assembled from verified commit ${HEAD_SHA} with consolidated SHA256SUMS and CycloneDX 1.5 SBOM. Review before publishing."

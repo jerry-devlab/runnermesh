@@ -7,6 +7,7 @@ pub mod agent_runtime;
 mod async_admission;
 mod auto_policy;
 pub mod budget_guard;
+pub mod budget_ledger;
 mod cli;
 mod credential;
 mod github_transport;
@@ -126,9 +127,13 @@ pub use auto_policy::{
     MIN_PRESSURE_THRESHOLD_PERCENT, MIN_PROTECT_DEBOUNCE_SECONDS, MIN_RESUME_REVERIFY_SECONDS,
 };
 pub use budget_guard::{
-    SupplyBudgetConfig, SupplyBudgetState, SupplyBudgetStatus, SupplyBudgetTracker,
+    local_day_key, SupplyBudgetConfig, SupplyBudgetState, SupplyBudgetStatus, SupplyBudgetTracker,
     DEFAULT_COOLDOWN_MINUTES, DEFAULT_DAILY_CI_MINUTES_BUDGET, DEFAULT_MAX_CONTINUOUS_BUSY_MINUTES,
     MAX_CONTINUOUS_BUSY_MINUTES, MAX_COOLDOWN_MINUTES, MAX_DAILY_CI_MINUTES_BUDGET,
+};
+pub use budget_ledger::{
+    load_budget_ledger, save_budget_ledger, DailyContributionRecord, LocalContributionLedger,
+    BUDGET_LEDGER_SCHEMA_VERSION, MAX_LEDGER_DAYS,
 };
 pub use cli::{execute_cli, parse_cli, AgentTransport, CliCommand, CliError, LocalAgentTransport};
 #[cfg(windows)]
@@ -180,8 +185,8 @@ pub use hux_sandbox::{
     assert_registry_intent_round_trip, prepare_two_runner_sandbox, HuxSandboxLayout,
 };
 pub use insights::{
-    build_local_insights, render_local_insights_text, LocalInsightsSummary,
-    LOCAL_INSIGHTS_SCHEMA_VERSION,
+    build_local_insights, build_local_insights_with_ledger, render_local_insights_text,
+    LocalInsightsSummary, LOCAL_INSIGHTS_SCHEMA_VERSION,
 };
 #[cfg(windows)]
 pub use installation::WindowsUserStartupBackend;

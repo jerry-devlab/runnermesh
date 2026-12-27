@@ -442,6 +442,31 @@ impl MeshHttpClient {
             .map_err(|_| MeshClientError::InvalidResponse("hub-invalid-json"))
     }
 
+    /// Fetches authenticated redacted webhook alert status (`viewer-read` or `manager-control`).
+    pub fn get_alert_status(
+        &self,
+        bearer: &CredentialLease,
+    ) -> Result<runnermesh_protocol::HubAlertStatusResponse, MeshClientError> {
+        let bytes = self.request("GET", "/api/v1/alerts/status", Some(bearer), None)?;
+        serde_json::from_slice(&bytes)
+            .map_err(|_| MeshClientError::InvalidResponse("hub-invalid-json"))
+    }
+
+    /// Triggers one redacted Hub webhook test alert (`manager-control` scope ONLY).
+    pub fn send_test_alert(
+        &self,
+        manager_bearer: &CredentialLease,
+    ) -> Result<runnermesh_protocol::HubAlertStatusResponse, MeshClientError> {
+        let bytes = self.request(
+            "POST",
+            "/api/v1/alerts/test",
+            Some(manager_bearer),
+            Some(b"{}"),
+        )?;
+        serde_json::from_slice(&bytes)
+            .map_err(|_| MeshClientError::InvalidResponse("hub-invalid-json"))
+    }
+
     fn request(
         &self,
         method: &str,

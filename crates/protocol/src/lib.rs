@@ -1074,6 +1074,50 @@ pub struct FleetInsightsResponse {
     pub coordination_7d: FleetCoordinationInsights,
 }
 
+/// Sanitized Hub outbound webhook alert event categories (v1.4).
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum HubAlertEventType {
+    NodeOffline,
+    WarmDeficit,
+    CommandFailed,
+    Test,
+}
+
+/// Strictly redacted outbound webhook payload (ZERO hostnames, node IDs, aliases, paths, or secrets).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct HubAlertPayload {
+    pub schema_version: u32,
+    pub event_type: HubAlertEventType,
+    pub severity: String,
+    pub occurred_at_unix_ms: u64,
+    pub online_nodes: usize,
+    pub stale_nodes: usize,
+    pub offline_nodes: usize,
+    pub warm_gap: i64,
+    pub summary: String,
+}
+
+/// Authenticated redacted status response for `GET /api/v1/alerts/status` & `POST /api/v1/alerts/test`.
+/// NEVER includes the raw webhook URL or signing secret.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct HubAlertStatusResponse {
+    pub schema_version: u32,
+    pub enabled: bool,
+    pub endpoint_configured: bool,
+    pub signing_enabled: bool,
+    pub cooldown_secs: u64,
+    pub sent_total: u64,
+    pub failed_total: u64,
+    pub suppressed_cooldown_total: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_event_type: Option<HubAlertEventType>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_sent_at_unix_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error_code: Option<String>,
+}
+
 /// Lifecycle state of one typed v0.4-B remote management command.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]

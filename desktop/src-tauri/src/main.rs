@@ -465,6 +465,34 @@ async fn runner_setup_scaffold(
     .map_err(|err| err.to_string())?
 }
 
+#[tauri::command]
+async fn workflow_audit_path(path: String) -> Result<runnermesh::WorkflowAuditReport, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        runnermesh::audit_workflow_path(std::path::Path::new(&path))
+    })
+    .await
+    .map_err(|err| err.to_string())?
+}
+
+#[tauri::command]
+async fn workflow_init_templates(
+    connection: tauri::State<'_, DesktopConnection>,
+    output_dir: String,
+    preset: String,
+    force: bool,
+) -> Result<runnermesh::WorkflowInitReport, String> {
+    if connection.sandbox {
+        return Err("workflow init writes are disabled in sandbox mode".to_owned());
+    }
+    let parsed_preset = runnermesh::WorkflowInitPreset::parse(&preset)
+        .ok_or_else(|| format!("unsupported workflow preset: {preset}"))?;
+    tauri::async_runtime::spawn_blocking(move || {
+        runnermesh::init_workflow_templates(std::path::Path::new(&output_dir), parsed_preset, force)
+    })
+    .await
+    .map_err(|err| err.to_string())?
+}
+
 fn main() {
     let connection = DesktopConnection::from_args().expect("valid desktop arguments");
     let mut builder = tauri::Builder::default();
@@ -565,8 +593,11 @@ fn main() {
             mesh::mesh_update_coordination_policy,
             mesh::mesh_evaluate_coordination,
             mesh::mesh_insights,
+            mesh::mesh_alerts_status,
             check_for_updates,
-            runner_setup_scaffold
+            runner_setup_scaffold,
+            workflow_audit_path,
+            workflow_init_templates
         ])
         .run(tauri::generate_context!())
         .expect("start RunnerMesh desktop");
