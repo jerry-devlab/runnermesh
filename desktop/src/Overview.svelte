@@ -2,10 +2,12 @@
   import type { FleetBucket, HostMetrics, Inventory, InventorySource, InventoryStatus, LocalInsightsSummary, Runner, Snapshot } from './bridge'
   import { fleetLabels, fleetOrder, fleetOverview, runnerMemory } from './fleet'
   import { lastScanStatus, scanSources } from './inventory'
+  import { playCuffTick } from './cuffAudio'
+  import { scrambleDecode } from './cuffMotion'
 
   let {
     snapshot, connected, lastObserved, sampleClock, host, localInsights, inventory, records, services, mode, health,
-    onRunners, onScan, onPolicy, onConnection, reasonText
+    onRunners, onScan, onPolicy, onConnection, onMesh, reasonText
   }: {
     snapshot?: Snapshot
     connected: boolean
@@ -22,6 +24,7 @@
     onScan: (source?: InventorySource) => void
     onPolicy: () => void
     onConnection: () => void
+    onMesh?: () => void
     reasonText: (code: string) => string
   } = $props()
 
@@ -55,64 +58,160 @@
   const budgetPct = $derived(
     budgetStatus && budgetStatus.daily_budget_secs > 0
       ? Math.min(100, Math.round((budgetStatus.daily_used_secs * 100) / budgetStatus.daily_budget_secs))
-      : null,
+      : 0,
   )
+  const cpuPct = $derived(Math.max(0, Math.min(100, host?.cpu_percent ?? 0)))
+  const RING_CIRC = 188.5 // 2 * pi * 30
+  const budgetDashOffset = $derived(RING_CIRC - (RING_CIRC * budgetPct) / 100)
+  const cpuDashOffset = $derived(RING_CIRC - (RING_CIRC * cpuPct) / 100)
+
   const protectedEvents = $derived((snapshot?.policy_history ?? []).filter((e) => !e.allow_new_work))
   const enforcedRunners = $derived(
     (snapshot?.runner_resource_controls ?? []).filter(
       (r) => r.effective_state === 'ENFORCED' || r.effective_state === 'PARTIALLY_ENFORCED',
     ).length,
   )
-  const observeOnlyRunners = $derived(
-    (snapshot?.runner_resource_controls ?? []).filter((r) => r.effective_state === 'OBSERVE_ONLY').length,
-  )
   const historyDays = $derived(localInsights?.daily_history ?? [])
   const total7dMin = $derived(Math.floor((localInsights?.total_7d_ci_secs ?? 0) / 60))
   const maxDaySecs = $derived(Math.max(60, ...historyDays.map((d) => d.ci_busy_secs)))
+  const meshConnected = $derived(snapshot?.mesh_status?.state === 'CONNECTED')
+  const zenActive = $derived(snapshot?.zen === 'enabled')
+  const admitting = $derived(Boolean(connected && snapshot?.admission.allow_new_work && !zenActive))
+
   const budgetAlertBanner = $derived.by(() => {
-    if (!connected || !budgetStatus?.enabled) return ''
+    if (!connected) return ''
+    if (zenActive) {
+      return isEn
+        ? '/// ZEN ISOLATION ACTIVE — Highest-priority override severing new CI admission; active Workers finish undisturbed.'
+        : '/// ZEN 静默隔离已生效 — 最高优先级阻断一切新 CI 接单，现役构建零中断。'
+    }
+    if (!budgetStatus?.enabled) return ''
     if (budgetStatus.state === 'BUDGET_EXHAUSTED') {
       return isEn
-        ? 'Daily CI supply budget reached — new admission is paused until local midnight (active jobs are never killed).'
-        : '今日 CI 算力配额已用完 — 已自动暂停接新任务，等待次日重置（绝不强杀活跃任务）。'
+        ? '/// CHIRAL QUOTA REACHED — New admission paused until local reset (active Workers never killed).'
+        : '/// 今日开罗尔算力配额已满 — 已优雅暂停新任务准入，等待次日重置（零强杀保护）。'
     }
     if (budgetStatus.state === 'THERMAL_COOLDOWN') {
       const rem = Math.ceil((budgetStatus.cooldown_remaining_secs ?? 0) / 60)
       return isEn
-        ? `Thermal cooldown active (${rem}m remaining) — letting workstation cool down without killing active jobs.`
-        : `连续满载散热冷却中（剩余约 ${rem} 分钟）— 暂停接新任务，绝不强杀活跃任务。`
+        ? `/// TIMEFALL THERMAL COOLDOWN (${rem}m left) — Resting workstation without interrupting active jobs.`
+        : `/// 时间雨散热冷却中（剩余约 ${rem} 分钟）— 暂停新接单降温，活跃任务零中断。`
     }
     return ''
   })
 
-  const capacity: Record<string, string> = { FULL:'完整容量', THROTTLED:'限量', DRAINED:'已排空', OFFLINE:'离线' }
-  const linkNames: Record<string, string> = { CONNECTED:'已连接', CONNECTING:'连接中', DISCONNECTED:'已断开', UNKNOWN:'待核验', NOT_CONFIGURED:'未配置' }
-  const clock = (time: number) => new Date(time).toLocaleTimeString('zh-CN', { hour12: false })
-  const date = (time: number) => new Date(time).toLocaleString('zh-CN', { hour12: false })
+  const capacity: Record<string, string> = { FULL: '完整容量', THROTTLED: '限频守护', DRAINED: '已排空', OFFLINE: '离线' }
+  const linkNames: Record<string, string> = { CONNECTED: '已连接', CONNECTING: '连接中', DISCONNECTED: '已断开', UNKNOWN: '待核验', NOT_CONFIGURED: '未配置' }
+  const clock = (t: number) => new Date(t).toLocaleTimeString('zh-CN', { hour12: false })
+  const date = (t: number) => new Date(t).toLocaleString('zh-CN', { hour12: false })
   const mib = (bytes: number) => `${(bytes / 1048576).toFixed(1)} MiB`
   const gib = (bytes: number) => `${(bytes / 1073741824).toFixed(1)} GiB`
 </script>
 
 <header class="heading">
-  <div><h1>概览</h1><div class="overview-context">
-    <button type="button" class="subtle connection-chip" class:online={connected} onclick={onConnection}>{connected ? 'Agent 在线' : observed ? 'Agent 离线' : '等待 Agent 连接'}</button>
-    {#if mode}<small>{mode}{snapshot?.zen === 'enabled' ? ' · Zen' : ''}{health ? ' · ' + health : ''}</small>{/if}
-    {#if lastObserved}<small>{connected ? '状态更新于' : '上次收到状态'} {clock(lastObserved)}</small>{/if}
-  </div></div>
-  <button type="button" class="primary" onclick={() => onRunners()}>打开 Runner 列表</button>
+  <div>
+    <div class="ds-kicker" use:scrambleDecode={connected ? 'UCA // KNOT.TERMINAL.ONLINE' : 'UCA // KNOT.AWAITING.LINK'}>
+      {connected ? 'UCA // KNOT.TERMINAL.ONLINE' : 'UCA // KNOT.AWAITING.LINK'}
+    </div>
+    <h1>{isEn ? 'Overview' : '概览'}</h1>
+    <div class="overview-context">
+      <button type="button" class="subtle connection-chip" class:online={connected} onmouseenter={playCuffTick} onclick={onConnection}>
+        {connected ? 'Agent 在线' : observed ? 'Agent 离线' : '等待 Agent 连接'}
+      </button>
+      {#if mode}<small>{mode}{zenActive ? ' · ZEN' : ''}{health ? ' · ' + health : ''}</small>{/if}
+      {#if lastObserved}<small>{connected ? (isEn ? 'SYNC' : '同步于') : (isEn ? 'LAST' : '上次')} {clock(lastObserved)}</small>{/if}
+    </div>
+  </div>
+  <button type="button" class="primary" onmouseenter={playCuffTick} onclick={() => onRunners()}>
+    {isEn ? 'PORTER UNITS' : '打开 Runner 列表'}
+  </button>
+  <div class="ds-strands-bar" aria-hidden="true">
+    <span class="ds-strand-drop"></span>
+    <span class="ds-strand-drop tall"></span>
+    <span class="ds-strand-drop short"></span>
+    <span class="ds-strand-drop"></span>
+  </div>
 </header>
 
 {#if budgetAlertBanner}
-  <p class="notice" role="status" style="margin-bottom:10px">{budgetAlertBanner}</p>
+  <p class="notice hazard-banner mb-sm" role="status">{budgetAlertBanner}</p>
 {/if}
 
-<section class="card fleet-summary" aria-label="在管 Runner 状态">
-  <header class="card-head"><h2>{observed ? overview.fleet.length + ' 台在管 Runner' : '在管 Runner'}</h2>{#if observed && !connected}<small>上次已知</small>{/if}</header>
+<!-- Diegetic Chiral Strand Live Topology Strip -->
+<section class="card ds-topo-frame mb-sm" aria-label={isEn ? 'Chiral Strand Topology' : '开罗尔算力连接拓扑'}>
+  <header class="card-head">
+    <h2>{observed ? overview.fleet.length + ' 台在管 Runner' : '在管 Runner'}</h2>
+    <div class="actions">
+      <span class="mono-tag">{admitting ? '[ STRAND // ADMITTING ]' : '[ STRAND // SHIELDED ]'}</span>
+      {#if observed && !connected}<small>上次已知</small>{/if}
+    </div>
+  </header>
+
+  <div class="topo-svg-wrap">
+    <svg viewBox="0 0 680 96" class="topo-svg" aria-hidden="true">
+      <line x1="0" y1="48" x2="680" y2="48" stroke="var(--rule)" stroke-dasharray="2 6" />
+      <!-- Knot -> Fleet Strand -->
+      <path d="M 148 48 C 205 48, 215 48, 270 48" fill="none" stroke="var(--border)" stroke-width="1.2" />
+      <path
+        d="M 148 48 C 205 48, 215 48, 270 48"
+        fill="none"
+        stroke={admitting ? 'var(--accent)' : 'var(--warning)'}
+        stroke-width="2"
+        class:strand-flow={connected && !zenActive}
+      />
+      <!-- Fleet -> Mesh Hub Strand -->
+      <path d="M 410 48 C 468 48, 482 48, 534 48" fill="none" stroke="var(--border)" stroke-width="1.2" />
+      <path
+        d="M 410 48 C 468 48, 482 48, 534 48"
+        fill="none"
+        stroke={meshConnected ? 'var(--good)' : 'var(--muted)'}
+        stroke-width="1.8"
+        opacity={meshConnected ? 0.95 : 0.3}
+        class:strand-flow={meshConnected}
+      />
+
+      <!-- Node 1: Host Core -->
+      <g transform="translate(14, 18)">
+        <rect width="134" height="60" fill="var(--sidebar)" stroke="var(--accent)" stroke-width="1.2" />
+        <text x="10" y="21" fill="var(--muted)" font-family="var(--mono)" font-size="10">KNOT.HOST</text>
+        <text x="10" y="43" fill="var(--text-bright)" font-family="var(--mono)" font-weight="700" font-size="12">
+          {(snapshot?.user_mode ?? 'OFFLINE').toUpperCase()}{zenActive ? ' // ZEN' : ''}
+        </text>
+      </g>
+
+      <!-- Node 2: Managed Porter Units -->
+      <g transform="translate(270, 18)">
+        <rect width="140" height="60" fill="var(--sidebar)" stroke="var(--border)" stroke-width="1.2" />
+        <text x="10" y="21" fill="var(--muted)" font-family="var(--mono)" font-size="10">PORTER.UNITS</text>
+        <text x="10" y="43" fill="var(--text-bright)" font-family="var(--mono)" font-weight="700" font-size="12">
+          {overview.counts.busy} BUSY · {overview.counts.listening} IDLE
+        </text>
+      </g>
+
+      <!-- Node 3: Chiral Mesh Hub -->
+      <g transform="translate(534, 18)">
+        <rect width="132" height="60" fill="var(--sidebar)" stroke={meshConnected ? 'var(--good)' : 'var(--border)'} stroke-width="1.2" />
+        <text x="10" y="21" fill="var(--muted)" font-family="var(--mono)" font-size="10">CHIRAL.HUB</text>
+        <text x="10" y="43" fill={meshConnected ? 'var(--good)' : 'var(--muted)'} font-family="var(--mono)" font-weight="700" font-size="12">
+          {meshConnected ? 'SYNCED' : 'LOCAL ONLY'}
+        </text>
+      </g>
+    </svg>
+  </div>
+
   {#if overview.fleet.length}
     <div class="fleet-statuses">
       {#each fleetOrder as bucket}
-        <button type="button" data-overview-bucket={bucket} disabled={!overview.counts[bucket]} onclick={() => onRunners(bucket)}>
-          <strong>{overview.counts[bucket]}</strong><small>{fleetLabels[bucket]}</small>
+        <button
+          type="button"
+          class="sweep-tile"
+          data-overview-bucket={bucket}
+          disabled={!overview.counts[bucket]}
+          onmouseenter={playCuffTick}
+          onclick={() => onRunners(bucket)}
+        >
+          <strong>{overview.counts[bucket]}</strong>
+          <small>{fleetLabels[bucket]}</small>
         </button>
       {/each}
     </div>
@@ -121,154 +220,312 @@
   {/if}
 </section>
 
+<!-- 3-Column Visual Holographic Gauges -->
+<div class="gauge-strip mb-sm">
+  <!-- Gauge 1: Chiral Daily Quota Ring -->
+  <section class="card gauge-card" aria-label={isEn ? 'Capacity & Protection Insights' : '容量与保护洞察'}>
+    <svg viewBox="0 0 72 72" class="ring-svg" aria-hidden="true">
+      <circle cx="36" cy="36" r="30" fill="none" stroke="var(--rule)" stroke-width="5" />
+      <circle
+        cx="36"
+        cy="36"
+        r="30"
+        fill="none"
+        stroke={budgetStatus?.protecting ? 'var(--warning)' : 'var(--accent)'}
+        stroke-width="5"
+        stroke-dasharray={RING_CIRC}
+        stroke-dashoffset={budgetStatus?.enabled ? budgetDashOffset : RING_CIRC * 0.78}
+        class="ring-arc"
+      />
+    </svg>
+    <div class="gauge-meta">
+      <span class="ds-kicker">{isEn ? 'CHIRAL.QUOTA' : '今日算力带宽'}</span>
+      <div class="gauge-num">
+        {dailyUsedMin}<small>{budgetStatus?.enabled && dailyBudgetMin > 0 ? ` / ${dailyBudgetMin}m` : 'm'}</small>
+      </div>
+      <small>
+        {budgetStatus?.enabled ? `${budgetPct}% · ` : ''}{enforcedRunners} {isEn ? 'Enforced' : '受控'} · {protectedEvents.length} {isEn ? 'Guards' : '次护栏'}
+      </small>
+      <button type="button" class="subtle jump" onclick={onPolicy}>{isEn ? 'Guardrails ›' : '配额与护栏 ›'}</button>
+    </div>
+  </section>
+
+  <!-- Gauge 2: Host & Runner Resource Ring -->
+  <section class="card gauge-card" aria-label="主机与 Runner 资源">
+    <svg viewBox="0 0 72 72" class="ring-svg" aria-hidden="true">
+      <circle cx="36" cy="36" r="30" fill="none" stroke="var(--rule)" stroke-width="5" />
+      <circle
+        cx="36"
+        cy="36"
+        r="30"
+        fill="none"
+        stroke={cpuPct > 80 ? 'var(--warning)' : 'var(--good)'}
+        stroke-width="5"
+        stroke-dasharray={RING_CIRC}
+        stroke-dashoffset={cpuDashOffset}
+        class="ring-arc"
+      />
+    </svg>
+    <div class="gauge-meta">
+      <span class="ds-kicker">{isEn ? 'HOST.TELEMETRY' : '宿主与工作集'}</span>
+      <div class="gauge-num">
+        {host?.cpu_percent == null ? '—' : `${host.cpu_percent}%`}<small> CPU</small>
+      </div>
+      {#if !connected}
+        <small>Agent 未连接 · Runner 实时资源不可用。</small>
+      {:else if samples.length}
+        <small data-overview-working-set>
+          Runner {workingSets >= 1073741824 ? gib(workingSets) : mib(workingSets)}
+          {#if host?.memory_available_bytes != null} · {isEn ? 'Free' : '余'} {gib(host.memory_available_bytes)}{/if}
+        </small>
+        {#if heaviest}
+          <button
+            type="button"
+            class="subtle jump resource-link"
+            data-overview-resource={heaviest.runner.local_runner_key}
+            onclick={() => onRunners('all', heaviest?.runner.local_runner_key, 'resources')}
+          >
+            {heaviest.runner.expected_runner_name} ›
+          </button>
+        {/if}
+      {:else}
+        <small>{host?.memory_available_bytes != null ? `${gib(host.memory_available_bytes)} 可用` : '等待采样'}</small>
+      {/if}
+    </div>
+  </section>
+
+  <!-- Gauge 3: 7-Day Persisted Contribution Waveform -->
+  <section class="card gauge-waveform" aria-label={isEn ? '7-Day Contribution Ledger' : '7 日贡献波形'}>
+    <div class="wave-head">
+      <span class="ds-kicker">{isEn ? '7D.LEDGER' : '近 7 天运载总计'}</span>
+      <strong class="mono-num">{total7dMin}m</strong>
+    </div>
+    {#if historyDays.length > 0}
+      <svg class="mini-bars" viewBox="0 0 210 38" role="img" aria-label={isEn ? '7-day CI contribution bars' : '近 7 天 CI 贡献柱状图'}>
+        {#each historyDays as day, idx (day.day_key)}
+          {@const h = Math.max(4, Math.round((day.ci_busy_secs / maxDaySecs) * 30))}
+          {@const x = idx * 29 + 4}
+          <rect {x} y={34 - h} width="21" height={h} fill="var(--accent)" opacity={idx === historyDays.length - 1 ? 1 : 0.45}>
+            <title>{Math.floor(day.ci_busy_secs / 60)}m · {day.protected_events} protected</title>
+          </rect>
+        {/each}
+      </svg>
+    {:else}
+      <small class="muted">{isEn ? 'Ledger initialized · awaiting busy CI ticks' : '账本已就绪 · 等待构建运载记录'}</small>
+    {/if}
+    {#if onMesh}
+      <button type="button" class="subtle jump" onclick={onMesh}>
+        {meshConnected ? (isEn ? 'Chiral Mesh Synced ›' : '开罗尔网格已同步 ›') : (isEn ? 'Open Chiral Mesh ›' : '打开开罗尔网格 ›')}
+      </button>
+    {/if}
+  </section>
+</div>
+
 <div class="overview-grid">
   <section class="card" aria-label="需要关注">
-    <header class="card-head"><h2>需要关注</h2>
+    <header class="card-head">
+      <h2>{isEn ? 'Attention Queue' : '需要关注'}</h2>
       {#if connected && (attention.length || draining.length)}
-        <button type="button" class="subtle jump" onclick={() => onRunners(attention.length ? 'attention' : 'draining')}>{attention.length ? attention.length + ' 台需处理' : draining.length + ' 台排空中'} ›</button>
+        <button type="button" class="subtle jump" onclick={() => onRunners(attention.length ? 'attention' : 'draining')}>
+          {attention.length ? attention.length + ' 台需处理' : draining.length + ' 台排空中'} ›
+        </button>
       {/if}
     </header>
     {#if connected && queue.length}
       <div class="attention-list">
         {#each queue as row (row.runner.local_runner_key)}
           {@const reason = row.runner.observation?.reason_code ?? row.runner.item_reason_code ?? row.service?.reason}
-          <button type="button" class="attention-row" data-overview-runner={row.runner.local_runner_key} onclick={() => onRunners('all', row.runner.local_runner_key)}>
-            <span><strong>{row.runner.expected_runner_name}</strong><small>{reason ? reasonText(reason) : row.bucket === 'draining' ? '等待排空' : '需核对当前状态'}</small></span>
+          <button
+            type="button"
+            class="attention-row"
+            data-overview-runner={row.runner.local_runner_key}
+            onmouseenter={playCuffTick}
+            onclick={() => onRunners('all', row.runner.local_runner_key)}
+          >
+            <span>
+              <strong>{row.runner.expected_runner_name}</strong>
+              <small>{reason ? reasonText(reason) : row.bucket === 'draining' ? '等待排空' : '需核对当前状态'}</small>
+            </span>
             <span class="attention-state">{fleetLabels[row.bucket]}</span>
           </button>
         {/each}
       </div>
     {:else}
-      <p class="empty">{connected ? '当前没有需要处理或正在排空的 Runner。' : '连接恢复后更新待处理状态。'}</p>
+      <p class="empty">{connected ? (isEn ? 'All managed units nominal.' : '全部在管单元运行平稳。') : '连接恢复后更新待处理状态。'}</p>
     {/if}
   </section>
 
-  <section class="card" aria-label="主机与 Runner 资源">
-    <header class="card-head"><h2>主机与 Runner 资源</h2></header>
-    <div class="overview-detail">
-      {#if host}
-        <dl class="facts">
-          <div><dt>整机 CPU · Windows</dt><dd>{host.cpu_percent == null ? '等待采样' : host.cpu_percent + '%'}</dd></div>
-          <div><dt>整机内存 · 可用 / 总量</dt><dd>{host.memory_available_bytes == null ? '未知' : gib(host.memory_available_bytes)} / {host.memory_total_bytes == null ? '未知' : gib(host.memory_total_bytes)}</dd></div>
-        </dl>
-      {/if}
-      {#if !connected}
-        <p class="muted">Agent 未连接 · Runner 实时资源不可用。</p>
-      {:else if samples.length}
-        <dl class="facts">
-          <div><dt>Runner 进程工作集合计</dt><dd data-overview-working-set>{workingSets >= 1073741824 ? gib(workingSets) : mib(workingSets)}</dd></div>
-          <div><dt>工作集采样覆盖</dt><dd>{samples.length} / {overview.fleet.length} 台</dd></div>
-        </dl>
-        {#if heaviest}<button type="button" class="subtle jump resource-link" data-overview-resource={heaviest.runner.local_runner_key} onclick={() => onRunners('all', heaviest?.runner.local_runner_key, 'resources')}>资源详情 · {heaviest.runner.expected_runner_name} ›</button>{/if}
-      {:else}
-        <p class="muted">暂无可归属的 Runner 资源样本。</p>
-      {/if}
-    </div>
-  </section>
-
-  <section class="card" aria-label="接单与策略">
-    <header class="card-head"><h2>接单与策略</h2><button type="button" class="subtle jump" onclick={onPolicy}>资源策略 ›</button></header>
-    <div class="overview-detail">
-      <dl class="facts">
-        <div><dt>目标接单{!connected && observed ? ' · 上次已知' : ''}</dt><dd>{snapshot ? snapshot.admission.allow_new_work ? '允许接单' : '暂停接单' : '等待 Agent'}</dd></div>
-        <div><dt>已核验容量</dt><dd>{connected && snapshot?.achieved_node_state ? capacity[snapshot.achieved_node_state] ?? snapshot.achieved_node_state : '待核验'}</dd></div>
-        <div><dt>GitHub Actions</dt><dd><button type="button" class="subtle jump" onclick={onConnection}>{connected && github ? linkNames[github.state] ?? github.state : '待核验'} ›</button></dd></div>
-      </dl>
-    </div>
-  </section>
-
-  <section class="card" aria-label="发现与接管">
-    <header class="card-head"><h2>发现与接管</h2><button type="button" class="subtle jump" data-overview-scan onclick={() => onScan()}>查看发现结果 ›</button></header>
-    <div class="overview-detail">
-      {#if inventory?.scanned_at_unix_ms}
-        <dl class="facts">
-          <div><dt>上次扫描 · 本机</dt><dd>{date(inventory.scanned_at_unix_ms)}</dd></div>
-          <div><dt>发现候选</dt><dd>{inventory.entries.length} 个 · {candidates} 个可检查接管</dd></div>
-          <div><dt>来源检查</dt><dd>{failures.length ? failures.length + ' 项待核对' : '服务、用户会话、进程证据已完成'}</dd></div>
-        </dl>
-        {#if failures.length}
-          <div class="actions">
-            {#each failures as source (source.id)}
-              <button type="button" class="subtle jump source-link" data-overview-source={source.id} onclick={() => onScan(source.id)}>{source.label} ›</button>
-            {/each}
-          </div>
-        {/if}
-        {#if inventory.cache_write_failed}<p class="muted">Agent 未能保存本次扫描缓存。</p>{/if}
-      {:else}
-        <p class="muted">暂无缓存扫描记录。</p>
-      {/if}
-    </div>
-  </section>
-
-  <section class="card" aria-label={isEn ? 'Capacity & Protection Insights' : '容量与保护洞察'}>
+  <section class="card" aria-label="接单与发现">
     <header class="card-head">
-      <h2>{isEn ? 'Capacity & Protection Insights' : '今日容量与保护洞察'}</h2>
-      <button type="button" class="subtle jump" onclick={onPolicy}>{isEn ? 'Budget & Policy ›' : '预算与策略 ›'}</button>
+      <h2>{isEn ? 'Admission & Odradek Radar' : '准入链路与奥卓德克雷达'}</h2>
+      <button type="button" class="subtle jump" data-overview-scan onclick={() => onScan()}>
+        {isEn ? 'Odradek Scan ›' : '查看发现结果 ›'}
+      </button>
     </header>
     <div class="overview-detail">
-      {#if snapshot}
-        <dl class="facts">
-          <div>
-            <dt>{isEn ? 'Daily CI Contributed' : '今日贡献 CI 时长'}</dt>
-            <dd>
-              {dailyUsedMin}m{#if budgetStatus?.enabled && dailyBudgetMin > 0} / {dailyBudgetMin}m ({budgetPct ?? 0}%){:else} · {isEn ? 'Budget Off' : '未启用日限额'}{/if}
-            </dd>
-          </div>
-          <div>
-            <dt>{isEn ? 'Protection Triggers (Recent)' : '近期触发保护次数'}</dt>
-            <dd>{protectedEvents.length} / {(snapshot.policy_history ?? []).length}</dd>
-          </div>
-          <div>
-            <dt>{isEn ? 'Resource Control Coverage' : '资源管控覆盖'}</dt>
-            <dd>
-              {enforcedRunners} {isEn ? 'Enforced' : '强制受控'} · {observeOnlyRunners} {isEn ? 'Observe-Only' : '仅监测'}
-            </dd>
-          </div>
-          {#if historyDays.length > 0}
-            <div>
-              <dt>{isEn ? '7-Day Persisted CI Total' : '近 7 天累计贡献'}</dt>
-              <dd>{total7dMin}m ({historyDays.length} {isEn ? 'days' : '天'})</dd>
-            </div>
-          {/if}
-        </dl>
-        {#if historyDays.length > 0}
-          <svg class="mini-bars" viewBox="0 0 210 38" role="img" aria-label={isEn ? '7-day CI contribution bars' : '近 7 天 CI 贡献柱状图'}>
-            {#each historyDays as day, idx (day.day_key)}
-              {@const h = Math.max(3, Math.round((day.ci_busy_secs / maxDaySecs) * 28))}
-              {@const x = idx * 29 + 4}
-              <rect {x} y={32 - h} width="22" height={h} rx="3" fill="var(--accent)" opacity={idx === historyDays.length - 1 ? 1 : 0.6}>
-                <title>{Math.floor(day.ci_busy_secs / 60)}m · {day.protected_events} protected</title>
-              </rect>
-            {/each}
-          </svg>
-        {/if}
-      {:else}
-        <p class="muted">{isEn ? 'Waiting for Agent snapshot.' : '等待 Agent 返回状态。'}</p>
+      <dl class="facts">
+        <div>
+          <dt>{isEn ? 'Admission Gate' : '接单准入'}{!connected && observed ? ' · 上次已知' : ''}</dt>
+          <dd>{snapshot ? snapshot.admission.allow_new_work ? 'ALLOW // 允许接单' : 'PAUSED // 暂停接单' : '等待 Agent'}</dd>
+        </div>
+        <div>
+          <dt>{isEn ? 'Verified Capacity / GitHub' : '已核验容量 / GitHub'}</dt>
+          <dd>
+            {connected && snapshot?.achieved_node_state ? capacity[snapshot.achieved_node_state] ?? snapshot.achieved_node_state : '待核验'}
+            {' · '}
+            <button type="button" class="subtle jump" onclick={onConnection}>
+              {connected && github ? linkNames[github.state] ?? github.state : '待核验'} ›
+            </button>
+          </dd>
+        </div>
+        <div>
+          <dt>{isEn ? 'Odradek Discovery' : '雷达发现候选'}</dt>
+          <dd>
+            {#if inventory?.scanned_at_unix_ms}
+              {inventory.entries.length} {isEn ? 'found' : '候选'} ({candidates} {isEn ? 'eligible' : '可接管'}) · {date(inventory.scanned_at_unix_ms)}
+            {:else}
+              {isEn ? 'No cached scan' : '暂无缓存扫描'}
+            {/if}
+          </dd>
+        </div>
+      </dl>
+      {#if failures.length}
+        <div class="actions">
+          {#each failures as source (source.id)}
+            <button type="button" class="subtle jump source-link" data-overview-source={source.id} onclick={() => onScan(source.id)}>
+              {source.label} ›
+            </button>
+          {/each}
+        </div>
       {/if}
     </div>
   </section>
 </div>
 
 <style>
-  .overview-context { display: flex; align-items: center; flex-wrap: wrap; gap: 5px 8px; margin-top: 4px; }
-  .connection-chip { padding: 2px 7px; min-height: 22px; background: var(--warning-soft); color: var(--warning); }
-  .connection-chip.online { background: var(--good-soft); color: var(--good); }
-  .fleet-summary { margin-bottom: 11px; }
-  .fleet-statuses { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); padding: 0 10px 10px; gap: 5px; }
-  .fleet-statuses button { display: grid; text-align: start; background: var(--bg); border-color: transparent; padding: 4px 7px; }
-  .fleet-statuses button strong { font-size: 20px; font-variant-numeric: tabular-nums; }
-  .fleet-statuses button[data-overview-bucket='attention'] strong { color: var(--warning); }
-  .overview-grid { display: grid; gap: 11px; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }
-  .overview-detail { display: grid; gap: 5px; padding: 0 11px 10px; }
+  .overview-context { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; margin-top: 4px; }
+  .connection-chip {
+    font: 700 11px/1 var(--mono);
+    padding: 3px 8px;
+    min-height: 22px;
+    border: 1px solid var(--warning);
+    background: var(--warning-soft);
+    color: var(--warning);
+  }
+  .connection-chip.online {
+    border-color: var(--good);
+    background: var(--good-soft);
+    color: var(--good);
+  }
+  .mono-tag { font: 600 10.5px/1 var(--mono); letter-spacing: 0.12em; color: var(--accent); }
+  .mono-num { font: 300 22px/1 var(--mono); color: var(--text-bright); font-variant-numeric: tabular-nums; }
+
+  .topo-svg-wrap { padding: 6px 10px 4px; overflow-x: auto; }
+  .topo-svg { width: 100%; min-width: 480px; height: 84px; display: block; }
+  @keyframes strandDash {
+    from { stroke-dashoffset: 36; }
+    to { stroke-dashoffset: 0; }
+  }
+  .strand-flow {
+    stroke-dasharray: 6 12;
+    animation: strandDash 1.3s linear infinite;
+  }
+
+  .fleet-statuses {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    padding: 6px 10px 10px;
+    gap: 6px;
+  }
+  .sweep-tile {
+    position: relative;
+    display: grid;
+    text-align: start;
+    background: var(--sidebar);
+    border: 1px solid var(--rule);
+    border-left: 2px solid var(--accent);
+    padding: 6px 9px;
+    overflow: hidden;
+  }
+  .sweep-tile::before {
+    content: '';
+    position: absolute;
+    inset: 0;
+    background: var(--accent);
+    transform: scaleX(0);
+    transform-origin: left center;
+    transition: transform 170ms cubic-bezier(.16, 1, .3, 1);
+    z-index: 0;
+  }
+  .sweep-tile > * { position: relative; z-index: 1; }
+  .sweep-tile:hover:not(:disabled)::before { transform: scaleX(1); }
+  .sweep-tile:hover:not(:disabled) :is(strong, small) { color: var(--primary-ink); }
+  .sweep-tile strong { font: 300 22px/1.1 var(--mono); font-variant-numeric: tabular-nums; color: var(--text-bright); }
+  .sweep-tile[data-overview-bucket='attention'] { border-left-color: var(--warning); }
+  .sweep-tile[data-overview-bucket='attention'] strong { color: var(--warning); }
+
+  .gauge-strip {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 12px;
+  }
+  .gauge-card {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 11px 12px;
+  }
+  .ring-svg { width: 64px; height: 64px; flex: none; transform: rotate(-90deg); }
+  .ring-arc { transition: stroke-dashoffset 480ms cubic-bezier(.16, 1, .3, 1), stroke 220ms ease; }
+  .gauge-meta { display: grid; gap: 2px; min-width: 0; }
+  .gauge-num { font: 300 24px/1.1 var(--mono); color: var(--text-bright); font-variant-numeric: tabular-nums; }
+  .gauge-num small { font-size: 12px; color: var(--muted); }
+  .gauge-waveform { display: flex; flex-direction: column; justify-content: space-between; padding: 11px 12px; gap: 4px; }
+  .wave-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+
+  .overview-grid { display: grid; gap: 12px; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }
+  .overview-detail { display: grid; gap: 5px; padding: 4px 12px 10px; }
   .overview-detail .facts { margin: 0; }
-  .jump { min-height: 22px; padding: 1px 3px; color: var(--accent); text-align: start; }
+  .jump { min-height: 20px; padding: 1px 3px; color: var(--accent); text-align: start; font-size: 12px; }
   .resource-link { justify-self: start; overflow-wrap: anywhere; }
-  .attention-list { padding: 0 9px 6px; }
-  .attention-row { display: flex; align-items: center; justify-content: space-between; text-align: start; gap: 7px; width: 100%; padding: 5px; border: 0; border-top: 1px solid var(--rule); }
+  .attention-list { padding: 4px 0; }
+  .attention-row {
+    position: relative;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    text-align: start;
+    gap: 8px;
+    width: 100%;
+    padding: 7px 12px;
+    border: 0;
+    border-bottom: 1px solid var(--rule);
+    background: transparent;
+    overflow: hidden;
+  }
+  .attention-row::before {
+    content: '';
+    position: absolute;
+    inset: 0;
+    background: var(--warning);
+    transform: scaleX(0);
+    transform-origin: left center;
+    transition: transform 180ms cubic-bezier(.16, 1, .3, 1);
+    z-index: 0;
+  }
+  .attention-row > * { position: relative; z-index: 1; }
+  .attention-row:hover::before { transform: scaleX(1); }
+  .attention-row:hover :is(strong, small, .attention-state) { color: #020910; }
   .attention-row strong, .attention-row small { display: block; overflow-wrap: anywhere; }
-  .attention-state, .source-link { color: var(--warning); }
-  .attention-state { flex: none; font-size: 12px; }
-  .mini-bars { width: 100%; max-width: 220px; height: 38px; margin-top: 4px; display: block; }
-  @media (max-width: 850px) { .overview-grid { grid-template-columns: minmax(0, 1fr); } }
-  @media (max-width: 560px) { .fleet-statuses { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+  .attention-state, .source-link { color: var(--warning); font-family: var(--mono); }
+  .attention-state { flex: none; font-size: 11.5px; }
+  .mini-bars { width: 100%; height: 36px; display: block; }
+
+  @media (max-width: 900px) {
+    .gauge-strip { grid-template-columns: minmax(0, 1fr); }
+    .overview-grid { grid-template-columns: minmax(0, 1fr); }
+  }
+  @media (max-width: 560px) {
+    .fleet-statuses { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  }
 </style>

@@ -659,28 +659,33 @@
   }
 </script>
 
-<div class="summary" aria-label={isEn ? 'Mesh Mode Banner' : '网格模式说明'}>
-  <strong>{isEn ? 'v0.4-B Mesh Observation & Opt-In Remote Control' : 'v0.4-B 网格观测与按需授权远程管理'}</strong>
-  <span>
+<details class="ds-protocol-note">
+  <summary>{isEn ? '[ ? CHIRAL MESH SECURITY & SEPARATION PROTOCOL ]' : '[ ? 开罗尔网格安全与权限隔离契约 ]'}</summary>
+  <div>
     {connected
-      ? (isEn ? 'Local Agent connected (Local safety always overrides remote commands)' : '本机 Agent 在线（本机硬安全与禅模式始终高于远程命令）')
-      : (isEn ? 'Management-only mode: observing/managing Hub without requiring a local Agent' : '纯管理端模式：无需本机 Agent 即可访问 Hub')}
-  </span>
-  <span>{isEn ? 'Viewer (rmv_) & Manager (rmm_) scopes strictly separated; active workers never killed' : '只读(rmv_)与管理(rmm_)凭据严格分离；绝不强杀活跃任务'}</span>
-</div>
+      ? (isEn ? 'Local Agent online — HardSafety & Zen overrides always supersede remote commands. ' : '本机 Agent 在线 — 硬安全与 ZEN 隔离始终高于一切远程指令。')
+      : (isEn ? 'Management-only mode — observing Hub without requiring a local Agent. ' : '纯管理终端模式 — 无需本机 Agent 即可观测 Hub。')}
+    {isEn
+      ? 'Viewer (rmv_) & Manager (rmm_) tokens live strictly in OS Credential Vault; active Workers are never killed.'
+      : '只读(rmv_)与管理(rmm_)凭据严格隔离在系统凭据库，绝不强杀活跃构建。'}
+  </div>
+</details>
 
-<section class="card" aria-label={isEn ? 'Hub Viewer Connection' : 'Hub 连接与凭据'}>
-  <header class="card-head">
-  <h2>
-      {isEn ? 'Hub Connection (Viewer & Optional Manager)' : 'Hub 连接（只读查看与可选远程管理凭据）'}
+<details class="ds-drawer" open={!viewerCfg.hub_url.trim()}>
+  <summary>
+    <span>
+      {isEn ? '⚙ HUB LINK & CREDENTIALS' : '⚙ HUB 链路与凭据配置'}
       {#if viewerCfg.credential_key.trim()}
+        {' · '}
         <span class="status" data-state={viewerCfg.manager_credential_key?.trim() ? 'ONLINE' : 'UNKNOWN'}>
           {viewerCfg.manager_credential_key?.trim()
-            ? (isEn ? 'Viewer + Manager' : '只读 + 远程管理')
-            : (isEn ? 'Viewer Only' : '仅只读查看')}
+            ? (isEn ? 'VIEWER + MANAGER' : '只读 + 远程管理')
+            : (isEn ? 'VIEWER ONLY' : '仅只读查看')}
         </span>
       {/if}
-    </h2>
+    </span>
+  </summary>
+  <div class="detail settings">
     <div class="actions">
       <button disabled={viewerBusy || !viewerCfg.hub_url.trim()} onclick={importViewerWithOsPrompt}>
         {isEn ? 'Import Viewer Token (rmv_)' : '导入只读令牌 (rmv_)'}
@@ -698,8 +703,6 @@
         {isEn ? 'Disconnect Local' : '断开本机连接'}
       </button>
     </div>
-  </header>
-  <div class="detail settings">
     <div class="sim-grid">
       <label>
         {isEn ? 'Hub URL (HTTPS required off-loopback)' : 'Hub 地址（非回环强制 HTTPS）'}
@@ -747,7 +750,7 @@
     {#if viewerValidation}<p class="notice" role="alert">{viewerValidation}</p>{/if}
     {#if viewerError}<p class="notice" role="alert">{viewerError}</p>{/if}
   </div>
-</section>
+</details>
 
 {#if fleet}
   <div class="summary policy-section" aria-label={isEn ? 'Fleet Aggregation Summary' : '集群聚合摘要'}>
@@ -765,8 +768,8 @@
 {#if fleetInsights}
   <section class="card policy-section" aria-label={isEn ? 'Fleet 24h / 7d Capacity Insights' : '车队 24h / 7d 效能洞察'}>
     <header class="card-head">
-      <h2>{isEn ? 'Fleet 24h / 7d Capacity Insights (v1.3)' : '车队 24h / 7d 效能洞察（v1.3）'}</h2>
-      <small>{isEn ? 'Redacted Hub SQLite aggregation' : '已脱敏 Hub 历史聚合'}</small>
+      <h2>{isEn ? 'Chiral Fleet 24h / 7d Telemetry' : '开罗尔车队 24h / 7d 效能遥测'}</h2>
+      <small>{isEn ? 'REDACTED SQLITE AGGREGATION' : '脱敏历史聚合'}</small>
     </header>
     <div class="detail">
       <dl class="facts">
@@ -804,7 +807,7 @@
         </div>
         {#if alertStatus}
           <div>
-            <dt>{isEn ? 'Hub Webhook Alerts (v1.4)' : 'Hub 脱敏 Webhook 告警（v1.4）'}</dt>
+            <dt>{isEn ? 'Hub Outbound Webhook Alerts' : 'Hub 脱敏 Webhook 告警'}</dt>
             <dd>
               {alertStatus.enabled ? (isEn ? 'Enabled' : '已启用') : (isEn ? 'Disabled' : '未启用')} ·
               {alertStatus.sent_total} {isEn ? 'sent' : '已发送'} /
@@ -814,11 +817,11 @@
           </div>
         {/if}
       </dl>
-      <svg viewBox="0 0 240 30" style="width:100%;max-width:260px;height:30px;margin-top:6px;display:block" role="img" aria-label={isEn ? '24h vs 7d busy ratio bar' : '24h 与 7d 忙碌占比条形图'}>
-        <rect x="0" y="3" width="240" height="9" rx="4" fill="var(--bg)" />
-        <rect x="0" y="3" width={Math.max(4, Math.round(((fleetInsights.window_24h.busy_sample_ratio_percent ?? 0) / 100) * 240))} height="9" rx="4" fill="var(--accent)" />
-        <rect x="0" y="17" width="240" height="9" rx="4" fill="var(--bg)" />
-        <rect x="0" y="17" width={Math.max(4, Math.round(((fleetInsights.window_7d.busy_sample_ratio_percent ?? 0) / 100) * 240))} height="9" rx="4" fill="var(--accent)" opacity="0.55" />
+      <svg viewBox="0 0 240 30" class="busy-ratio-svg" role="img" aria-label={isEn ? '24h vs 7d busy ratio bar' : '24h 与 7d 忙碌占比条形图'}>
+        <rect x="0" y="3" width="240" height="9" fill="var(--sidebar)" />
+        <rect x="0" y="3" width={Math.max(4, Math.round(((fleetInsights.window_24h.busy_sample_ratio_percent ?? 0) / 100) * 240))} height="9" fill="var(--accent)" />
+        <rect x="0" y="17" width="240" height="9" fill="var(--sidebar)" />
+        <rect x="0" y="17" width={Math.max(4, Math.round(((fleetInsights.window_7d.busy_sample_ratio_percent ?? 0) / 100) * 240))} height="9" fill="var(--accent)" opacity="0.55" />
       </svg>
     </div>
   </section>
@@ -843,7 +846,7 @@
     <div class="rows">
       {#each groupedNodes as entry (entry.node.node_id)}
         {@const item = entry.node}
-        <div class="row" class:chosen={item.node_id === activeNode?.node_id} style={entry.isChild ? 'margin-left: 1.5rem; border-left: 2px solid var(--border, #444); padding-left: 0.5rem;' : ''}>
+        <div class="row" class:chosen={item.node_id === activeNode?.node_id} class:child-node-row={entry.isChild}>
           <button class="runner-item" aria-pressed={item.node_id === activeNode?.node_id} onclick={() => selectNode(item.node_id)}>
             <span class="runner-icon" aria-hidden="true">{entry.isChild ? '↳' : '◈'}</span>
             <span class="row-text">
@@ -1030,16 +1033,19 @@
   </section>
 </div>
 
-<section class="card policy-section" aria-label={isEn ? 'Fleet Capacity Coordination (v0.5)' : '车队动态容量协调（v0.5）'}>
-  <header class="card-head">
-    <h2>
-      {isEn ? 'Dynamic Capacity Coordination (v0.5)' : '动态容量协调（v0.5）'}
+<details class="ds-drawer policy-section">
+  <summary>
+    <span>
+      {isEn ? '⚙ DYNAMIC CAPACITY COORDINATION' : '⚙ 动态容量协调与弹性热备'}
       {#if coordStatus}
+        {' · '}
         <span class="status" data-state={coordStatus.policy.enabled ? 'ONLINE' : 'UNKNOWN'}>
-          {coordStatus.policy.enabled ? (isEn ? 'ACTIVE' : '已启用') : (isEn ? 'DISABLED (DEFAULT)' : '未启用（默认）')}
+          {coordStatus.policy.enabled ? (isEn ? 'ACTIVE' : '已启用') : (isEn ? 'OFF' : '未启用')}
         </span>
       {/if}
-    </h2>
+    </span>
+  </summary>
+  <div class="detail settings">
     <div class="actions">
       <button disabled={coordBusy || !viewerCfg.manager_credential_key?.trim() || !coordStatus} onclick={runCoordinationDryRun}>
         {isEn ? 'Dry-Run Evaluate' : '只读演练评估'}
@@ -1054,8 +1060,6 @@
         </button>
       {/if}
     </div>
-  </header>
-  <div class="detail settings">
     {#if coordStatus}
       <div class="summary">
         <span>{isEn ? 'Effective Target' : '生效热备目标'}: <strong>{coordStatus.evaluation.target_warm_admitted_runners}</strong></span>
@@ -1117,22 +1121,27 @@
     {:else}
       <p class="muted">
         {isEn
-          ? 'Connect to a v0.5 Hub above to inspect or dry-run fleet capacity coordination.'
-          : '在上方连接 v0.5 Hub 后即可查看或演练车队容量协调状态。'}
+          ? 'Connect to a Hub above to inspect or dry-run fleet capacity coordination.'
+          : '在上方连接 Hub 后即可查看或演练车队容量协调状态。'}
       </p>
     {/if}
   </div>
-</section>
+</details>
 
-<section class="card policy-section" aria-label={isEn ? 'Local Agent Outbound Mesh Publisher' : '本机 Agent 出站上报设置'}>
-  <header class="card-head">
-    <h2>{isEn ? 'Local Agent Outbound Mesh Publish (Opt-In)' : '本机 Agent 出站上报设置（默认关闭，独立凭据）'}</h2>
-    <div class="actions">
+<details class="ds-drawer policy-section">
+  <summary>
+    <span>
+      {isEn ? '⚙ LOCAL KNOT OUTBOUND MESH PUBLISH' : '⚙ 本机结点出站上报注册'}
       {#if snapshot?.mesh_status}
+        {' · '}
         <span class="status" data-state={snapshot.mesh_status.state}>
           {connectorStateLabels[locale][snapshot.mesh_status.state]}
         </span>
       {/if}
+    </span>
+  </summary>
+  <div class="detail settings">
+    <div class="actions">
       <button disabled={!connected || busy || onboardingBusy || !publishDraft} onclick={generateOrReuseNodeId}>
         {isEn ? '1. Prepare Node ID' : '1. 生成/复用节点 ID'}
       </button>
@@ -1142,8 +1151,6 @@
       <button disabled={!connected || busy || onboardingBusy} onclick={resetPublishConfig}>{isEn ? 'Disable & Reset' : '关闭并重置'}</button>
       <button class="primary" disabled={!connected || busy || onboardingBusy || !publishDraft || !!publishValidation} onclick={applyPublishConfig}>{isEn ? 'Save Publish Settings' : '保存上报配置'}</button>
     </div>
-  </header>
-  <div class="detail settings">
     {#if connected && publishDraft}
       {#if preparedId}
         <div class="notice">
@@ -1260,4 +1267,4 @@
       </p>
     {/if}
   </div>
-</section>
+</details>

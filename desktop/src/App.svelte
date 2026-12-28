@@ -2,31 +2,49 @@
   import { onMount, tick } from 'svelte'
   import { listen } from '@tauri-apps/api/event'
   import TitleBar from './TitleBar.svelte'
+  import ChiralField, { type CuffCondition } from './ChiralField.svelte'
+  import HoldButton from './HoldButton.svelte'
   import Overview from './Overview.svelte'
   import AutoPolicyPanel from './AutoPolicyPanel.svelte'
   import MeshPanel from './MeshPanel.svelte'
   import ResourcePolicyPanel from './ResourcePolicyPanel.svelte'
   import WorkflowPanel from './WorkflowPanel.svelte'
+  import { playCuffSweep, playCuffTick, playOdradekPulse } from './cuffAudio'
+  import { choreographHoloView, scrambleDecode } from './cuffMotion'
   import { cachedInventory, call, checkForUpdates, hostMetrics, isSandbox, runnerSetupScaffold, takeTrayNavigation, traySnapshot } from './bridge'
-  import type { Action, Candidate, Doctor, FleetBucket, HostMetrics, Inventory, InventorySource, InventoryStatus, LocalInsightsSummary, Locations, ResourceSample, Runner, RunnerOnboardingReport, RunnerSetupReport, Snapshot, TraySnapshot, UiPreferences, UpdateCheckResult } from './bridge'
+  import type { Action, Candidate, Doctor, FleetBucket, HostMetrics, Inventory, InventorySource, InventoryStatus, LocalInsightsSummary, Locations, ResourceSample, Runner, RunnerOnboardingReport, RunnerSetupReport, Snapshot, TraySnapshot, UiPreferences, UpdateCheckResult, UserModeKey } from './bridge'
   import { fleetBucket, fleetLabels, fleetOrder, runnerDisplayState } from './fleet'
   import { inventoryRevision, lastRetryStatus, lastScanStatus, observationReasons as collectObservationReasons, scanSources, scanStatus } from './inventory'
 
-  const pages = [
-    { name: 'overview', label: '概览', icon: 'M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z' },
-    { name: 'mesh', label: '网格观测', icon: 'M12 4a2 2 0 1 0 0 4 2 2 0 0 0 0-4z M5 16a2 2 0 1 0 0 4 2 2 0 0 0 0-4z M19 16a2 2 0 1 0 0 4 2 2 0 0 0 0-4z M11 8l-5 8 M13 8l5 8 M7 18h10' },
-    { name: 'runners', label: '本机 Runner', icon: 'M3 4h18v16H3z M3 9h18 M9 9v11' },
-    { name: 'discover', label: '发现与接管', icon: 'M8 4H4v4m12-4h4v4M4 16v4h4m12-4v4h-4M7 12h10' },
-    { name: 'auto-policy', label: '自动策略', icon: 'M12 3l2.2 4.5 5 .7-3.6 3.5.9 5-4.5-2.4-4.5 2.4.9-5-3.6-3.5 5-.7z' },
-    { name: 'policy', label: '资源策略', icon: 'M4 7h16M4 12h16M4 17h16M8 5v4m8 1v4m-6 1v4' },
-    { name: 'workflow', label: '工作流安全', icon: 'M12 3l7 3v5c0 4.5-3 8.3-7 10-4-1.7-7-5.5-7-10V6l7-3z M9 12l2 2 4-4' },
-    { name: 'activity', label: '操作轨迹', icon: 'M2 12h5l3-7 4 14 3-7h5' },
-    { name: 'connection', label: '连接与诊断', icon: 'M9 12h6m-6-4H7a4 4 0 0 0 0 8h2m6-8h2a4 4 0 0 1 0 8h-2' },
-    { name: 'settings', label: '设置与外观', icon: 'M12 2v3m0 14v3M2 12h3m14 0h3M5 5l2 2m10 10 2 2M19 5l-2 2M7 17l-2 2M12 7a5 5 0 1 0 0 10 5 5 0 0 0 0-10z' },
+  type Page =
+    | 'overview'
+    | 'runners'
+    | 'discover'
+    | 'onboarding'
+    | 'mesh'
+    | 'auto-policy'
+    | 'policy'
+    | 'workflow'
+    | 'connection'
+    | 'settings'
+    | 'activity'
+
+  // 7 Grouped Bridges Tactical Sectors (1 toggle + 7 nav icons == 8 exact rail axis icons)
+  const tacticalNav = [
+    { name: 'overview' as Page, zh: '概览', en: 'Command', icon: 'M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z' },
+    { name: 'runners' as Page, zh: '本机 Runner', en: 'Porter Units', icon: 'M3 4h18v16H3z M3 9h18 M9 9v11' },
+    { name: 'mesh' as Page, zh: '开罗尔网格', en: 'Chiral Mesh', icon: 'M12 4a2 2 0 1 0 0 4 2 2 0 0 0 0-4z M5 16a2 2 0 1 0 0 4 2 2 0 0 0 0-4z M19 16a2 2 0 1 0 0 4 2 2 0 0 0 0-4z M11 8l-5 8 M13 8l5 8 M7 18h10' },
   ] as const
-  type Page = typeof pages[number]['name']
+
+  const protocolNav = [
+    { name: 'auto-policy' as Page, zh: '智能与配额', en: 'Auto & Quota', icon: 'M12 3l2.2 4.5 5 .7-3.6 3.5.9 5-4.5-2.4-4.5 2.4.9-5-3.6-3.5 5-.7z' },
+    { name: 'policy' as Page, zh: '资源策略', en: 'Resource Cap', icon: 'M4 7h16M4 12h16M4 17h16M8 5v4m8 1v4m-6 1v4' },
+    { name: 'workflow' as Page, zh: '工作流安全', en: 'Workflow Shield', icon: 'M12 3l7 3v5c0 4.5-3 8.3-7 10-4-1.7-7-5.5-7-10V6l7-3z M9 12l2 2 4-4' },
+    { name: 'connection' as Page, zh: '系统与终端', en: 'Cuff System', icon: 'M12 2v3m0 14v3M2 12h3m14 0h3M5 5l2 2m10 10 2 2M19 5l-2 2M7 17l-2 2M12 7a5 5 0 1 0 0 10 5 5 0 0 0 0-10z' },
+  ] as const
+
   const t = { minimize: '最小化', maximize: '最大化', restore: '还原', closeWindow: '关闭', windowError: '窗口操作失败', expandSidebar: '展开侧栏', collapseSidebar: '折叠侧栏' }
-  const modes = [ ['auto', '自动'], ['work', '工作'], ['gaming', '游戏'], ['idle', '空闲'], ['maintenance', '维护'], ['force-ci', '强制 CI'] ]
+  const modes: readonly [UserModeKey, string][] = [ ['auto', '自动'], ['work', '工作'], ['gaming', '游戏'], ['idle', '空闲'], ['maintenance', '维护'], ['force-ci', '强制 CI'] ]
   const statuses: Record<string, string> = { ENABLED: '已启用', DISABLED: '已停用', BUSY: '忙碌', DRAINING: '排空中', STOPPED: '已停止', UNKNOWN: '状态未知', REFUSED: '拒绝', HEALTHY: '正常', DEGRADED: '降级', STARTING: '启动中' }
   const backendNames: Record<string, string> = { 'windows-service': 'Windows 服务', 'user-session': '用户会话' }
   const format = (value: string) => statuses[value] ?? value
@@ -59,6 +77,11 @@
   }
   const now = () => new Date().toLocaleTimeString('zh-CN', { hour12: false })
 
+  let mainEl: HTMLElement | undefined = $state()
+  let pulseSeq = $state(1)
+  let systemPrefersLight = $state(
+    typeof window !== 'undefined' && window.matchMedia?.('(prefers-color-scheme: light)').matches,
+  )
   let sidebarCollapsed = $state(localStorage.getItem('runnermesh.sidebar.collapsed') === 'true')
   let page = $state<Page>('overview')
   let snapshot = $state<Snapshot>()
@@ -112,6 +135,12 @@
   let locationRequest = 0
   let navigationRequest = 0
 
+  const isEn = $derived(snapshot?.effective_ui_preferences.locale === 'en-US')
+  const lightTheme = $derived(
+    snapshot?.effective_ui_preferences.theme === 'light'
+    || (snapshot?.effective_ui_preferences.theme !== 'dark' && systemPrefersLight),
+  )
+
   const managed = $derived(rows.filter((item) => item.enrollment_state === 'enrolled'))
   const visible = $derived(managed.filter((item) => {
     const term = search.trim().toLowerCase()
@@ -130,6 +159,29 @@
   const candidateLocations = $derived(selectedEntry?.locations)
   const selectedName = $derived(runner?.expected_runner_name ?? '')
 
+  const cuffCondition = $derived.by<CuffCondition>(() => {
+    if (!connected || snapshot?.zen === 'enabled') return 'severed'
+    if (managed.some((item) => bucketFor(item) === 'busy')) return 'busy'
+    if (
+      snapshot?.supply_budget_status?.protecting
+      || managed.some((item) => bucketFor(item) === 'draining')
+    ) {
+      return 'cooling'
+    }
+    return 'normal'
+  })
+
+  function isSectorCurrent(sector: Page): boolean {
+    if (sector === 'runners') return page === 'runners' || page === 'discover' || page === 'onboarding'
+    if (sector === 'connection') return page === 'connection' || page === 'settings' || page === 'activity'
+    return page === sector
+  }
+
+  function emitOdradekPulse() {
+    pulseSeq += 1
+    playOdradekPulse()
+  }
+
   $effect(() => { localStorage.setItem('runnermesh.sidebar.collapsed', String(sidebarCollapsed)) })
   $effect(() => {
     const theme = snapshot?.effective_ui_preferences.theme
@@ -137,6 +189,10 @@
   })
 
   onMount(() => {
+    const mq = window.matchMedia?.('(prefers-color-scheme: light)')
+    const onMq = (e: MediaQueryListEvent) => { systemPrefersLight = e.matches }
+    mq?.addEventListener('change', onMq)
+
     const navigation = listen('runnermesh:navigate', () => { void receiveNavigation() })
     void navigation.then(() => receiveNavigation()).catch(() => {})
     void isSandbox().then((value) => { if (!disposed) sandbox = value }).catch(() => {})
@@ -144,8 +200,14 @@
       if (!disposed && !hostInventory) setInventory(cached, false)
     }).catch(() => {})
     void refresh(true)
+    void tick().then(() => choreographHoloView(mainEl))
     const interval = window.setInterval(() => { void refresh() }, 2500)
-    return () => { disposed = true; window.clearInterval(interval); void navigation.then((remove) => remove()).catch(() => {}) }
+    return () => {
+      disposed = true
+      mq?.removeEventListener('change', onMq)
+      window.clearInterval(interval)
+      void navigation.then((remove) => remove()).catch(() => {})
+    }
   })
 
   async function receiveNavigation() {
@@ -241,9 +303,13 @@
 
   function go(next: Page) {
     if (next !== page) {
-      document.querySelector('main')?.scrollTo({ top: 0 })
+      mainEl?.scrollTo({ top: 0 })
       problem = ''
       highlightedSource = undefined
+      playCuffSweep(true)
+      page = next
+      void tick().then(() => choreographHoloView(mainEl))
+      return
     }
     page = next
   }
@@ -308,7 +374,8 @@
   async function scan(home: string | null = null) {
     if (busy) return
     go('discover')
-    busy = true; problem = ''; feed = '正在读取本机发现结果…'
+    emitOdradekPulse()
+    busy = true; problem = ''; feed = '正在发射奥卓德克扫描脉冲…'
     try {
       await call({ action: 'discover', runner_home: home }, 'runners')
       const result = await call({ action: 'inventory', directory: home !== null }, 'runner-inventory')
@@ -324,6 +391,7 @@
 
   async function retrySource(source: InventorySource) {
     if (busy || directoryMode) return
+    emitOdradekPulse()
     busy = true; problem = ''; feed = ''
     retryingSource = source
     try {
@@ -421,6 +489,7 @@
 
   async function runDoctor() {
     if (busy) return
+    emitOdradekPulse()
     busy = true; problem = ''
     try { doctor = await call({ action: 'doctor' }, 'doctor') }
     catch (error) { problem = explain(error) }
@@ -429,6 +498,7 @@
 
   async function loadOnboardingGuide() {
     if (onboardingLoading || !connected) return
+    emitOdradekPulse()
     onboardingLoading = true
     onboardingError = ''
     try {
@@ -446,6 +516,7 @@
   async function runRunnerSetupScaffold(apply: boolean) {
     const dir = setupTargetDir.trim()
     if (!dir || setupBusy) return
+    emitOdradekPulse()
     setupBusy = true
     setupError = ''
     try {
@@ -502,44 +573,150 @@
   {:else}<p class="muted">等待 Agent 提供路径。</p>{/if}
 {/snippet}
 
-<div class="layout" class:sidebar-collapsed={sidebarCollapsed}>
-  <TitleBar {t} active={true} {sidebarToggle} />
+{#snippet runnerSubtabs()}
+  <div class="ds-subtabs" role="group" aria-label={isEn ? 'Porter Sector Views' : '节点终端子视图'}>
+    <button type="button" aria-pressed={page === 'runners'} onmouseenter={playCuffTick} onclick={() => go('runners')}>
+      <span>{isEn ? `01 // Managed Units (${managed.length})` : `01 // 在管队列 (${managed.length})`}</span>
+    </button>
+    <button type="button" aria-pressed={page === 'discover'} onmouseenter={playCuffTick} onclick={() => go('discover')}>
+      <span>{isEn ? `02 // Odradek Radar${hostInventory?.scanned_at_unix_ms ? ` (${hostInventory.entries.length})` : ''}` : `02 // 雷达发现与接管${hostInventory?.scanned_at_unix_ms ? ` (${hostInventory.entries.length})` : ''}`}</span>
+    </button>
+    <button type="button" aria-pressed={page === 'onboarding'} onmouseenter={playCuffTick} onclick={() => go('onboarding')}>
+      <span>{isEn ? '03 // Zero-UAC Scaffold' : '03 // 用户态零 UAC 脚手架'}</span>
+    </button>
+  </div>
+{/snippet}
+
+{#snippet systemSubtabs()}
+  <div class="ds-subtabs" role="group" aria-label={isEn ? 'Cuff-Link System Views' : '系统终端子视图'}>
+    <button type="button" aria-pressed={page === 'connection'} onmouseenter={playCuffTick} onclick={() => go('connection')}>
+      <span>{isEn ? '01 // Link & Doctor' : '01 // 链路与诊断'}</span>
+    </button>
+    <button type="button" aria-pressed={page === 'settings'} onmouseenter={playCuffTick} onclick={() => go('settings')}>
+      <span>{isEn ? '02 // Appearance & Updates' : '02 // 外观与受控更新'}</span>
+    </button>
+    <button type="button" aria-pressed={page === 'activity'} onmouseenter={playCuffTick} onclick={() => go('activity')}>
+      <span>{isEn ? `03 // Command Log (${history.length})` : `03 // 指令轨迹 (${history.length})`}</span>
+    </button>
+  </div>
+{/snippet}
+
+<div class="layout" class:sidebar-collapsed={sidebarCollapsed} data-cuff={cuffCondition}>
+  <ChiralField condition={cuffCondition} {pulseSeq} {lightTheme} />
+  <div class="ds-scanline-overlay" aria-hidden="true"></div>
+
+  <TitleBar
+    {t}
+    active={true}
+    {sidebarToggle}
+    {connected}
+    {cuffCondition}
+    modeLabel={snapshot?.user_mode ?? ''}
+    zenEnabled={snapshot?.zen === 'enabled'}
+    {isEn}
+    onToggleZen={() => {
+      if (snapshot && connected && !busy) {
+        void run({ action: 'zen', zen: snapshot.zen === 'enabled' ? 'disabled' : 'enabled' }, '切换 Zen', 'accepted')
+      }
+    }}
+  />
+
   <aside class="sidebar" id="main-sidebar">
     <nav id="main-navigation" aria-label="主导航">
-      {#each pages as item (item.name)}
-        <button aria-current={page === item.name ? 'page' : undefined} aria-label={item.label} title={item.label} onclick={() => go(item.name)}>
+      <div class="nav-sector-head" aria-hidden="true">SEC.A // TACTICAL</div>
+      {#each tacticalNav as item (item.name)}
+        {@const label = isEn ? item.en : item.zh}
+        <button
+          aria-current={isSectorCurrent(item.name) ? 'page' : undefined}
+          aria-label={item.zh}
+          title={label}
+          onmouseenter={playCuffTick}
+          onclick={() => go(item.name)}
+        >
           <span class="nav-icon-slot" aria-hidden="true"><svg viewBox="0 0 24 24"><path d={item.icon} /></svg></span>
-          <span class="nav-label" aria-hidden="true">{item.label}</span>
+          <span class="nav-label" aria-hidden="true">{label}</span>
+        </button>
+      {/each}
+
+      <div class="nav-sector-head" aria-hidden="true">SEC.B // PROTOCOL</div>
+      {#each protocolNav as item (item.name)}
+        {@const label = isEn ? item.en : item.zh}
+        <button
+          aria-current={isSectorCurrent(item.name) ? 'page' : undefined}
+          aria-label={item.zh}
+          title={label}
+          onmouseenter={playCuffTick}
+          onclick={() => go(item.name)}
+        >
+          <span class="nav-icon-slot" aria-hidden="true"><svg viewBox="0 0 24 24"><path d={item.icon} /></svg></span>
+          <span class="nav-label" aria-hidden="true">{label}</span>
         </button>
       {/each}
     </nav>
+
     <div class="sidebar-footer">
       <span class="nav-icon-slot" aria-hidden="true"><span class="dot" class:offline={!connected}></span></span>
-      <div class="sidebar-footer-text"><strong>{connected ? 'Agent 在线' : 'Agent 未连接'}</strong>{#if sandbox}<small>隔离测试</small>{/if}</div>
+      <div class="sidebar-footer-text">
+        <strong>{connected ? (isEn ? 'KNOT ONLINE' : 'Agent 在线') : (isEn ? 'LINK OFFLINE' : 'Agent 未连接')}</strong>
+        <small>{sandbox ? 'SANDBOX // ISOLATED' : `BRIDGES // v${snapshot?.build?.version ?? '1.5.0'}`}</small>
+      </div>
     </div>
   </aside>
-  <main>
+
+  <main bind:this={mainEl}>
     {#if page === 'runners'}
-      <header class="heading"><div><h1>本机 Runner</h1><p>查看本机进程、资源工作集与逐台启用状态。</p></div><button class="primary" onclick={() => go('discover')}>发现结果{hostInventory?.scanned_at_unix_ms ? ` (${hostInventory.entries.length})` : ''}</button></header>
-      <div class="summary"><span><strong>{managed.length}</strong> 台在管</span><span><strong>{managed.filter((item) => bucketFor(item) === 'busy').length}</strong> 台忙碌</span><span><strong>{managed.filter((item) => bucketFor(item) === 'attention').length}</strong> 台需处理</span>{#if !connected && managed.length}<span>上次已知状态</span>{/if}{#if sandbox}<span>隔离测试 Agent</span>{/if}</div>
+      <header class="heading">
+        <div>
+          <div class="ds-kicker" use:scrambleDecode={'PORTER.UNITS // LOCAL EXECUTION FLEET'}>PORTER.UNITS // LOCAL EXECUTION FLEET</div>
+          <h1>{isEn ? 'Local Porter Units' : '本机 Runner'}</h1>
+        </div>
+        <button class="primary" onmouseenter={playCuffTick} onclick={() => go('discover')}>
+          发现结果{hostInventory?.scanned_at_unix_ms ? ` (${hostInventory.entries.length})` : ''}
+        </button>
+        <div class="ds-strands-bar" aria-hidden="true">
+          <span class="ds-strand-drop"></span>
+          <span class="ds-strand-drop tall"></span>
+          <span class="ds-strand-drop short"></span>
+        </div>
+      </header>
+      {@render runnerSubtabs()}
+
+      <div class="summary">
+        <span><strong>{managed.length}</strong> {isEn ? 'Managed' : '台在管'}</span>
+        <span><strong>{managed.filter((item) => bucketFor(item) === 'busy').length}</strong> {isEn ? 'Busy' : '台忙碌'}</span>
+        <span><strong>{managed.filter((item) => bucketFor(item) === 'attention').length}</strong> {isEn ? 'Attention' : '台需处理'}</span>
+        {#if !connected && managed.length}<span>上次已知状态</span>{/if}
+        {#if sandbox}<span>隔离测试 Agent</span>{/if}
+      </div>
+
       <div class="split">
         <section class="card" aria-label="Runner 列表">
-          <header class="card-head"><h2>运行器 <small>{visible.length} / {managed.length}</small></h2><div class="actions">
-            <input type="search" aria-label="按名称或 ID 搜索 Runner" placeholder="名称或 ID" bind:value={search} oninput={() => { runnerPage = 0; selected = ''; if (detail === 'paths') void tick().then(() => loadLocations(runner?.local_runner_key ?? '')) }} />
-            <select aria-label="筛选运行器" bind:value={filter} onchange={() => { runnerPage = 0; selected = ''; if (detail === 'paths') void tick().then(() => loadLocations(runner?.local_runner_key ?? '')) }}>
-              <option value="all">全部</option>{#each fleetOrder as bucket}<option value={bucket}>{fleetLabels[bucket]}</option>{/each}
-            </select>
-            <button disabled={!connected || busy || rows.length === 0} onclick={() => request('停用全部受管 Runner', 'Agent 逐台评估停止条件并返回各自结果。', { action: 'disable-all' })}>全部停用</button>
-          </div></header>
+          <header class="card-head">
+            <h2>{isEn ? 'Units' : '运行器'} <small>{visible.length} / {managed.length}</small></h2>
+            <div class="actions">
+              <input type="search" aria-label="按名称或 ID 搜索 Runner" placeholder={isEn ? 'Name or ID' : '名称或 ID'} bind:value={search} oninput={() => { runnerPage = 0; selected = ''; if (detail === 'paths') void tick().then(() => loadLocations(runner?.local_runner_key ?? '')) }} />
+              <select aria-label="筛选运行器" bind:value={filter} onchange={() => { runnerPage = 0; selected = ''; if (detail === 'paths') void tick().then(() => loadLocations(runner?.local_runner_key ?? '')) }}>
+                <option value="all">{isEn ? 'All' : '全部'}</option>{#each fleetOrder as bucket}<option value={bucket}>{fleetLabels[bucket]}</option>{/each}
+              </select>
+              <button disabled={!connected || busy || rows.length === 0} onclick={() => request('停用全部受管 Runner', 'Agent 逐台评估停止条件并返回各自结果。', { action: 'disable-all' })}>{isEn ? 'Drain All' : '全部停用'}</button>
+            </div>
+          </header>
           <div class="rows">
             {#each pagedRunners as item (item.local_runner_key)}
               <div class="row" class:chosen={item.local_runner_key === runner?.local_runner_key}>
-                <button class="runner-item" aria-label={item.expected_runner_name} aria-pressed={item.local_runner_key === runner?.local_runner_key} onclick={() => chooseRunner(item.local_runner_key)}>
-                  <span class="runner-icon" aria-hidden="true">{item.backend_kind === 'windows-service' ? 'S' : '›_'}</span><span class="row-text"><strong>{item.expected_runner_name}</strong><small>{backend(item.backend_kind)} · {memory(item)}</small><small><span class="status" data-state={runnerState(item)}>{runnerLabel(item)}</span> {item.desired_enabled ? '允许启动' : '停用意图'}</small></span>
+                <button class="runner-item" aria-label={item.expected_runner_name} aria-pressed={item.local_runner_key === runner?.local_runner_key} onmouseenter={playCuffTick} onclick={() => chooseRunner(item.local_runner_key)}>
+                  <span class="runner-icon" aria-hidden="true">{item.backend_kind === 'windows-service' ? 'S' : '›_'}</span>
+                  <span class="row-text">
+                    <strong>{item.expected_runner_name}</strong>
+                    <small>{backend(item.backend_kind)} · {memory(item)}</small>
+                    <small><span class="status" data-state={runnerState(item)}>{runnerLabel(item)}</span> {item.desired_enabled ? '允许启动' : '停用意图'}</small>
+                  </span>
                 </button>
                 <button class="row-control" disabled={!connected || busy} aria-label={`${item.desired_enabled ? '空闲后停用' : '启用'} ${item.expected_runner_name}`} onclick={() => control(item)}>{item.desired_enabled ? '空闲后停用' : '启用'}</button>
               </div>
-            {:else}<p class="empty">{connected ? '此视图暂无运行器。可以运行扫描。' : '等待 Agent 连接。'}</p>{/each}
+            {:else}
+              <p class="empty">{connected ? '此视图暂无运行器。可以运行扫描。' : '等待 Agent 连接。'}</p>
+            {/each}
           </div>
           {#if pageCount > 1}
             <div class="runner-pagination"><button disabled={displayPage === 0} onclick={() => changeRunnerPage(displayPage - 1)}>上一页</button><small>第 {displayPage + 1} / {pageCount} 页</small><button disabled={displayPage + 1 >= pageCount} onclick={() => changeRunnerPage(displayPage + 1)}>下一页</button></div>
@@ -551,161 +728,211 @@
           <div class="detail">
             {#if runner}
               {@const service = currentService(runner)}
-              <h3>{selectedName}</h3><div class="tags"><span class="status" data-state={runnerState(runner)}>{runnerLabel(runner)}</span><small>{service?.service_state ? serviceNames[service.service_state] : backend(runner.backend_kind)}</small></div>
+              <h3>{selectedName}</h3>
+              <div class="tags"><span class="status" data-state={runnerState(runner)}>{runnerLabel(runner)}</span><small>{service?.service_state ? serviceNames[service.service_state] : backend(runner.backend_kind)}</small></div>
               <div class="segments" role="group" aria-label="Runner 详情视图">
-                <button aria-pressed={detail === 'summary'} onclick={() => chooseDetail('summary')}>概况</button><button aria-pressed={detail === 'paths'} onclick={() => chooseDetail('paths')}>路径</button><button aria-pressed={detail === 'resources'} onclick={() => chooseDetail('resources')}>资源</button>
+                <button aria-pressed={detail === 'summary'} onclick={() => chooseDetail('summary')}>概况</button>
+                <button aria-pressed={detail === 'paths'} onclick={() => chooseDetail('paths')}>路径</button>
+                <button aria-pressed={detail === 'resources'} onclick={() => chooseDetail('resources')}>资源</button>
               </div>
-              {#if detail === 'paths'}{@render pathFacts(locations)}
+              {#if detail === 'paths'}
+                {@render pathFacts(locations)}
               {:else if detail === 'resources'}
-                {#if connected && service?.resources.length}{@render serviceResources(service)}
+                {#if connected && service?.resources.length}
+                  {@render serviceResources(service)}
                 {:else if connected}
-                {#each runner.resource_samples ?? [] as sample}
-                  <dl class="facts"><div><dt>{sample.role} 工作集</dt><dd>{usable(sample) && sample.working_set_bytes != null ? fmtBytes(sample.working_set_bytes) : '未知或已过期'}</dd></div><div><dt>进程与采样</dt><dd>{sample.pid ?? '未知'} · {new Date(sample.sampled_at_unix_ms).toLocaleTimeString('zh-CN')}</dd></div><div><dt>归因与置信度</dt><dd>{sample.attribution} · {sample.confidence}</dd></div></dl>
-                {:else}<p class="muted">Agent 暂无匹配进程的资源样本。</p>{/each}
-                {:else}<p class="muted">Agent 未连接 · 资源已过期。</p>{/if}
+                  {#each runner.resource_samples ?? [] as sample}
+                    <dl class="facts"><div><dt>{sample.role} 工作集</dt><dd>{usable(sample) && sample.working_set_bytes != null ? fmtBytes(sample.working_set_bytes) : '未知或已过期'}</dd></div><div><dt>进程与采样</dt><dd>{sample.pid ?? '未知'} · {new Date(sample.sampled_at_unix_ms).toLocaleTimeString('zh-CN')}</dd></div><div><dt>归因与置信度</dt><dd>{sample.attribution} · {sample.confidence}</dd></div></dl>
+                  {:else}
+                    <p class="muted">Agent 暂无匹配进程的资源样本。</p>
+                  {/each}
+                {:else}
+                  <p class="muted">Agent 未连接 · 资源已过期。</p>
+                {/if}
               {:else}
-                <dl class="facts"><div><dt>目标意图</dt><dd>{runner.desired_enabled ? '启用' : '停用'}</dd></div><div><dt>本机状态</dt><dd>{runnerLabel(runner)}</dd></div>{#if service?.service_state}<div><dt>Windows 服务</dt><dd>{serviceNames[service.service_state]}</dd></div>{/if}<div><dt>接单管理</dt><dd>{runner.managed_admission ? '受管' : '未绑定受管路由'}</dd></div><div><dt>凭证引用</dt><dd>{runner.credential_ref_key || '未配置'}</dd></div>{#if runner.item_reason_code}<div><dt>Agent 原因</dt><dd>{runner.item_reason_code}</dd></div>{/if}{#if admissionConfigProblem}<div><dt>配置结果</dt><dd>{admissionConfigProblem}</dd></div>{/if}</dl>
-                <div class="settings" style="margin-top:0.75rem">
+                <dl class="facts">
+                  <div><dt>目标意图</dt><dd>{runner.desired_enabled ? '启用' : '停用'}</dd></div>
+                  <div><dt>本机状态</dt><dd>{runnerLabel(runner)}</dd></div>
+                  {#if service?.service_state}<div><dt>Windows 服务</dt><dd>{serviceNames[service.service_state]}</dd></div>{/if}
+                  <div><dt>接单管理</dt><dd>{runner.managed_admission ? '受管' : '未绑定受管路由'}</dd></div>
+                  <div><dt>凭证引用</dt><dd>{runner.credential_ref_key || '未配置'}</dd></div>
+                  {#if runner.item_reason_code}<div><dt>Agent 原因</dt><dd>{runner.item_reason_code}</dd></div>{/if}
+                  {#if admissionConfigProblem}<div><dt>配置结果</dt><dd>{admissionConfigProblem}</dd></div>{/if}
+                </dl>
+                <div class="settings divider-top">
                   <label for="admission-credential-key">受管准入凭证名</label>
                   <input id="admission-credential-key" bind:value={credentialKeyDraft} placeholder="runnermesh-example-admission" aria-label="Windows 凭据管理器键名" />
-                  <small class="muted">仅填写 Windows 凭据管理器中的名称，切勿粘贴 PAT 明文</small>
+                  <small class="muted">仅填写系统凭据管理器键名，切勿粘贴 PAT 明文</small>
                 </div>
-                <div class="actions">
+                <div class="actions mt-sm">
                   <button disabled={!connected || busy || !credentialKeyDraft.trim() || looksLikeSecretToken(credentialKeyDraft.trim())} onclick={() => runner && request('启用受管准入', '将核验本机证据与远端精确 Runner 身份后写入受管路由。', { action: 'configure-admission', key: runner.local_runner_key, managed_admission: true, credential_key: credentialKeyDraft.trim(), credential_provider: 'windows-credential-manager', prepare: false })}>启用受管准入</button>
                   <button disabled={!connected || busy || !runner.managed_admission} onclick={() => runner && request('关闭受管准入', '仅在确认已撤出 runnermesh-admit 且 Worker 空闲后关闭。', { action: 'configure-admission', key: runner.local_runner_key, managed_admission: false, credential_key: null, credential_provider: null, prepare: false })}>关闭受管准入</button>
                   <button disabled={!connected || busy} onclick={() => runner && run({ action: 'reconcile', key: runner.local_runner_key }, '重新核对状态', 'runners')}>重新核对状态</button>
                   {#if runner.presentation_status === 'STOPPED' && !runner.desired_enabled}<button disabled={!connected || busy} onclick={() => runner && request('移出本机管理', '保留 GitHub 注册和工作目录。', { action: 'forget', key: runner.local_runner_key })}>移出管理</button>{/if}
                 </div>
               {/if}
-            {:else}<p class="muted">选择一个运行器。</p>{/if}
+            {:else}
+              <p class="muted">选择一个运行器。</p>
+            {/if}
           </div>
         </section>
       </div>
-      {@const isEnRunners = snapshot?.effective_ui_preferences.locale === 'en-US'}
-      <section class="card policy-section" aria-label={isEnRunners ? 'Clean User-Session Runner Onboarding Guide' : '用户会话 Runner 引导指南'}>
-        <header class="card-head">
-          <h2>{isEnRunners ? 'User-Session Runner Guided Onboarding (v1.2)' : '普通用户会话 Runner 引导指南（v1.2）'}</h2>
-          <div class="actions">
+
+    {:else if page === 'onboarding'}
+      <header class="heading">
+        <div>
+          <div class="ds-kicker" use:scrambleDecode={'PORTER.SCAFFOLD // ZERO-UAC USER SESSION'}>PORTER.SCAFFOLD // ZERO-UAC USER SESSION</div>
+          <h1>{isEn ? 'Zero-UAC Runner Scaffold' : '用户态零 UAC 接入向导'}</h1>
+        </div>
+        <div class="ds-strands-bar" aria-hidden="true">
+          <span class="ds-strand-drop"></span>
+          <span class="ds-strand-drop tall"></span>
+        </div>
+      </header>
+      {@render runnerSubtabs()}
+
+      <div class="split">
+        <section class="card" aria-label={isEn ? 'Clean User-Session Runner Onboarding Guide' : '用户会话 Runner 引导指南'}>
+          <header class="card-head">
+            <h2>{isEn ? '01 // Host Preflight & Steps' : '01 // 本机预检与无损接入步骤'}</h2>
+            <div class="actions">
+              {#if onboardingReport}
+                <span class="status" data-state={onboardingReport.readiness === 'READY_USER_SESSION' ? 'ENABLED' : 'UNKNOWN'}>
+                  {onboardingReport.readiness}
+                </span>
+              {/if}
+              <button class="primary" disabled={!connected || onboardingLoading} onclick={loadOnboardingGuide}>
+                {onboardingLoading ? (isEn ? 'Scanning…' : '预检中…') : (isEn ? 'Run Preflight' : '生成预检步骤')}
+              </button>
+            </div>
+          </header>
+          <div class="detail">
+            {#if onboardingError}<p class="notice" role="alert">{onboardingError}</p>{/if}
             {#if onboardingReport}
-              <span class="status" data-state={onboardingReport.readiness === 'READY_USER_SESSION' ? 'ENABLED' : 'UNKNOWN'}>
-                {onboardingReport.readiness}
-              </span>
+              <dl class="facts">
+                <div><dt>{isEn ? 'User-Session Units' : '用户会话单元'}</dt><dd>{onboardingReport.managed_user_session_count}</dd></div>
+                <div><dt>{isEn ? 'External SCM Services' : '外部服务单元'}</dt><dd>{onboardingReport.external_service_count}</dd></div>
+                <div><dt>{isEn ? 'Observe-Only' : '仅观察单元'}</dt><dd>{onboardingReport.observe_only_runner_count}</dd></div>
+                <div><dt>{isEn ? 'Suggested Folder' : '推荐独立目录'}</dt><dd><code>{onboardingReport.suggested_runner_root}</code></dd></div>
+              </dl>
+              {#each onboardingReport.steps as step (step.step_id)}
+                <div class="settings divider-top">
+                  <strong>{isEn ? step.title_en : step.title_zh}</strong>
+                  <p class="muted">{isEn ? step.description_en : step.description_zh}</p>
+                  {#if step.command}<code>{step.command}</code>{/if}
+                  {#if isEn ? step.reversible_note_en : step.reversible_note_zh}
+                    <small class="muted">{isEn ? step.reversible_note_en : step.reversible_note_zh}</small>
+                  {/if}
+                </div>
+              {/each}
+            {:else}
+              <p class="muted">{isEn ? 'Click Run Preflight to inspect local readiness without touching existing Windows Services.' : '点击「生成预检步骤」生成免 UAC 用户态 Runner 接入清单（绝不改动既有服务）。'}</p>
             {/if}
-            <button disabled={!connected || onboardingLoading} onclick={loadOnboardingGuide}>
-              {onboardingLoading
-                ? (isEnRunners ? 'Checking…' : '正在生成…')
-                : (isEnRunners ? 'Refresh Preflight Guide' : '生成本机预检与接入步骤')}
-            </button>
           </div>
-        </header>
-        <div class="detail">
-          <p class="muted">
-            {isEnRunners
-              ? 'Read-only preflight guide: never modifies existing Windows Services or deletes GitHub registrations. Explains how to add a standard user-session runner for zero-UAC Job Object CPU/EcoQoS control.'
-              : '只读预检指南：绝不修改既有 Windows 服务或删除 GitHub 注册。提供可复制、可回滚的普通用户会话 Runner 接入步骤，免 UAC 解锁完整 CPU 限额与 EcoQoS 控制。'}
-          </p>
-          {#if onboardingError}<p class="notice" role="alert">{onboardingError}</p>{/if}
-          {#if onboardingReport}
-            <dl class="facts">
-              <div><dt>{isEnRunners ? 'User-Session Runners' : '用户会话 Runner'}</dt><dd>{onboardingReport.managed_user_session_count}</dd></div>
-              <div><dt>{isEnRunners ? 'External Service Runners' : '外部服务 Runner'}</dt><dd>{onboardingReport.external_service_count}</dd></div>
-              <div><dt>{isEnRunners ? 'Observe-Only Runners' : '仅监测状态数'}</dt><dd>{onboardingReport.observe_only_runner_count}</dd></div>
-              <div><dt>{isEnRunners ? 'Suggested Root' : '推荐独立目录'}</dt><dd><code>{onboardingReport.suggested_runner_root}</code></dd></div>
-            </dl>
-            {#each onboardingReport.steps as step (step.step_id)}
-              <div class="settings" style="margin-top:0.75rem; padding-top:0.5rem; border-top:1px solid var(--border, #333)">
-                <strong>{isEnRunners ? step.title_en : step.title_zh}</strong>
-                <p class="muted">{isEnRunners ? step.description_en : step.description_zh}</p>
-                {#if step.command}<code>{step.command}</code>{/if}
-                {#if isEnRunners ? step.reversible_note_en : step.reversible_note_zh}
-                  <small class="muted">{isEnRunners ? step.reversible_note_en : step.reversible_note_zh}</small>
-                {/if}
-              </div>
-            {/each}
-          {/if}
-          <div class="settings" style="margin-top:0.9rem; padding-top:0.75rem; border-top:1px solid var(--border, #333)">
-            <strong>{isEnRunners ? 'Reversible User-Session Folder Scaffold (v1.3)' : '可回滚的用户态 Runner 目录脚手架（v1.3）'}</strong>
-            <p class="muted">
-              {isEnRunners
-                ? 'Standard-user only (zero UAC, zero Windows Service edits, zero PATs). Refuses existing .runner folders, symlinks, or system paths.'
-                : '纯普通用户操作（零 UAC、零 Windows 服务改动、零 PAT 经手）。自动拒绝已有 .runner 注册目录、符号链接或系统目录。'}
-            </p>
-            <label for="setup-target-dir">{isEnRunners ? 'Dedicated Runner Folder' : '独立用户态目录路径'}</label>
+        </section>
+
+        <section class="card" aria-label={isEn ? 'Reversible Directory Scaffold' : '可回滚目录脚手架'}>
+          <header class="card-head">
+            <h2>{isEn ? '02 // Reversible Folder Scaffold' : '02 // 可回滚用户态目录脚手架'}</h2>
+          </header>
+          <div class="detail settings">
+            <label for="setup-target-dir">{isEn ? 'Dedicated Runner Folder' : '独立用户态目录路径'}</label>
             <input id="setup-target-dir" bind:value={setupTargetDir} placeholder="C:\runners\user-session" />
             <div class="actions">
               <button disabled={setupBusy || !setupTargetDir.trim()} onclick={() => void runRunnerSetupScaffold(false)}>
-                {setupBusy ? (isEnRunners ? 'Checking…' : '正在检查…') : (isEnRunners ? 'Preflight Check (Dry-Run)' : '预检目录（Dry-Run）')}
+                {setupBusy ? (isEn ? 'Checking…' : '检查中…') : (isEn ? 'Dry-Run Check' : '预检目录 (Dry-Run)')}
               </button>
-              <button disabled={setupBusy || !setupTargetDir.trim()} onclick={() => void runRunnerSetupScaffold(true)}>
-                {isEnRunners ? 'Create Reversible Scaffold' : '创建用户态目录脚手架'}
+              <button class="primary" disabled={setupBusy || !setupTargetDir.trim()} onclick={() => void runRunnerSetupScaffold(true)}>
+                {isEn ? 'Create Scaffold' : '创建目录脚手架'}
               </button>
             </div>
             {#if setupError}<p class="notice" role="alert">{setupError}</p>{/if}
             {#if setupReport}
-              <dl class="facts" style="margin-top:0.5rem">
-                <div><dt>{isEnRunners ? 'Mode' : '执行模式'}</dt><dd>{setupReport.mode}</dd></div>
-                <div><dt>{isEnRunners ? 'Created Items' : '已创建项'}</dt><dd>{setupReport.created_items.length ? setupReport.created_items.join(', ') : (isEnRunners ? 'None (Dry-Run)' : '无（仅预检）')}</dd></div>
+              <dl class="facts mt-sm">
+                <div><dt>{isEn ? 'Mode' : '执行模式'}</dt><dd>{setupReport.mode}</dd></div>
+                <div><dt>{isEn ? 'Created' : '已创建项'}</dt><dd>{setupReport.created_items.length ? setupReport.created_items.join(', ') : (isEn ? 'None (Dry-Run)' : '无（仅预检）')}</dd></div>
               </dl>
               {#each setupReport.warnings as w}<p class="muted">⚠ {w}</p>{/each}
               {#each setupReport.next_steps as ns}<small class="muted">• {ns}</small>{/each}
             {/if}
           </div>
-        </div>
-      </section>
+        </section>
+      </div>
+
     {:else if page === 'discover'}
-      <header class="heading"><div><h1>发现与接管</h1><p>Agent 每 15 分钟更新本机发现结果。</p></div><div class="actions"><button disabled={!connected || busy} onclick={() => addDirectory = !addDirectory}>仅检查指定目录</button><button class="primary" disabled={!connected || busy} onclick={() => scan()}>扫描本机</button></div></header>
-      {#if addDirectory}<form class="summary" onsubmit={(event) => { event.preventDefault(); void scan(directory.trim()) }}><label for="runner-home">本机安装目录</label><input id="runner-home" bind:value={directory} required placeholder="C:\runners\build" /><button disabled={!connected || busy} type="submit">检查目录</button></form>{/if}
+      <header class="heading">
+        <div>
+          <div class="ds-kicker" use:scrambleDecode={'ODRADEK.RADAR // HOST RUNNER DISCOVERY'}>ODRADEK.RADAR // HOST RUNNER DISCOVERY</div>
+          <h1>{isEn ? 'Odradek Discovery' : '发现与接管'}</h1>
+        </div>
+        <div class="actions">
+          <button disabled={!connected || busy} onclick={() => addDirectory = !addDirectory}>{isEn ? 'Inspect Folder' : '仅检查指定目录'}</button>
+          <button class="primary" disabled={!connected || busy} onclick={() => scan()}>扫描本机</button>
+        </div>
+        <div class="ds-strands-bar" aria-hidden="true">
+          <span class="ds-strand-drop"></span>
+          <span class="ds-strand-drop tall"></span>
+        </div>
+      </header>
+      {@render runnerSubtabs()}
+
+      {#if addDirectory}
+        <form class="summary" onsubmit={(event) => { event.preventDefault(); void scan(directory.trim()) }}>
+          <label for="runner-home">本机安装目录</label>
+          <input id="runner-home" bind:value={directory} required placeholder="C:\runners\build" />
+          <button disabled={!connected || busy} type="submit">检查目录</button>
+        </form>
+      {/if}
       <div class="summary scan-summary" aria-label="扫描范围和来源">
         <strong>{directoryMode ? '指定目录检查' : '最近一次本机全量扫描'}</strong>
         <span data-full-scan-time>{inventory?.scanned_at_unix_ms ? scanTime(inventory.scanned_at_unix_ms) : '暂无扫描记录'}</span>
         {#if inventory?.scanned_at_unix_ms}
           <div class="scan-source-list">
             {#each scanSources as source (source.id)}
-            {@const retryTime = inventory.retried_sources?.[source.id]}
-            {@const label = directoryMode && source.id === 'sessions' ? '目录读取' : source.label}
-            {@const scan = lastScanStatus(inventory, source)}
-            {@const retry = lastRetryStatus(inventory, source)}
-            {@const evidence = inventory.retry_results?.[source.id]?.process_evidence}
-            {@const scanEvidence = source.id === 'processes' ? inventory.full_scan_process_evidence : undefined}
-            {@const lastEvidence = retryTime && retryTime >= (inventory.scanned_at_unix_ms ?? 0)
-              ? evidence : scanEvidence}
-            {@const recordedReasons = Object.entries(lastEvidence?.reason_counts ?? {})}
-            <div class="scan-source" class:highlighted={highlightedSource === source.id} data-scan-source={source.id} tabindex="-1">
-              <div class="scan-source-heading">
-                <strong>{label}</strong>
-                <span data-source-scan-status>
-                  {directoryMode ? '检查状态' : '最新全量扫描状态'} · {scan ? scanStatus[scan] : '旧记录未保留'}{scanEvidence?.candidates ? ` · 已核验 ${scanEvidence.verified} / ${scanEvidence.candidates} 项` : ''}
-                </span>
-                {#if !directoryMode && (scan !== 'ok' || inventory[source.field] !== 'ok')}
-                  <button disabled={!connected || busy} onclick={() => retrySource(source.id)}>{retryingSource === source.id ? '正在重试…' : '重试' + label}</button>
+              {@const retryTime = inventory.retried_sources?.[source.id]}
+              {@const label = directoryMode && source.id === 'sessions' ? '目录读取' : source.label}
+              {@const scan = lastScanStatus(inventory, source)}
+              {@const retry = lastRetryStatus(inventory, source)}
+              {@const evidence = inventory.retry_results?.[source.id]?.process_evidence}
+              {@const scanEvidence = source.id === 'processes' ? inventory.full_scan_process_evidence : undefined}
+              {@const lastEvidence = retryTime && retryTime >= (inventory.scanned_at_unix_ms ?? 0) ? evidence : scanEvidence}
+              {@const recordedReasons = Object.entries(lastEvidence?.reason_counts ?? {})}
+              <div class="scan-source" class:highlighted={highlightedSource === source.id} data-scan-source={source.id} tabindex="-1">
+                <div class="scan-source-heading">
+                  <strong>{label}</strong>
+                  <span data-source-scan-status>
+                    {directoryMode ? '检查状态' : '最新全量扫描状态'} · {scan ? scanStatus[scan] : '旧记录未保留'}{scanEvidence?.candidates ? ` · 已核验 ${scanEvidence.verified} / ${scanEvidence.candidates} 项` : ''}
+                  </span>
+                  {#if !directoryMode && (scan !== 'ok' || inventory[source.field] !== 'ok')}
+                    <button disabled={!connected || busy} onclick={() => retrySource(source.id)}>{retryingSource === source.id ? '正在重试…' : '重试' + label}</button>
+                  {/if}
+                </div>
+                {#if source.id === 'processes' && (scan !== 'ok' || inventory[source.field] !== 'ok')}
+                  <p data-source-reasons>
+                    <strong>待核对原因</strong>
+                    {#if processReasons.size}
+                      {[...processReasons].map(([reason, count]) => `${observationReasons[reason] ?? reason}（${count} 项）`).join('；')}
+                    {:else if recordedReasons.length}
+                      {recordedReasons.map(([reason, count]) => `${observationReasons[reason] ?? reason}（${count} 项）`).join('；')}
+                    {:else if !candidates.length}
+                      暂无候选可核验进程归属。
+                    {:else}
+                      本次扫描未取得完整的进程归属证据。
+                    {/if}
+                  </p>
+                {/if}
+                {#if !directoryMode && (retryTime || source.id === 'processes')}
+                  <p data-source-retry role="status">
+                    <strong>上次单项重试</strong>
+                    {#if retryTime}
+                      <time datetime={new Date(retryTime).toISOString()}>{scanTime(retryTime)}</time> · {retry ? scanStatus[retry] : '结果未保留'}
+                      {#if evidence} · 已核验 {evidence.verified} / {evidence.candidates} 项{/if}
+                    {:else}
+                      暂无记录
+                    {/if}
+                  </p>
                 {/if}
               </div>
-              {#if source.id === 'processes' && (scan !== 'ok' || inventory[source.field] !== 'ok')}
-                <p data-source-reasons>
-                  <strong>待核对原因</strong>
-                  {#if processReasons.size}
-                    {[...processReasons].map(([reason, count]) => `${observationReasons[reason] ?? reason}（${count} 项）`).join('；')}
-                  {:else if recordedReasons.length}
-                    {recordedReasons.map(([reason, count]) => `${observationReasons[reason] ?? reason}（${count} 项）`).join('；')}
-                  {:else if !candidates.length}
-                    暂无候选可核验进程归属。
-                  {:else}
-                    本次扫描未取得完整的进程归属证据。
-                  {/if}
-                </p>
-              {/if}
-              {#if !directoryMode && (retryTime || source.id === 'processes')}
-                <p data-source-retry role="status">
-                  <strong>上次单项重试</strong>
-                  {#if retryTime}
-                    <time datetime={new Date(retryTime).toISOString()}>{scanTime(retryTime)}</time> · {retry ? scanStatus[retry] : '结果未保留'}
-                    {#if evidence} · 已核验 {evidence.verified} / {evidence.candidates} 项{/if}
-                  {:else}
-                    暂无记录
-                  {/if}
-                </p>
-              {/if}
-            </div>
             {/each}
           </div>
         {/if}
@@ -713,102 +940,339 @@
       </div>
       {#if inventory?.cache_write_failed}<p class="notice">本次结果可查看，Agent 无法保存到本机缓存。</p>{/if}
       <div class="split">
-        <section class="card"><header class="card-head" data-scan-results tabindex="-1"><h2>发现结果</h2><small>{candidates.length} 个候选</small></header><div class="rows">
-          {#each candidates as entry (entry.candidate.local_discovery_key)}
-            {@const key = entry.candidate.local_discovery_key}
-            <div class="row" class:chosen={key === candidateKey}><button class="runner-item" aria-pressed={candidateKey === key} onclick={() => { candidateKey = key }}><span class="runner-icon" aria-hidden="true">⌕</span><span class="row-text"><strong>{entry.locations.runner_name ?? '未核实名称'}</strong><small title={entry.locations.runner_home}>{entry.locations.runner_home}</small><small>{backend(entry.candidate.backend_kind)} · {inventoryState(key)}{entry.stale ? ' · 上次发现' : ''}</small></span></button></div>
-          {:else}<p class="empty">{inventory?.scanned_at_unix_ms ? '本次扫描未找到候选。' : '暂无历史结果。可立即扫描或等待后台更新。'}</p>{/each}
-        </div></section>
-        <section class="card"><header class="card-head"><h2>身份与权限</h2></header><div class="detail">{#if candidate && selectedEntry}
-          {@const observation = inventoryStatuses[candidate.local_discovery_key]}
-          <h3>{candidateLocations?.runner_name ?? '未核实名称'}</h3>
-          <dl class="facts">
-            <div><dt>上次发现</dt><dd>{scanTime(selectedEntry.last_seen_unix_ms)}</dd></div>
-            <div><dt>当前状态</dt><dd>{inventoryState(candidate.local_discovery_key)}{observation?.reason ? ` · ${observationReasons[observation.reason] ?? observation.reason}` : ''}</dd></div>
-            {#if observation?.service_state}<div><dt>Runner 进程状态</dt><dd>{lifeNames[observation.lifecycle]}</dd></div>{/if}
-            <div><dt>接管条件</dt><dd>{directoryMode ? '请先扫描本机，核对注册冲突' : selectedEntry.stale ? '需重新核对发现证据' : candidate.same_scope_collision ? '有同范围 Runner，需核对冲突' : candidate.enrollment_eligible ? '可检查接管' : candidate.refusal_reason ?? '仅观察'}</dd></div>
-          </dl>
-          {@render pathFacts(candidateLocations)}
-          {#if connected && observation?.resources.length}{@render serviceResources(observation)}{/if}
-          <button class="primary" disabled={busy || !connected || directoryMode || selectedEntry.stale || !candidate.enrollment_eligible || candidate.same_scope_collision} onclick={() => candidate && prepareEnroll(candidate)}>检查并接管…</button>
-        {:else}<p class="muted">选择发现结果以检查。</p>{/if}</div></section>
+        <section class="card">
+          <header class="card-head" data-scan-results tabindex="-1"><h2>发现结果</h2><small>{candidates.length} 个候选</small></header>
+          <div class="rows">
+            {#each candidates as entry (entry.candidate.local_discovery_key)}
+              {@const key = entry.candidate.local_discovery_key}
+              <div class="row" class:chosen={key === candidateKey}>
+                <button class="runner-item" aria-pressed={candidateKey === key} onmouseenter={playCuffTick} onclick={() => { candidateKey = key }}>
+                  <span class="runner-icon" aria-hidden="true">⌕</span>
+                  <span class="row-text">
+                    <strong>{entry.locations.runner_name ?? '未核实名称'}</strong>
+                    <small title={entry.locations.runner_home}>{entry.locations.runner_home}</small>
+                    <small>{backend(entry.candidate.backend_kind)} · {inventoryState(key)}{entry.stale ? ' · 上次发现' : ''}</small>
+                  </span>
+                </button>
+              </div>
+            {:else}
+              <p class="empty">{inventory?.scanned_at_unix_ms ? '本次扫描未找到候选。' : '暂无历史结果。可立即扫描或等待后台更新。'}</p>
+            {/each}
+          </div>
+        </section>
+        <section class="card">
+          <header class="card-head"><h2>身份与权限</h2></header>
+          <div class="detail">
+            {#if candidate && selectedEntry}
+              {@const observation = inventoryStatuses[candidate.local_discovery_key]}
+              <h3>{candidateLocations?.runner_name ?? '未核实名称'}</h3>
+              <dl class="facts">
+                <div><dt>上次发现</dt><dd>{scanTime(selectedEntry.last_seen_unix_ms)}</dd></div>
+                <div><dt>当前状态</dt><dd>{inventoryState(candidate.local_discovery_key)}{observation?.reason ? ` · ${observationReasons[observation.reason] ?? observation.reason}` : ''}</dd></div>
+                {#if observation?.service_state}<div><dt>Runner 进程状态</dt><dd>{lifeNames[observation.lifecycle]}</dd></div>{/if}
+                <div><dt>接管条件</dt><dd>{directoryMode ? '请先扫描本机，核对注册冲突' : selectedEntry.stale ? '需重新核对发现证据' : candidate.same_scope_collision ? '有同范围 Runner，需核对冲突' : candidate.enrollment_eligible ? '可检查接管' : candidate.refusal_reason ?? '仅观察'}</dd></div>
+              </dl>
+              {@render pathFacts(candidateLocations)}
+              {#if connected && observation?.resources.length}{@render serviceResources(observation)}{/if}
+              <button class="primary" disabled={busy || !connected || directoryMode || selectedEntry.stale || !candidate.enrollment_eligible || candidate.same_scope_collision} onclick={() => candidate && prepareEnroll(candidate)}>检查并接管…</button>
+            {:else}
+              <p class="muted">选择发现结果以检查。</p>
+            {/if}
+          </div>
+        </section>
       </div>
+
     {:else if page === 'overview'}
-      <Overview {snapshot} {connected} {lastObserved} {sampleClock} {host} {localInsights} inventory={hostInventory}
-        records={rows} services={Object.values(registeredStatuses)}
+      <Overview
+        {snapshot}
+        {connected}
+        {lastObserved}
+        {sampleClock}
+        {host}
+        {localInsights}
+        inventory={hostInventory}
+        records={rows}
+        services={Object.values(registeredStatuses)}
         mode={modes.find(([key]) => key === snapshot?.user_mode)?.[1] ?? snapshot?.user_mode}
         health={snapshot ? format(snapshot.health) : undefined}
-        onRunners={openRunners} onScan={openScan} onPolicy={() => go('policy')} onConnection={() => go('connection')}
-        reasonText={(code) => observationReasons[code] ?? code}/>
+        onRunners={openRunners}
+        onScan={openScan}
+        onPolicy={() => go('auto-policy')}
+        onConnection={() => go('connection')}
+        onMesh={() => go('mesh')}
+        reasonText={(code) => observationReasons[code] ?? code}
+      />
+
     {:else if page === 'workflow'}
-      <WorkflowPanel {snapshot} />
+      <WorkflowPanel {snapshot} onPulse={emitOdradekPulse} />
+
     {:else if page === 'mesh'}
-      <header class="heading"><div><h1>{snapshot?.effective_ui_preferences.locale === 'en-US' ? 'Mesh Observation' : '网格观测 (Mesh)'}</h1><p>{snapshot?.effective_ui_preferences.locale === 'en-US' ? 'Read-only fleet observation from a headless RunnerMesh Hub (works with or without a local Agent).' : '只读查看无头 RunnerMesh Hub 聚合的节点状态与有限历史（支持无本机 Agent 的纯管理模式）。'}</p></div></header>
+      <header class="heading">
+        <div>
+          <div class="ds-kicker" use:scrambleDecode={'CHIRAL.NETWORK // MULTI-KNOT FLEET MATRIX'}>CHIRAL.NETWORK // MULTI-KNOT FLEET MATRIX</div>
+          <h1>{isEn ? 'Chiral Mesh Network' : '开罗尔算力网格'}</h1>
+        </div>
+        <div class="ds-strands-bar" aria-hidden="true">
+          <span class="ds-strand-drop"></span>
+          <span class="ds-strand-drop tall"></span>
+          <span class="ds-strand-drop short"></span>
+        </div>
+      </header>
       <MeshPanel {snapshot} {connected} {busy} onRun={run} />
+
     {:else if page === 'auto-policy'}
-      <header class="heading"><div><h1>{snapshot?.effective_ui_preferences.locale === 'en-US' ? 'Intelligent Auto Policy' : '智能自动策略'}</h1><p>{snapshot?.effective_ui_preferences.locale === 'en-US' ? 'Configure opt-in v0.3 Enhanced Auto rules, battery boundaries, app rules, and local dry-run simulation.' : '配置 v0.3 增强自动策略、空闲/冷却防抖、电池保护、非 Steam 应用规则与本地模拟。'}</p></div></header>
+      <header class="heading">
+        <div>
+          <div class="ds-kicker" use:scrambleDecode={'CHIRAL.GUARDRAILS // SENSING & BANDWIDTH QUOTA'}>CHIRAL.GUARDRAILS // SENSING & BANDWIDTH QUOTA</div>
+          <h1>{isEn ? 'Auto Sensing & Quota' : '智能感知与带宽配额'}</h1>
+        </div>
+        <div class="ds-strands-bar" aria-hidden="true">
+          <span class="ds-strand-drop"></span>
+          <span class="ds-strand-drop tall"></span>
+        </div>
+      </header>
       {#if snapshot}
         <AutoPolicyPanel {snapshot} records={rows} {connected} {busy} onRun={run} />
+      {:else}
+        <p class="empty">{isEn ? 'Waiting for local Agent connection…' : '等待本机 Agent 连接…'}</p>
       {/if}
+
     {:else if page === 'policy'}
-      <header class="heading"><div><h1>资源策略</h1><p>由 Agent 统一管理工作站模式、Zen、探针以及 Windows 原生资源控制。</p></div></header>
+      <header class="heading">
+        <div>
+          <div class="ds-kicker" use:scrambleDecode={'KERNEL.ENFORCEMENT // JOB OBJECT & ECOQOS'}>KERNEL.ENFORCEMENT // JOB OBJECT & ECOQOS</div>
+          <h1>{isEn ? 'Resource Enforcement' : '资源策略与限频'}</h1>
+        </div>
+        <div class="ds-strands-bar" aria-hidden="true">
+          <span class="ds-strand-drop"></span>
+          <span class="ds-strand-drop tall"></span>
+        </div>
+      </header>
       {#if snapshot}
         <div class="split">
-          <section class="card"><header class="card-head"><h2>工作站策略</h2></header><div class="detail settings"><label>工作模式<select value={snapshot.user_mode} disabled={busy || !connected} onchange={(event) => run({ action: 'mode', mode: event.currentTarget.value }, '设置工作模式', 'accepted')}>{#each modes as [key,label]}<option value={key}>{label}</option>{/each}</select></label><label>自动空闲阈值<select value={String(snapshot.auto_idle_threshold_seconds)} disabled={busy || !connected} onchange={(event) => run({ action: 'idle-threshold', seconds: +event.currentTarget.value }, '设置空闲阈值', 'accepted')}><option value="300">5 分钟</option><option value="600">10 分钟</option><option value="900">15 分钟</option></select></label><button disabled={busy || !connected} onclick={() => snapshot && run({ action: 'zen', zen: snapshot.zen === 'enabled' ? 'disabled' : 'enabled' }, '切换 Zen', 'accepted')}>{snapshot.zen === 'enabled' ? '退出 Zen' : '开启 Zen'}</button></div></section>
-          <section class="card"><header class="card-head"><h2>自动模式探针</h2></header><div class="detail settings">{#each snapshot.probes as probe (probe.id)}<label class="check"><input type="checkbox" checked={probe.enabled} disabled={busy || !connected} onchange={(event) => run({ action: 'probe', probe_id: probe.id, enabled: event.currentTarget.checked }, `设置探针 ${probe.id}`, 'accepted')} />{probe.id}<small>{probe.runtime_state}</small></label>{:else}<p class="muted">暂无探针快照。</p>{/each}</div></section>
+          <section class="card">
+            <header class="card-head"><h2>{isEn ? 'Workstation Mode & Zen' : '工作站模式与 ZEN 覆盖'}</h2></header>
+            <div class="detail settings">
+              <label>
+                {isEn ? 'Operating Mode' : '工作模式'}
+                <select value={snapshot.user_mode} disabled={busy || !connected} onchange={(event) => run({ action: 'mode', mode: event.currentTarget.value as UserModeKey }, '设置工作模式', 'accepted')}>
+                  {#each modes as [key, label]}<option value={key}>{label}</option>{/each}
+                </select>
+              </label>
+              <label>
+                {isEn ? 'Idle Threshold' : '自动空闲阈值'}
+                <select value={String(snapshot.auto_idle_threshold_seconds)} disabled={busy || !connected} onchange={(event) => run({ action: 'idle-threshold', seconds: +event.currentTarget.value }, '设置空闲阈值', 'accepted')}>
+                  <option value="300">5 分钟</option>
+                  <option value="600">10 分钟</option>
+                  <option value="900">15 分钟</option>
+                </select>
+              </label>
+              <HoldButton
+                label={snapshot.zen === 'enabled' ? (isEn ? 'Hold to Exit Zen Isolation' : '按住蓄力 // 解除 ZEN 静默隔离') : (isEn ? 'Hold to Engage Zen Isolation' : '按住蓄力 // 启动 ZEN 静默隔离')}
+                tag="ZEN"
+                disabled={busy || !connected}
+                onEngage={() => {
+                  if (snapshot) {
+                    emitOdradekPulse()
+                    void run({ action: 'zen', zen: snapshot.zen === 'enabled' ? 'disabled' : 'enabled' }, '切换 Zen', 'accepted')
+                  }
+                }}
+              />
+            </div>
+          </section>
+          <section class="card">
+            <header class="card-head"><h2>{isEn ? 'Auto Sensing Probes' : '自动感知探针'}</h2></header>
+            <div class="detail settings">
+              {#each snapshot.probes as probe (probe.id)}
+                <label class="check">
+                  <input type="checkbox" checked={probe.enabled} disabled={busy || !connected} onchange={(event) => run({ action: 'probe', probe_id: probe.id, enabled: event.currentTarget.checked }, `设置探针 ${probe.id}`, 'accepted')} />
+                  <code>{probe.id}</code>
+                  <small>{probe.runtime_state}</small>
+                </label>
+              {:else}
+                <p class="muted">暂无探针快照。</p>
+              {/each}
+            </div>
+          </section>
         </div>
         <ResourcePolicyPanel {snapshot} records={rows} {connected} {busy} onRun={run} />
+      {:else}
+        <p class="empty">{isEn ? 'Waiting for local Agent connection…' : '等待本机 Agent 连接…'}</p>
       {/if}
+
     {:else if page === 'activity'}
-      <header class="heading"><div><h1>操作轨迹</h1><p>本窗口发送的 Agent 请求及返回结果。</p></div></header>
-      <section class="card">{#each history as entry}<div class="history"><time>{entry.time}</time><span><strong>{entry.label}</strong><small>{entry.result}</small></span></div>{:else}<p class="empty">本窗口暂无操作。</p>{/each}</section>
+      <header class="heading">
+        <div>
+          <div class="ds-kicker" use:scrambleDecode={'CUFF.TERMINAL // COMMAND DISPATCH LOG'}>CUFF.TERMINAL // COMMAND DISPATCH LOG</div>
+          <h1>{isEn ? 'Command Trajectory' : '操作轨迹'}</h1>
+        </div>
+        <div class="ds-strands-bar" aria-hidden="true">
+          <span class="ds-strand-drop"></span>
+          <span class="ds-strand-drop short"></span>
+        </div>
+      </header>
+      {@render systemSubtabs()}
+      <section class="card">
+        {#each history as entry}
+          <div class="history"><time>{entry.time}</time><span><strong>{entry.label}</strong><small>{entry.result}</small></span></div>
+        {:else}
+          <p class="empty">{isEn ? 'No commands dispatched in this session.' : '本窗口暂无指令记录。'}</p>
+        {/each}
+      </section>
+
     {:else if page === 'connection'}
-      <header class="heading"><div><h1>连接与诊断</h1><p>本机命名管道和 Agent 诊断结果。</p></div><button class="primary" disabled={!connected || busy} onclick={runDoctor}>运行诊断</button></header>
-      <div class="split"><section class="card"><header class="card-head"><h2>Agent 连接</h2></header><div class="detail"><p>{connected ? '本机命名管道已连接' : '等待 Agent 连接'}</p>{#if snapshot}<dl class="facts">{#each snapshot.links as link}<div><dt>{link.kind}</dt><dd>{link.state}{link.reason_code ? ` · ${link.reason_code}` : ''}</dd></div>{/each}</dl>{/if}</div></section><section class="card"><header class="card-head"><h2>诊断结果</h2></header><div class="detail">{#if doctor}<dl class="facts">{#each doctor.checks as check}<div><dt>{check.id}</dt><dd>{check.status}{check.reason_code ? ` · ${check.reason_code}` : ''}</dd></div>{/each}</dl>{:else}<p class="muted">运行诊断以读取结果。</p>{/if}</div></section></div>
-    {:else}
-      <header class="heading"><div><h1>设置与外观</h1><p>通过 Agent 更新本机偏好。</p></div></header>
-      {#if snapshot}
-        {@const isEn = snapshot.effective_ui_preferences.locale === 'en-US'}
-        <div class="split">
-          <section class="card"><header class="card-head"><h2>{isEn ? 'Appearance' : '外观'}</h2></header><div class="detail settings"><label>{isEn ? 'Theme' : '主题'}<select value={snapshot.ui_preferences.theme} disabled={!connected || busy} onchange={(event) => changePreference('theme', event.currentTarget.value as UiPreferences['theme'])}><option value="system">{isEn ? 'System' : '跟随系统'}</option><option value="light">{isEn ? 'Light' : '明亮'}</option><option value="dark">{isEn ? 'Dark' : '石墨'}</option></select></label><label>{isEn ? 'Language' : '语言'}<select value={snapshot.ui_preferences.language} disabled={!connected || busy} onchange={(event) => changePreference('language', event.currentTarget.value as UiPreferences['language'])}><option value="system">{isEn ? 'System' : '跟随系统'}</option><option value="zh-CN">简体中文 (zh-CN)</option><option value="en-US">English (en-US)</option></select></label><label class="check"><input type="checkbox" checked={snapshot.ui_preferences.menu_hints_enabled} disabled={!connected || busy} onchange={(event) => changePreference('menu_hints_enabled', event.currentTarget.checked)} />{isEn ? 'Tray menu hints' : '托盘菜单提示'}</label></div></section>
-          <section class="card"><header class="card-head"><h2>{isEn ? 'Maintenance & Guided Updates' : '维护与受控更新检查'}</h2></header><div class="detail settings">
-            <label class="check"><input type="checkbox" checked={snapshot.start_on_login_preference} disabled={!connected || busy} onchange={(event) => run({ action: 'start-on-login', enabled: event.currentTarget.checked }, '登录启动偏好', 'accepted')} />{isEn ? 'Remember start-on-login preference' : '记住登录启动偏好'}<small>{isEn ? 'Preference only; does not mutate OS startup entries' : '仅保存偏好，不等于已核验的启动项注册'}</small></label>
-            <label class="check"><input type="checkbox" checked={snapshot.update_checks_enabled} disabled={!connected || busy} onchange={(event) => run({ action: 'update-checks', enabled: event.currentTarget.checked }, '更新检查偏好', 'accepted')} />{isEn ? 'Opt in to release-channel metadata checks' : '允许主动检查发布通道元数据'}<small>{isEn ? 'Read-only metadata only; never silently downloads or overwrites binaries' : '仅只读核对版本与 SHA-256，绝不静默下载或覆盖程序'}</small></label>
-            <label>{isEn ? 'Release Channel HTTPS URL (optional)' : '发布通道 HTTPS 地址（可选）'}
-              <input type="url" placeholder="https://api.github.com/repos/jerry-devlab/runnermesh/releases/latest" bind:value={updateChannelUrl} disabled={updateCheckBusy} />
-            </label>
-            <div class="actions">
-              <button class="primary" disabled={updateCheckBusy} onclick={async () => {
-                updateCheckBusy = true
-                updateCheckError = ''
-                try {
-                  updateCheckResult = await checkForUpdates(updateChannelUrl.trim() || null, false)
-                } catch (err) {
-                  updateCheckError = explain(err)
-                } finally {
-                  updateCheckBusy = false
-                }
-              }}>{updateCheckBusy ? (isEn ? 'Checking…' : '正在检查…') : (isEn ? 'Check for Updates' : '检查更新')}</button>
-            </div>
-            {#if updateCheckError}<p class="notice" role="alert">{updateCheckError}</p>{/if}
-            {#if updateCheckResult}
-              <dl class="facts">
-                <div><dt>{isEn ? 'Status' : '检查状态'}</dt><dd><strong>{updateCheckResult.status}</strong> <code>({updateCheckResult.reason_code})</code></dd></div>
-                <div><dt>{isEn ? 'Current Build' : '当前版本'}</dt><dd><code>{updateCheckResult.current_version}</code> ({updateCheckResult.current_target})</dd></div>
-                {#if updateCheckResult.latest_version}<div><dt>{isEn ? 'Published Candidate' : '通道最新版本'}</dt><dd><code>{updateCheckResult.latest_version}</code></dd></div>{/if}
-                {#if updateCheckResult.artifact_sha256}<div><dt>SHA-256</dt><dd><code>{updateCheckResult.artifact_sha256}</code>{updateCheckResult.provenance_verified ? (isEn ? ' (provenance verified)' : '（provenance 已校验）') : ''}</dd></div>{/if}
-                {#if updateCheckResult.guided_upgrade_command}<div><dt>{isEn ? 'Guided Transactional Upgrade' : '引导式事务升级命令'}</dt><dd><code>{updateCheckResult.guided_upgrade_command}</code><small>{isEn ? 'Preserves active-job deferral and immutable rollback slot.' : '保留活跃任务延迟切换与不可变回滚槽位保障。'}</small></dd></div>{/if}
-                {#if updateCheckResult.release_notes_url}<div><dt>{isEn ? 'Release Notes' : '发布说明'}</dt><dd><code>{updateCheckResult.release_notes_url}</code></dd></div>{/if}
+      <header class="heading">
+        <div>
+          <div class="ds-kicker" use:scrambleDecode={'CUFF.DIAGNOSTICS // NAMED PIPE & DOCTOR'}>CUFF.DIAGNOSTICS // NAMED PIPE & DOCTOR</div>
+          <h1>{isEn ? 'Link & Diagnostics' : '连接与诊断'}</h1>
+        </div>
+        <button class="primary" disabled={!connected || busy} onclick={runDoctor}>{isEn ? 'Run Doctor' : '运行诊断'}</button>
+        <div class="ds-strands-bar" aria-hidden="true">
+          <span class="ds-strand-drop"></span>
+          <span class="ds-strand-drop tall"></span>
+        </div>
+      </header>
+      {@render systemSubtabs()}
+      <div class="split">
+        <section class="card">
+          <header class="card-head"><h2>{isEn ? 'Local IPC Pipe' : '本机命名管道链路'}</h2></header>
+          <div class="detail">
+            <p>{connected ? (isEn ? 'Named Pipe IPC synchronized.' : '本机命名管道已同步连接') : (isEn ? 'Awaiting local Agent.' : '等待 Agent 连接')}</p>
+            {#if snapshot}
+              <dl class="facts mt-sm">
+                {#each snapshot.links as link}
+                  <div><dt><code>{link.kind}</code></dt><dd>{link.state}{link.reason_code ? ` · ${link.reason_code}` : ''}</dd></div>
+                {/each}
               </dl>
             {/if}
-          </div></section>
+          </div>
+        </section>
+        <section class="card">
+          <header class="card-head"><h2>{isEn ? 'Doctor Matrix' : '系统自检矩阵'}</h2></header>
+          <div class="detail">
+            {#if doctor}
+              <dl class="facts">
+                {#each doctor.checks as check}
+                  <div>
+                    <dt><code>{check.id}</code></dt>
+                    <dd>
+                      <span class="status" data-state={check.status === 'PASS' ? 'ONLINE' : 'DEGRADED'}>{check.status}</span>
+                      {#if check.reason_code} <code>{check.reason_code}</code>{/if}
+                    </dd>
+                  </div>
+                {/each}
+              </dl>
+            {:else}
+              <p class="muted">{isEn ? 'Click Run Doctor to verify host & runtime invariants.' : '点击「运行诊断」核验本机运行时与安全不变量。'}</p>
+            {/if}
+          </div>
+        </section>
+      </div>
+
+    {:else}
+      <header class="heading">
+        <div>
+          <div class="ds-kicker" use:scrambleDecode={'CUFF.PREFERENCES // HOLOGRAM & UPDATES'}>CUFF.PREFERENCES // HOLOGRAM & UPDATES</div>
+          <h1>{isEn ? 'Appearance & Updates' : '设置与外观'}</h1>
+        </div>
+        <div class="ds-strands-bar" aria-hidden="true">
+          <span class="ds-strand-drop"></span>
+          <span class="ds-strand-drop tall"></span>
+        </div>
+      </header>
+      {@render systemSubtabs()}
+      {#if snapshot}
+        <div class="split">
+          <section class="card">
+            <header class="card-head"><h2>{isEn ? 'Hologram Theme & Locale' : '全息主题与语言'}</h2></header>
+            <div class="detail settings">
+              <label>
+                {isEn ? 'Projection Theme' : '全息主题'}
+                <select value={snapshot.ui_preferences.theme} disabled={!connected || busy} onchange={(event) => changePreference('theme', event.currentTarget.value as UiPreferences['theme'])}>
+                  <option value="system">{isEn ? 'System Auto' : '跟随系统'}</option>
+                  <option value="dark">{isEn ? 'Cuff-Link Abyssal Hologram (Dark)' : '铐环深空全息（暗黑）'}</option>
+                  <option value="light">{isEn ? 'BRIDGES Cleanroom Facility (Light)' : 'BRIDGES 洁净实验室（明亮）'}</option>
+                </select>
+              </label>
+              <label>
+                {isEn ? 'Interface Language' : '界面语言'}
+                <select value={snapshot.ui_preferences.language} disabled={!connected || busy} onchange={(event) => changePreference('language', event.currentTarget.value as UiPreferences['language'])}>
+                  <option value="system">{isEn ? 'System' : '跟随系统'}</option>
+                  <option value="zh-CN">简体中文 (zh-CN)</option>
+                  <option value="en-US">English (en-US)</option>
+                </select>
+              </label>
+              <label class="check">
+                <input type="checkbox" checked={snapshot.ui_preferences.menu_hints_enabled} disabled={!connected || busy} onchange={(event) => changePreference('menu_hints_enabled', event.currentTarget.checked)} />
+                {isEn ? 'Tray menu hints' : '托盘菜单提示'}
+              </label>
+            </div>
+          </section>
+
+          <section class="card">
+            <header class="card-head"><h2>{isEn ? 'Guided Transactional Updates' : '受控版本核验与事务升级'}</h2></header>
+            <div class="detail settings">
+              <label class="check">
+                <input type="checkbox" checked={snapshot.start_on_login_preference} disabled={!connected || busy} onchange={(event) => run({ action: 'start-on-login', enabled: event.currentTarget.checked }, '登录启动偏好', 'accepted')} />
+                {isEn ? 'Remember start-on-login preference' : '记住登录启动偏好'}
+              </label>
+              <label class="check">
+                <input type="checkbox" checked={snapshot.update_checks_enabled} disabled={!connected || busy} onchange={(event) => run({ action: 'update-checks', enabled: event.currentTarget.checked }, '更新检查偏好', 'accepted')} />
+                {isEn ? 'Allow manual release-channel metadata check (never auto-overwrites)' : '允许主动核对发布通道 SHA-256（绝不静默覆盖）'}
+              </label>
+              <label>
+                {isEn ? 'Custom Channel HTTPS URL (optional)' : '自定义通道 HTTPS 地址（可选）'}
+                <input type="url" placeholder="https://api.github.com/repos/jerry-devlab/runnermesh/releases/latest" bind:value={updateChannelUrl} disabled={updateCheckBusy} />
+              </label>
+              <div class="actions">
+                <button class="primary" disabled={updateCheckBusy} onclick={async () => {
+                  emitOdradekPulse()
+                  updateCheckBusy = true
+                  updateCheckError = ''
+                  try {
+                    updateCheckResult = await checkForUpdates(updateChannelUrl.trim() || null, false)
+                  } catch (err) {
+                    updateCheckError = explain(err)
+                  } finally {
+                    updateCheckBusy = false
+                  }
+                }}>{updateCheckBusy ? (isEn ? 'Checking…' : '核验中…') : (isEn ? 'Check Release Channel' : '检查版本更新')}</button>
+              </div>
+              {#if updateCheckError}<p class="notice" role="alert">{updateCheckError}</p>{/if}
+              {#if updateCheckResult}
+                <dl class="facts mt-sm">
+                  <div><dt>{isEn ? 'Status' : '状态'}</dt><dd><strong>{updateCheckResult.status}</strong> <code>({updateCheckResult.reason_code})</code></dd></div>
+                  <div><dt>{isEn ? 'Current' : '当前构建'}</dt><dd><code>{updateCheckResult.current_version}</code> ({updateCheckResult.current_target})</dd></div>
+                  {#if updateCheckResult.latest_version}<div><dt>{isEn ? 'Published' : '通道最新'}</dt><dd><code>{updateCheckResult.latest_version}</code></dd></div>{/if}
+                  {#if updateCheckResult.artifact_sha256}<div><dt>SHA-256</dt><dd><code>{updateCheckResult.artifact_sha256}</code>{updateCheckResult.provenance_verified ? (isEn ? ' (provenance verified)' : '（provenance 已校验）') : ''}</dd></div>{/if}
+                  {#if updateCheckResult.guided_upgrade_command}<div><dt>{isEn ? 'Guided Command' : '事务升级命令'}</dt><dd><code>{updateCheckResult.guided_upgrade_command}</code></dd></div>{/if}
+                  {#if updateCheckResult.release_notes_url}<div><dt>{isEn ? 'Release Notes' : '发布说明'}</dt><dd><code>{updateCheckResult.release_notes_url}</code></dd></div>{/if}
+                </dl>
+              {/if}
+            </div>
+          </section>
         </div>
       {/if}
     {/if}
-    {#if !connected && connectionProblem}<p class="notice" role="alert">{connectionProblem}</p>{:else if problem}<p class="notice" role="alert">{problem}</p>{:else if feed}<p class="notice" role="status">{feed}</p>{/if}
+
+    {#if !connected && connectionProblem}
+      <p class="notice" role="alert">{connectionProblem}</p>
+    {:else if problem}
+      <p class="notice" role="alert">{problem}</p>
+    {:else if feed}
+      <p class="notice" role="status">{feed}</p>
+    {/if}
   </main>
 </div>
 
 <dialog bind:this={dialogs} aria-labelledby="confirm-heading">
-  {#if pending}<h2 id="confirm-heading">{pending.title}</h2><p>{pending.explanation}</p><div class="actions"><button onclick={() => dialogs.close()}>取消</button><button class="primary" onclick={() => { if (pending) { const command = pending; dialogs.close(); void run(command.action, command.title, 'runners') } }}>确认</button></div>{/if}
+  {#if pending}
+    <div class="ds-kicker">BRIDGES // CONFIRM OPERATION</div>
+    <h2 id="confirm-heading">{pending.title}</h2>
+    <p>{pending.explanation}</p>
+    <div class="actions">
+      <button onclick={() => dialogs.close()}>取消</button>
+      <button class="primary" onclick={() => { if (pending) { const command = pending; dialogs.close(); emitOdradekPulse(); void run(command.action, command.title, 'runners') } }}>确认</button>
+    </div>
+  {/if}
 </dialog>

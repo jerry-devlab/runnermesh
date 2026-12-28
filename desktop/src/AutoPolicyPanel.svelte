@@ -478,14 +478,17 @@
             onchange={(event) => { if (draft) { draft.enhanced_enabled = event.currentTarget.checked; markDirty() } }}
           />
           {isEn
-            ? 'Enable v0.3 Enhanced Auto (opt-in; uncheck anytime to revert to legacy Auto Lite)'
-            : '启用 v0.3 增强自动策略（主动启用，随时可取消以退回经典 Auto Lite）'}
+            ? 'Enable Enhanced Auto Sensing (uncheck anytime to revert to Auto Lite)'
+            : '启用增强自动感知引擎（随时可取消退回经典 Auto Lite）'}
         </label>
-        <p class="muted">
-          {isEn
-            ? 'Privacy invariant: captures only idle duration, same-user foreground executable basename, Steam RunningAppID, AC/battery, and session lock. Never captures keystrokes, window titles, or document paths.'
-            : '隐私边界：仅读取闲置时长、同用户前台进程基名、Steam RunningAppID、电源与锁屏状态；绝不采集键入内容、窗口标题或文档路径。'}
-        </p>
+        <details class="ds-protocol-note">
+          <summary>{isEn ? '[ ? PRIVACY & TELEMETRY BOUNDARY ]' : '[ ? 隐私采集边界说明 ]'}</summary>
+          <div>
+            {isEn
+              ? 'Captures only idle duration, same-user foreground executable basename, Steam RunningAppID, AC/battery, and session lock. Never reads keystrokes, window titles, or file paths.'
+              : '仅读取闲置时长、同用户前台进程文件名、Steam AppID、电源与锁屏状态；绝不采集键入内容、窗口标题或文件路径。'}
+          </div>
+        </details>
 
         <label>
           {isEn ? 'Protection debounce (0–60 s)' : '快速保护防抖（0–60 秒）'}
@@ -573,18 +576,111 @@
   </section>
 </div>
 
-<div class="split policy-section">
-  <section class="card" aria-label={isEn ? 'Custom Non-Steam App Rules' : '自定义非 Steam 应用规则'}>
-    <header class="card-head">
-      <h2>{isEn ? 'Custom Non-Steam App Rules' : '自定义非 Steam 应用匹配规则'}</h2>
-      <small>{draft?.app_rules.length ?? 0} / {MAX_APP_RULES}</small>
-    </header>
-    <div class="detail settings">
-      <p class="muted">
-        {isEn
-          ? 'Exact same-user executable basenames only (e.g. blender.exe). Gaming is never guessed from CPU/GPU utilization.'
-          : '仅精确匹配同用户进程可执行文件基名（例如 blender.exe），绝不通过 CPU/GPU 高占用猜测游戏。'}
-      </p>
+<section class="card policy-section" aria-label={isEn ? 'Supply Budget and Thermal Cooldown' : '每日算力配额与散热冷却'}>
+  <header class="card-head">
+    <h2>{isEn ? 'Chiral Supply Quota & Timefall Thermal Cooldown' : '每日开罗尔算力配额与时间雨散热护栏'}</h2>
+    <span class="status" data-state={budgetStatus?.protecting ? 'DEGRADED' : budgetStatus?.enabled ? 'SUPPORTED' : 'UNKNOWN'}>
+      {budgetStatus?.state ?? 'DISABLED'}
+    </span>
+  </header>
+  {#if budgetStatus}
+    <div class="detail">
+      <dl class="facts">
+        <div>
+          <dt>{isEn ? 'Daily Used / Cap' : '今日已用 / 配额'}</dt>
+          <dd>{Math.floor(budgetStatus.daily_used_secs / 60)}m / {Math.floor(budgetStatus.daily_budget_secs / 60)}m</dd>
+        </div>
+        <div>
+          <dt>{isEn ? 'Continuous Busy / Cap' : '连续满载 / 阈值'}</dt>
+          <dd>{Math.floor(budgetStatus.continuous_busy_secs / 60)}m / {Math.floor(budgetStatus.max_continuous_busy_secs / 60)}m</dd>
+        </div>
+        <div>
+          <dt>{isEn ? 'Cooldown Remaining' : '剩余冷却时间'}</dt>
+          <dd>{budgetStatus.cooldown_remaining_secs}s</dd>
+        </div>
+      </dl>
+    </div>
+  {/if}
+  <div class="form">
+    <label class="check">
+      <input
+        type="checkbox"
+        disabled={!connected || busy}
+        bind:checked={budgetDraft.enabled}
+        onchange={() => { budgetDirty = true }}
+      />
+      {isEn ? 'Enable daily CI quota & continuous-load thermal shelter (graceful drain, zero active kills)' : '启用每日 CI 配额与连续满载散热休整（优雅撤回标签，绝不强杀活跃构建）'}
+    </label>
+    <div class="sim-grid">
+      <label>
+        {isEn ? 'Daily CI budget (min, 0=unlimited)' : '每日 CI 上限（分钟，0=不限）'}
+        <input
+          type="number"
+          min="0"
+          max="1440"
+          step="1"
+          disabled={!connected || busy}
+          bind:value={budgetDraft.daily_ci_minutes_budget}
+          oninput={() => { budgetDirty = true }}
+        />
+      </label>
+      <label>
+        {isEn ? 'Max continuous busy (min, 0=off)' : '最大连续满载（分钟，0=关闭）'}
+        <input
+          type="number"
+          min="0"
+          max="720"
+          step="1"
+          disabled={!connected || busy}
+          bind:value={budgetDraft.max_continuous_busy_minutes}
+          oninput={() => { budgetDirty = true }}
+        />
+      </label>
+      <label>
+        {isEn ? 'Cooldown duration (min, 1–240)' : '散热休息时长（分钟，1–240）'}
+        <input
+          type="number"
+          min="1"
+          max="240"
+          step="1"
+          disabled={!connected || busy}
+          bind:value={budgetDraft.cooldown_minutes}
+          oninput={() => { budgetDirty = true }}
+        />
+      </label>
+      <label>
+        {isEn ? 'Reset UTC offset (min, e.g. 480=UTC+8)' : '重置时区偏移（分钟，如 480=UTC+8）'}
+        <input
+          type="number"
+          min="-720"
+          max="840"
+          step="1"
+          disabled={!connected || busy}
+          bind:value={budgetDraft.reset_utc_offset_minutes}
+          oninput={() => { budgetDirty = true }}
+        />
+      </label>
+    </div>
+    {#if budgetError}<p class="notice" role="alert">{budgetError}</p>{/if}
+    <div class="actions">
+      <button type="button" class="primary" disabled={!connected || busy} onclick={applySupplyBudget}>
+        {isEn ? 'Save Quota Guard' : '保存配额护栏'}
+      </button>
+      <button type="button" class="secondary" disabled={!connected || busy} onclick={resetSupplyBudgetCounters}>
+        {isEn ? 'Reset Today & Cooldown' : '重置今日计数与冷却'}
+      </button>
+    </div>
+  </div>
+</section>
+
+<details class="ds-drawer policy-section">
+  <summary>
+    <span>
+      {isEn ? '⚙ APP RULES & QUIET-HOURS SCHEDULES' : '⚙ 自定义应用规则与静默错峰时段'}
+      {' · '}({draft?.app_rules.length ?? 0} + {draft?.quiet_hours?.length ?? 0})
+    </span>
+  </summary>
+  <div class="detail settings">
       {#if draft}
         <div class="sim-grid">
           <input type="text" aria-label={isEn ? 'Rule ID' : '规则 ID'} placeholder={isEn ? 'Rule ID (e.g. blender)' : '规则 ID（如 blender）'} bind:value={newRuleId} disabled={!connected || busy} />
@@ -623,12 +719,7 @@
           <p class="muted">{isEn ? 'No custom non-Steam rules configured yet.' : '尚未添加自定义非 Steam 应用规则。'}</p>
         {/if}
 
-        <h3 class="subsection-title">{isEn ? 'Quiet Hours / Off-Peak Schedule Weights (v0.7)' : '静默 / 错峰时段权重（v0.7）'} ({draft.quiet_hours?.length ?? 0} / {MAX_QUIET_HOURS_RULES})</h3>
-        <p class="muted">
-          {isEn
-            ? 'Optional schedule windows (days 0=Sun..6=Sat, 24h HH:MM, overnight wrap supported). Preserves HardSafety > Zen > Manual > Auto.'
-            : '可选静默/错峰窗口（星期 0=周日..6=周六，24 小时 HH:MM，支持跨夜）。始终遵循 硬安全 > Zen > 手动 > 自动 优先级。'}
-        </p>
+        <h3 class="subsection-title">{isEn ? 'Quiet Hours / Off-Peak Schedule Weights' : '静默 / 错峰时段权重'} ({draft.quiet_hours?.length ?? 0} / {MAX_QUIET_HOURS_RULES})</h3>
         <div class="sim-grid">
           <input type="text" placeholder={isEn ? 'Rule ID (e.g. workday-quiet)' : '规则 ID（如 workday-quiet）'} bind:value={newQhId} disabled={!connected || busy} />
           <input type="text" placeholder={isEn ? 'Days (e.g. 1,2,3,4,5 or empty=daily)' : '星期（如 1,2,3,4,5，留空=每天）'} bind:value={newQhDays} disabled={!connected || busy} />
@@ -663,17 +754,19 @@
           <p class="muted">{isEn ? 'No quiet-hours windows configured (default disabled).' : '尚未配置静默/错峰时段（默认关闭）。'}</p>
         {/if}
       {/if}
-    </div>
-  </section>
+  </div>
+</details>
 
-  <section class="card" aria-label={isEn ? 'Local Policy Dry-Run Simulator' : '本地策略 Dry-Run 模拟'}>
-    <header class="card-head">
-      <h2>{isEn ? 'Local Dry-Run Preview (Zero Side Effects)' : '本地模拟 / Dry-Run 预览（零真实写入）'}</h2>
-      <button class="primary" disabled={!connected || simBusy} onclick={runSimulation}>
-        {simBusy ? (isEn ? 'Simulating…' : '模拟中…') : (isEn ? 'Run Dry-Run' : '执行模拟')}
-      </button>
-    </header>
-    <div class="detail settings">
+<details class="ds-drawer policy-section">
+  <summary>
+    <span>{isEn ? '⚙ LOCAL POLICY DRY-RUN SIMULATOR' : '⚙ 本地策略无副作用模拟器 (DRY-RUN)'}</span>
+  </summary>
+  <div class="detail settings">
+      <div class="actions">
+        <button class="primary" disabled={!connected || simBusy} onclick={runSimulation}>
+          {simBusy ? (isEn ? 'Simulating…' : '模拟中…') : (isEn ? 'Run Dry-Run' : '执行模拟')}
+        </button>
+      </div>
       <div class="sim-grid">
         <label>
           {isEn ? 'Mode' : '工作模式'}
@@ -776,115 +869,13 @@
           {/if}
         </dl>
       {/if}
-    </div>
-  </section>
-</div>
-
-<section class="card policy-section" aria-label={isEn ? 'Supply Budget and Thermal Cooldown' : '每日算力配额与散热冷却'}>
-  <header class="card-head">
-    <h2>{isEn ? 'Supply Budget & Thermal Cooldown (v1.1)' : '本机每日算力配额与连续满载散热冷却（v1.1）'}</h2>
-    <span class="status" data-state={budgetStatus?.protecting ? 'DEGRADED' : budgetStatus?.enabled ? 'SUPPORTED' : 'UNKNOWN'}>
-      {budgetStatus?.state ?? 'DISABLED'}
-    </span>
-  </header>
-  <p class="hint">
-    {isEn
-      ? 'Prevents personal laptops from running CI non-stop during PR floods. Withdraws runnermesh-admit non-destructively (never kills active Workers); ForceCI overrides budget manually.'
-      : '防止连续 PR 洪峰让笔记本全天满载耗电发热。触发后仅优雅撤回 runnermesh-admit（绝不强杀活跃 Worker），手动 ForceCI 可临时覆盖。'}
-  </p>
-  {#if budgetStatus}
-    <dl class="facts">
-      <div>
-        <dt>{isEn ? 'Daily Used / Cap' : '今日已用 / 配额'}</dt>
-        <dd>{Math.floor(budgetStatus.daily_used_secs / 60)}m / {Math.floor(budgetStatus.daily_budget_secs / 60)}m</dd>
-      </div>
-      <div>
-        <dt>{isEn ? 'Continuous Busy / Cap' : '连续满载 / 阈值'}</dt>
-        <dd>{Math.floor(budgetStatus.continuous_busy_secs / 60)}m / {Math.floor(budgetStatus.max_continuous_busy_secs / 60)}m</dd>
-      </div>
-      <div>
-        <dt>{isEn ? 'Cooldown Remaining' : '剩余冷却时间'}</dt>
-        <dd>{budgetStatus.cooldown_remaining_secs}s</dd>
-      </div>
-    </dl>
-  {/if}
-  <div class="form">
-    <label class="check">
-      <input
-        type="checkbox"
-        disabled={!connected || busy}
-        bind:checked={budgetDraft.enabled}
-        onchange={() => { budgetDirty = true }}
-      />
-      {isEn ? 'Enable daily CI budget & continuous busy thermal cooldown' : '启用每日 CI 配额与连续满载冷却保护'}
-    </label>
-    <div class="split">
-      <label>
-        {isEn ? 'Daily CI budget (min, 0=unlimited)' : '每日 CI 总时长上限（分钟，0=不限）'}
-        <input
-          type="number"
-          min="0"
-          max="1440"
-          step="1"
-          disabled={!connected || busy}
-          bind:value={budgetDraft.daily_ci_minutes_budget}
-          oninput={() => { budgetDirty = true }}
-        />
-      </label>
-      <label>
-        {isEn ? 'Max continuous busy (min, 0=off)' : '最大连续满载时长（分钟，0=关闭）'}
-        <input
-          type="number"
-          min="0"
-          max="720"
-          step="1"
-          disabled={!connected || busy}
-          bind:value={budgetDraft.max_continuous_busy_minutes}
-          oninput={() => { budgetDirty = true }}
-        />
-      </label>
-      <label>
-        {isEn ? 'Cooldown duration (min, 1–240)' : '冷却休息时长（分钟，1–240）'}
-        <input
-          type="number"
-          min="1"
-          max="240"
-          step="1"
-          disabled={!connected || busy}
-          bind:value={budgetDraft.cooldown_minutes}
-          oninput={() => { budgetDirty = true }}
-        />
-      </label>
-      <label>
-        {isEn ? 'Daily reset UTC offset (min, e.g. 480 for UTC+8)' : '每日重置时区偏移（分钟，如 UTC+8 填 480）'}
-        <input
-          type="number"
-          min="-720"
-          max="840"
-          step="1"
-          disabled={!connected || busy}
-          bind:value={budgetDraft.reset_utc_offset_minutes}
-          oninput={() => { budgetDirty = true }}
-        />
-      </label>
-    </div>
-    {#if budgetError}<p class="notice" role="alert">{budgetError}</p>{/if}
-    <div class="actions">
-      <button type="button" disabled={!connected || busy} onclick={applySupplyBudget}>
-        {isEn ? 'Save Budget Policy' : '保存配额策略'}
-      </button>
-      <button type="button" class="secondary" disabled={!connected || busy} onclick={resetSupplyBudgetCounters}>
-        {isEn ? 'Reset Counters' : '重置今日计数与冷却'}
-      </button>
-    </div>
   </div>
-</section>
+</details>
 
-<section class="card policy-section" aria-label={isEn ? 'Redacted Policy Transition History' : '脱敏策略变更记录'}>
-  <header class="card-head">
-    <h2>{isEn ? 'Bounded Redacted Policy History' : '有限脱敏策略切换记录（最多保留 100 条）'}</h2>
-    <small>{history.length} / 100</small>
-  </header>
+<details class="ds-drawer policy-section">
+  <summary>
+    <span>{isEn ? '⚙ REDACTED POLICY TRANSITION LOG' : '⚙ 脱敏策略切换轨迹'} ({history.length} / 100)</span>
+  </summary>
   {#if history.length}
     {#each history as item, idx (`${item.timestamp_unix_ms}-${idx}`)}
       <div class="history">
@@ -904,4 +895,4 @@
   {:else}
     <p class="empty">{isEn ? 'No policy transitions recorded yet in this Agent session.' : '本轮 Agent 运行期间暂无策略切换记录。'}</p>
   {/if}
-</section>
+</details>
