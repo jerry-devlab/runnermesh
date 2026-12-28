@@ -952,6 +952,9 @@ type Replies = {
 }
 type Reply = { [Key in keyof Replies]: { type: Key; payload: Replies[Key] } }[keyof Replies] | { type: 'rejected'; payload: { reason_code: string } }
 
+export type UserModeKey = 'auto' | 'work' | 'gaming' | 'idle' | 'maintenance' | 'force-ci'
+export type ZenState = 'enabled' | 'disabled'
+
 export type Action =
   | { action: 'snapshot' | 'doctor' | 'registry' | 'runners' | 'disable-all' | 'check-updates' | 'open-config' | 'open-data' | 'open-logs' | 'exit-after-drain' }
   | { action: 'discover'; runner_home: string | null }
@@ -968,8 +971,8 @@ export type Action =
       credential_provider: string | null
       prepare: boolean
     }
-  | { action: 'mode'; mode: string }
-  | { action: 'zen'; zen: string }
+  | { action: 'mode'; mode: UserModeKey }
+  | { action: 'zen'; zen: ZenState }
   | { action: 'probe'; probe_id: string; enabled: boolean }
   | { action: 'preferences'; ui_preferences: UiPreferences }
   | { action: 'start-on-login' | 'update-checks'; enabled: boolean }

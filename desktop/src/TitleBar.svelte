@@ -94,6 +94,7 @@
           type="button"
           class="cuff-pill"
           class:active-zen={zenEnabled}
+          aria-pressed={zenEnabled}
           onmouseenter={playCuffTick}
           onclick={onToggleZen}
           title={isEn ? 'Toggle Zen Isolation Override' : '切换 ZEN 静默隔离覆盖'}
@@ -104,6 +105,7 @@
       <button
         type="button"
         class="cuff-pill"
+        aria-pressed={sfxOn}
         onmouseenter={playCuffTick}
         onclick={handleSfxClick}
         title={isEn ? 'Toggle Cuff-Link Procedural UI Sound' : '切换铐环电子合成微音效'}

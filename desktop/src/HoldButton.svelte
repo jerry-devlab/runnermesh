@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onMount } from 'svelte'
   import { playCuffTick, startHoldChargeSound, type HoldChargeSound } from './cuffAudio'
   import { prefersReducedMotion } from './cuffMotion'
 
@@ -18,16 +19,63 @@
 
   let pct = $state(0)
   let rafId = 0
+  let resetTimerId = 0
   let chargeAudio: HoldChargeSound | null = null
   let engagedLock = false
+  let unmounted = false
+
+  function clearResetTimer() {
+    if (resetTimerId !== 0) {
+      window.clearTimeout(resetTimerId)
+      resetTimerId = 0
+    }
+  }
+
+  function scheduleEngageReset() {
+    clearResetTimer()
+    resetTimerId = window.setTimeout(() => {
+      resetTimerId = 0
+      if (unmounted) return
+      pct = 0
+      engagedLock = false
+    }, 480)
+  }
+
+  function abortHoldImmediate() {
+    cancelAnimationFrame(rafId)
+    rafId = 0
+    clearResetTimer()
+    chargeAudio?.stop(false)
+    chargeAudio = null
+    engagedLock = false
+    if (!unmounted) pct = 0
+  }
+
+  onMount(() => {
+    const onWindowBlur = () => abortHoldImmediate()
+    window.addEventListener('blur', onWindowBlur)
+    return () => {
+      unmounted = true
+      window.removeEventListener('blur', onWindowBlur)
+      abortHoldImmediate()
+    }
+  })
+
+  $effect(() => {
+    if (disabled && (pct > 0 || chargeAudio !== null || rafId !== 0)) {
+      abortHoldImmediate()
+    }
+  })
 
   function beginHold(e: PointerEvent) {
-    if (disabled || e.button !== 0) return
+    if (unmounted || disabled || engagedLock || e.button !== 0) return
     if (prefersReducedMotion()) {
+      engagedLock = true
       onEngage()
+      scheduleEngageReset()
       return
     }
-    engagedLock = false
+    clearResetTimer()
     cancelAnimationFrame(rafId)
     chargeAudio?.stop(false)
     chargeAudio = startHoldChargeSound()
@@ -35,18 +83,20 @@
     const initialPct = pct
 
     function step(now: number) {
+      if (unmounted || disabled) {
+        abortHoldImmediate()
+        return
+      }
       const elapsed = now - started
       pct = Math.min(100, initialPct + (elapsed / holdMs) * 100)
       chargeAudio?.update(pct)
       if (pct >= 100) {
+        rafId = 0
         engagedLock = true
         chargeAudio?.stop(true)
         chargeAudio = null
         onEngage()
-        window.setTimeout(() => {
-          pct = 0
-          engagedLock = false
-        }, 480)
+        scheduleEngageReset()
         return
       }
       rafId = requestAnimationFrame(step)
@@ -56,24 +106,35 @@
 
   function releaseHold() {
     cancelAnimationFrame(rafId)
-    if (engagedLock) return
+    rafId = 0
+    if (unmounted || engagedLock) return
     chargeAudio?.stop(false)
     chargeAudio = null
     if (pct <= 0) return
 
     function decay() {
+      if (unmounted || engagedLock) return
       pct = Math.max(0, pct - 9)
       if (pct > 0) rafId = requestAnimationFrame(decay)
+      else rafId = 0
     }
     rafId = requestAnimationFrame(decay)
   }
 
   function onKeyDown(e: KeyboardEvent) {
-    if (disabled) return
+    if (unmounted || disabled || e.repeat || engagedLock) return
     if (e.key === 'Enter' || e.key === ' ') {
       e.preventDefault()
-      chargeAudio?.stop(true)
+      cancelAnimationFrame(rafId)
+      rafId = 0
+      engagedLock = true
+      if (chargeAudio) {
+        chargeAudio.stop(true)
+        chargeAudio = null
+      }
+      pct = 100
       onEngage()
+      scheduleEngageReset()
     }
   }
 </script>

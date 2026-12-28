@@ -104,6 +104,8 @@ export interface HoldChargeSound {
   stop(completed: boolean): void
 }
 
+const MAX_HOLD_CHARGE_SECS = 5.0
+
 /** Rising frequency synthesizer for Bridges Hold-to-Engage triggers. */
 export function startHoldChargeSound(): HoldChargeSound {
   const ac = ensureCtx()
@@ -121,7 +123,19 @@ export function startHoldChargeSound(): HoldChargeSound {
   gain.gain.setValueAtTime(0.024, t)
   osc.connect(gain).connect(ac.destination)
   osc.start(t)
+  // Failsafe upper bound so an interrupted caller can never leave a stuck tone.
+  osc.stop(t + MAX_HOLD_CHARGE_SECS)
   let stopped = false
+
+  osc.onended = () => {
+    stopped = true
+    try {
+      osc.disconnect()
+      gain.disconnect()
+    } catch {
+      // ignore already-disconnected nodes
+    }
+  }
 
   return {
     update(pct: number) {
@@ -133,8 +147,11 @@ export function startHoldChargeSound(): HoldChargeSound {
       if (stopped) return
       stopped = true
       try {
-        gain.gain.exponentialRampToValueAtTime(0.0001, ac.currentTime + 0.03)
-        osc.stop(ac.currentTime + 0.035)
+        const now = ac.currentTime
+        gain.gain.cancelScheduledValues(now)
+        gain.gain.setValueAtTime(0.024, now)
+        gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.03)
+        osc.stop(now + 0.035)
       } catch {
         // ignore already-stopped oscillator
       }

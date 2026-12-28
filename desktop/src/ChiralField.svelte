@@ -16,14 +16,30 @@
   let canvas: HTMLCanvasElement
   let shockwave = 0
   let lastPulseSeq = 0
+  let staticRedraw: (() => void) | null = null
+
+  function canAnimateNow(): boolean {
+    if (typeof window === 'undefined' || typeof document === 'undefined') return false
+    if (document.hidden) return false
+    if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return false
+    return true
+  }
 
   $effect(() => {
     if (pulseSeq !== lastPulseSeq) {
-      if (lastPulseSeq !== 0) {
+      if (lastPulseSeq !== 0 && canAnimateNow()) {
         shockwave = 1.0
+      } else {
+        shockwave = 0
       }
       lastPulseSeq = pulseSeq
     }
+  })
+
+  $effect(() => {
+    void condition
+    void lightTheme
+    staticRedraw?.()
   })
 
   function paletteFor(cond: CuffCondition, light: boolean) {
@@ -236,9 +252,18 @@
         rafId = requestAnimationFrame(loop)
       } else if (!shouldAnimate && running) {
         running = false
+        shockwave = 0
         cancelAnimationFrame(rafId)
-        drawFrame(performance.now())
+        if (!document.hidden) drawFrame(performance.now())
       } else if (!shouldAnimate) {
+        shockwave = 0
+        if (!document.hidden) drawFrame(performance.now())
+      }
+    }
+
+    staticRedraw = () => {
+      if (!running && !document.hidden) {
+        shockwave = 0
         drawFrame(performance.now())
       }
     }
@@ -252,6 +277,7 @@
 
     return () => {
       running = false
+      staticRedraw = null
       cancelAnimationFrame(rafId)
       window.removeEventListener('resize', resize)
       window.removeEventListener('mousemove', onMouseMove)

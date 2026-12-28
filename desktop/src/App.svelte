@@ -12,7 +12,7 @@
   import { playCuffSweep, playCuffTick, playOdradekPulse } from './cuffAudio'
   import { choreographHoloView, scrambleDecode } from './cuffMotion'
   import { cachedInventory, call, checkForUpdates, hostMetrics, isSandbox, runnerSetupScaffold, takeTrayNavigation, traySnapshot } from './bridge'
-  import type { Action, Candidate, Doctor, FleetBucket, HostMetrics, Inventory, InventorySource, InventoryStatus, LocalInsightsSummary, Locations, ResourceSample, Runner, RunnerOnboardingReport, RunnerSetupReport, Snapshot, TraySnapshot, UiPreferences, UpdateCheckResult } from './bridge'
+  import type { Action, Candidate, Doctor, FleetBucket, HostMetrics, Inventory, InventorySource, InventoryStatus, LocalInsightsSummary, Locations, ResourceSample, Runner, RunnerOnboardingReport, RunnerSetupReport, Snapshot, TraySnapshot, UiPreferences, UpdateCheckResult, UserModeKey } from './bridge'
   import { fleetBucket, fleetLabels, fleetOrder, runnerDisplayState } from './fleet'
   import { inventoryRevision, lastRetryStatus, lastScanStatus, observationReasons as collectObservationReasons, scanSources, scanStatus } from './inventory'
 
@@ -44,7 +44,7 @@
   ] as const
 
   const t = { minimize: '最小化', maximize: '最大化', restore: '还原', closeWindow: '关闭', windowError: '窗口操作失败', expandSidebar: '展开侧栏', collapseSidebar: '折叠侧栏' }
-  const modes = [ ['auto', '自动'], ['work', '工作'], ['gaming', '游戏'], ['idle', '空闲'], ['maintenance', '维护'], ['force-ci', '强制 CI'] ]
+  const modes: readonly [UserModeKey, string][] = [ ['auto', '自动'], ['work', '工作'], ['gaming', '游戏'], ['idle', '空闲'], ['maintenance', '维护'], ['force-ci', '强制 CI'] ]
   const statuses: Record<string, string> = { ENABLED: '已启用', DISABLED: '已停用', BUSY: '忙碌', DRAINING: '排空中', STOPPED: '已停止', UNKNOWN: '状态未知', REFUSED: '拒绝', HEALTHY: '正常', DEGRADED: '降级', STARTING: '启动中' }
   const backendNames: Record<string, string> = { 'windows-service': 'Windows 服务', 'user-session': '用户会话' }
   const format = (value: string) => statuses[value] ?? value
@@ -1055,7 +1055,7 @@
             <div class="detail settings">
               <label>
                 {isEn ? 'Operating Mode' : '工作模式'}
-                <select value={snapshot.user_mode} disabled={busy || !connected} onchange={(event) => run({ action: 'mode', mode: event.currentTarget.value }, '设置工作模式', 'accepted')}>
+                <select value={snapshot.user_mode} disabled={busy || !connected} onchange={(event) => run({ action: 'mode', mode: event.currentTarget.value as UserModeKey }, '设置工作模式', 'accepted')}>
                   {#each modes as [key, label]}<option value={key}>{label}</option>{/each}
                 </select>
               </label>
@@ -1244,8 +1244,9 @@
                   <div><dt>{isEn ? 'Status' : '状态'}</dt><dd><strong>{updateCheckResult.status}</strong> <code>({updateCheckResult.reason_code})</code></dd></div>
                   <div><dt>{isEn ? 'Current' : '当前构建'}</dt><dd><code>{updateCheckResult.current_version}</code> ({updateCheckResult.current_target})</dd></div>
                   {#if updateCheckResult.latest_version}<div><dt>{isEn ? 'Published' : '通道最新'}</dt><dd><code>{updateCheckResult.latest_version}</code></dd></div>{/if}
-                  {#if updateCheckResult.artifact_sha256}<div><dt>SHA-256</dt><dd><code>{updateCheckResult.artifact_sha256}</code></dd></div>{/if}
+                  {#if updateCheckResult.artifact_sha256}<div><dt>SHA-256</dt><dd><code>{updateCheckResult.artifact_sha256}</code>{updateCheckResult.provenance_verified ? (isEn ? ' (provenance verified)' : '（provenance 已校验）') : ''}</dd></div>{/if}
                   {#if updateCheckResult.guided_upgrade_command}<div><dt>{isEn ? 'Guided Command' : '事务升级命令'}</dt><dd><code>{updateCheckResult.guided_upgrade_command}</code></dd></div>{/if}
+                  {#if updateCheckResult.release_notes_url}<div><dt>{isEn ? 'Release Notes' : '发布说明'}</dt><dd><code>{updateCheckResult.release_notes_url}</code></dd></div>{/if}
                 </dl>
               {/if}
             </div>

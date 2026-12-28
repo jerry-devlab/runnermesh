@@ -11,6 +11,33 @@ export function prefersReducedMotion(): boolean {
   )
 }
 
+let activeTimeline: gsap.core.Timeline | null = null
+let reducedMotionListenerBound = false
+
+function flushActiveTimeline(): void {
+  if (activeTimeline) {
+    activeTimeline.progress(1).kill()
+    activeTimeline = null
+  }
+}
+
+function ensureReducedMotionGuard(): void {
+  if (
+    reducedMotionListenerBound
+    || typeof window === 'undefined'
+    || typeof window.matchMedia !== 'function'
+  ) {
+    return
+  }
+  reducedMotionListenerBound = true
+  const mq = window.matchMedia('(prefers-reduced-motion: reduce)')
+  mq.addEventListener('change', (e) => {
+    if (e.matches) {
+      flushActiveTimeline()
+    }
+  })
+}
+
 /**
  * Runs a 4-stage Death Stranding Cuff-Link holographic materialization timeline:
  * 1. Horizontal laser hairlines shoot outward (expo.out)
@@ -19,6 +46,8 @@ export function prefersReducedMotion(): boolean {
  * 4. Vertical hanging chiral strands drip downward
  */
 export function choreographHoloView(root: HTMLElement | null | undefined): void {
+  ensureReducedMotionGuard()
+  flushActiveTimeline()
   if (!root || prefersReducedMotion()) return
 
   const hairlines = root.querySelectorAll<HTMLElement>('.ds-hairline')
@@ -30,7 +59,12 @@ export function choreographHoloView(root: HTMLElement | null | undefined): void 
   if (panels.length) gsap.killTweensOf(panels)
   if (strands.length) gsap.killTweensOf(strands)
 
-  const tl = gsap.timeline()
+  const tl = gsap.timeline({
+    onComplete() {
+      if (activeTimeline === tl) activeTimeline = null
+    },
+  })
+  activeTimeline = tl
 
   tl.fromTo(
     root,
@@ -127,6 +161,19 @@ export function scrambleDecode(node: HTMLElement, initialText: string) {
     })
   }
 
+  const mq =
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(prefers-reduced-motion: reduce)')
+      : null
+  const onMqChange = (e: MediaQueryListEvent) => {
+    if (e.matches) {
+      tween?.kill()
+      tween = null
+      node.textContent = lastText
+    }
+  }
+  mq?.addEventListener('change', onMqChange)
+
   // Initial mount decode
   run(initialText)
 
@@ -138,6 +185,7 @@ export function scrambleDecode(node: HTMLElement, initialText: string) {
       }
     },
     destroy() {
+      mq?.removeEventListener('change', onMqChange)
       tween?.kill()
     },
   }

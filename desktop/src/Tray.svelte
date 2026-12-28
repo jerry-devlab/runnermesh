@@ -2,7 +2,7 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte'
   import { call, closeTray, fitTray, openTrayDestination, trayBounds, traySnapshot } from './bridge'
-  import type { TrayDestination, TraySnapshot } from './bridge'
+  import type { TrayDestination, TraySnapshot, UserModeKey } from './bridge'
   import { fleetLabels, fleetOrder, fleetOverview, runnerMemory } from './fleet'
   import { playCuffSweep, playCuffTick } from './cuffAudio'
 
@@ -15,16 +15,33 @@
   let width = $state<number>()
   let maxHeight = $state<number>()
   let priorityLimit = $state(3)
+  let showQuickModes = $state(true)
   let clipped = $state(false)
   let lastHeight = 0
   let layoutPending = false
   let layoutRunning = false
+  let suppressResizeObserver = false
+  let resizeObserver: ResizeObserver | null = null
   const overview = $derived(fleetOverview(data?.records ?? [], data?.services ?? [], data?.observed_at_ms ?? Date.now()))
   const priority = $derived(data?.connected ? overview.priority.slice(0, priorityLimit) : [])
   const zen = $derived(data?.snapshot?.zen === 'enabled')
   const currentMode = $derived(data?.snapshot?.user_mode ?? 'auto')
   const shortLabels = { listening: '监听', busy: '忙碌', draining: '排空', attention: '需处理', stopped: '已停用' }
   const modes: Record<string, string> = { auto: '自动', work: '工作', gaming: '游戏', idle: '空闲', maintenance: '维护', 'force-ci': '强制 CI' }
+  const quickModes = [
+    ['auto', 'AUTO'],
+    ['work', 'WORK'],
+    ['gaming', 'GAME'],
+  ] as const satisfies readonly (readonly [UserModeKey, string])[]
+
+  function observeResize(node: HTMLElement) {
+    resizeObserver?.observe(node)
+    return {
+      destroy() {
+        resizeObserver?.unobserve(node)
+      },
+    }
+  }
 
   $effect(() => {
     const theme = data?.snapshot?.effective_ui_preferences.theme
@@ -32,8 +49,13 @@
   })
 
   onMount(() => {
-    const observer = new ResizeObserver(requestLayout)
-    for (const section of panel.querySelectorAll('.tray-brand, .tray-status, .tray-overview, .tray-actions')) observer.observe(section)
+    const observer = new ResizeObserver(() => {
+      if (!suppressResizeObserver) requestLayout()
+    })
+    resizeObserver = observer
+    for (const section of panel.querySelectorAll('.tray-brand, .tray-status, .tray-overview, .tray-actions, .cuff-quick-modes, .tray-feedback')) {
+      observer.observe(section)
+    }
     void trayBounds().then((bounds) => {
       if (disposed) return
       width = bounds.width
@@ -42,11 +64,18 @@
     }).catch((error) => { feedback = String(error) })
     void refresh()
     const timer = window.setInterval(() => { void refresh() }, 750)
-    return () => { disposed = true; observer.disconnect(); window.clearInterval(timer) }
+    return () => {
+      disposed = true
+      resizeObserver = null
+      observer.disconnect()
+      window.clearInterval(timer)
+    }
   })
 
   $effect(() => {
-    if (data || feedback) requestLayout()
+    void data
+    void feedback
+    requestLayout()
   })
 
   function requestLayout() {
@@ -56,11 +85,13 @@
 
   async function sizeToContent() {
     layoutRunning = true
+    suppressResizeObserver = true
     try {
       while (layoutPending && maxHeight !== undefined && !disposed) {
         layoutPending = false
         const budget = maxHeight
         priorityLimit = 3
+        showQuickModes = true
         clipped = false
         await tick()
         if (disposed) return
@@ -74,6 +105,11 @@
           await tick()
         }
         if (disposed) return
+        if (showQuickModes && data?.connected && data.snapshot && panel.getBoundingClientRect().height > budget) {
+          showQuickModes = false
+          await tick()
+        }
+        if (disposed) return
         const natural = panel.getBoundingClientRect().height
         clipped = natural > budget
         const height = Math.min(Math.ceil(natural), budget)
@@ -84,7 +120,12 @@
       }
     } catch (error) {
       if (!disposed) console.error('RunnerMesh tray layout', error)
-    } finally { layoutRunning = false }
+    } finally {
+      layoutRunning = false
+      requestAnimationFrame(() => {
+        if (!layoutRunning) suppressResizeObserver = false
+      })
+    }
   }
 
   async function refresh() {
@@ -103,7 +144,7 @@
     void openTrayDestination(destination).catch((error) => { feedback = String(error) })
   }
 
-  async function quickSwitchMode(mode: string) {
+  async function quickSwitchMode(mode: UserModeKey) {
     if (!data?.connected || cmdBusy) return
     cmdBusy = true
     feedback = ''
@@ -162,9 +203,9 @@
     {#if data?.snapshot}<small>{modes[data.snapshot.user_mode] ?? data.snapshot.user_mode}{zen ? ' · ZEN' : ''}</small>{/if}
   </div>
 
-  {#if data?.connected && data.snapshot}
-    <div class="cuff-quick-modes" role="group" aria-label="快捷工作模式">
-      {#each [['auto', 'AUTO'], ['work', 'WORK'], ['gaming', 'GAME']] as [mKey, mTag]}
+  {#if showQuickModes && data?.connected && data.snapshot}
+    <div class="cuff-quick-modes" role="group" aria-label="快捷工作模式" use:observeResize>
+      {#each quickModes as [mKey, mTag]}
         <button
           type="button"
           class:mode-active={currentMode === mKey && !zen}
@@ -237,7 +278,7 @@
     </section>
   {/if}
 
-  {#if feedback}<p class="tray-feedback" role="status">{feedback}</p>{/if}
+  {#if feedback}<p class="tray-feedback" role="status" use:observeResize>{feedback}</p>{/if}
 
   <div class="tray-actions">
     <button class="primary" type="button" onmouseenter={playCuffTick} onclick={() => navigate({ page: 'overview' })}>打开概览</button>
