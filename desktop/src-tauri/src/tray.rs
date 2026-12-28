@@ -554,41 +554,75 @@ fn icon_state(row: &RunnerRecordView, _service: Option<&InventoryStatus>) -> Ico
 }
 
 fn mesh_icon(state: IconState) -> Image<'static> {
-    // Two input nodes feed the Runner node. A distinct badge carries fleet state.
+    // 4x4 supersampled anti-aliased Bridges Cuff-Link Ring + Central Chiral Strand Node.
     const SIZE: usize = 32;
-    let mut rgba = vec![0; SIZE * SIZE * 4];
-    let ink = if state == IconState::Offline {
-        [161, 173, 191, 255]
-    } else {
-        [122, 164, 255, 255]
+    const SUB: usize = 4;
+    let mut rgba = vec![0u8; SIZE * SIZE * 4];
+
+    let ring_rgb: [f32; 3] = match state {
+        IconState::Offline => [128.0, 148.0, 165.0],
+        IconState::Stopped => [145.0, 168.0, 184.0],
+        IconState::Listening => [92.0, 225.0, 255.0], // Chiral Ice Cyan
+        IconState::Busy => [242.0, 170.0, 54.0],      // Porter Cargo Gold
+        IconState::Draining => [245.0, 186.0, 72.0],  // Timefall Amber
+        IconState::Attention => [255.0, 84.0, 104.0], // Odradek Alert Coral
     };
-    let node = |x: i32, y: i32, ox: i32, oy: i32| (x - ox).abs() <= 3 && (y - oy).abs() <= 3;
-    for y in 0..SIZE as i32 {
-        for x in 0..SIZE as i32 {
-            let offset = (y as usize * SIZE + x as usize) * 4;
-            let feed = (6..=25).contains(&x)
-                && ((2 * (y - 8) - (x - 6)).abs() <= 2 || (2 * (22 - y) - (x - 6)).abs() <= 2);
-            let mark = if feed || node(x, y, 6, 8) || node(x, y, 6, 22) || node(x, y, 24, 15) {
-                Some(ink)
-            } else {
-                None
-            };
-            let (dx, dy) = ((x - 26).abs(), (y - 26).abs());
-            let badge = match state {
-                IconState::Offline if dx * dx + dy * dy >= 8 && dx * dx + dy * dy <= 18 => {
-                    Some(ink)
+    let core_rgb: [f32; 3] = match state {
+        IconState::Offline => [100.0, 118.0, 134.0],
+        IconState::Stopped => [130.0, 152.0, 168.0],
+        IconState::Listening => [78.0, 240.0, 184.0],
+        IconState::Busy => [255.0, 232.0, 172.0],
+        IconState::Draining => [255.0, 210.0, 125.0],
+        IconState::Attention => [255.0, 180.0, 188.0],
+    };
+
+    let center = 15.5_f32;
+    for py in 0..SIZE {
+        for px in 0..SIZE {
+            let mut r_acc = 0.0_f32;
+            let mut g_acc = 0.0_f32;
+            let mut b_acc = 0.0_f32;
+            let mut a_acc = 0.0_f32;
+
+            for sy in 0..SUB {
+                for sx in 0..SUB {
+                    let fx = px as f32 + (sx as f32 + 0.5) / SUB as f32 - 0.5;
+                    let fy = py as f32 + (sy as f32 + 0.5) / SUB as f32 - 0.5;
+                    let dx = fx - center;
+                    let dy = fy - center;
+                    let dist = (dx * dx + dy * dy).sqrt();
+
+                    // Segmented outer Cuff-Link ring (radius 10.2..13.2 with 3 precision breaks)
+                    let angle = dy.atan2(dx);
+                    let gap = (angle * 3.0).cos() > 0.92;
+                    let in_ring = !gap && (10.1..=13.3).contains(&dist);
+
+                    // Central Chiral diamond/circle core + vertical hanging strand filament
+                    let in_core = dist <= 4.3;
+                    let in_strand = dx.abs() <= 1.05 && (4.2..=10.3).contains(&dy);
+
+                    if in_core {
+                        r_acc += core_rgb[0];
+                        g_acc += core_rgb[1];
+                        b_acc += core_rgb[2];
+                        a_acc += 1.0;
+                    } else if in_ring || in_strand {
+                        r_acc += ring_rgb[0];
+                        g_acc += ring_rgb[1];
+                        b_acc += ring_rgb[2];
+                        a_acc += 1.0;
+                    }
                 }
-                IconState::Stopped if dx <= 3 && dy <= 1 => Some([178, 185, 197, 255]),
-                IconState::Listening if dx * dx + dy * dy <= 17 => Some([76, 205, 148, 255]),
-                IconState::Busy if dx <= 3 && dy <= 3 => Some([194, 165, 253, 255]),
-                IconState::Draining if dx + dy <= 5 => Some([248, 188, 89, 255]),
-                IconState::Attention if (22..=30).contains(&y) && dx <= (y - 22) / 2 => {
-                    Some([255, 186, 95, 255])
-                }
-                _ => None,
-            };
-            if let Some(pixel) = badge.or(mark) {
-                rgba[offset..offset + 4].copy_from_slice(&pixel);
+            }
+
+            let samples = (SUB * SUB) as f32;
+            let alpha = a_acc / samples;
+            if alpha > 0.0 {
+                let offset = (py * SIZE + px) * 4;
+                rgba[offset] = (r_acc / a_acc).round().clamp(0.0, 255.0) as u8;
+                rgba[offset + 1] = (g_acc / a_acc).round().clamp(0.0, 255.0) as u8;
+                rgba[offset + 2] = (b_acc / a_acc).round().clamp(0.0, 255.0) as u8;
+                rgba[offset + 3] = (alpha * 255.0).round().clamp(0.0, 255.0) as u8;
             }
         }
     }
@@ -707,5 +741,37 @@ mod placement_tests {
             icon_state(&stopped_disabled, Some(&stale_listening)),
             IconState::Stopped
         );
+    }
+
+    #[test]
+    fn supersampled_cufflink_mesh_icon_renders_all_states_cleanly() {
+        for state in [
+            IconState::Offline,
+            IconState::Stopped,
+            IconState::Listening,
+            IconState::Busy,
+            IconState::Draining,
+            IconState::Attention,
+        ] {
+            let img = mesh_icon(state);
+            assert_eq!(img.width(), 32);
+            assert_eq!(img.height(), 32);
+            assert_eq!(img.rgba().len(), 32 * 32 * 4);
+            // Verify opaque core pixels and smooth anti-aliased edge pixels exist.
+            let opaque_count = img.rgba().chunks_exact(4).filter(|px| px[3] == 255).count();
+            let aa_count = img
+                .rgba()
+                .chunks_exact(4)
+                .filter(|px| px[3] > 0 && px[3] < 255)
+                .count();
+            assert!(
+                opaque_count > 40,
+                "expected solid Cuff-Link ring/core pixels"
+            );
+            assert!(
+                aa_count > 20,
+                "expected supersampled anti-aliased edge pixels"
+            );
+        }
     }
 }

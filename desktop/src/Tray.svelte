@@ -1,12 +1,14 @@
-<!-- Layout adapted from AINotify dev.22 App.svelte and app.css. See AINotify-LICENSE. -->
+<!-- Cuff-Link Wrist Terminal Tray HUD. Preserves ResizeObserver fitTray & acceptance hooks. -->
 <script lang="ts">
   import { onMount, tick } from 'svelte'
-  import { closeTray, fitTray, openTrayDestination, trayBounds, traySnapshot } from './bridge'
+  import { call, closeTray, fitTray, openTrayDestination, trayBounds, traySnapshot } from './bridge'
   import type { TrayDestination, TraySnapshot } from './bridge'
   import { fleetLabels, fleetOrder, fleetOverview, runnerMemory } from './fleet'
+  import { playCuffSweep, playCuffTick } from './cuffAudio'
 
   let data = $state<TraySnapshot>()
   let feedback = $state('')
+  let cmdBusy = $state(false)
   let disposed = false
   let polling = false
   let panel: HTMLElement
@@ -20,6 +22,7 @@
   const overview = $derived(fleetOverview(data?.records ?? [], data?.services ?? [], data?.observed_at_ms ?? Date.now()))
   const priority = $derived(data?.connected ? overview.priority.slice(0, priorityLimit) : [])
   const zen = $derived(data?.snapshot?.zen === 'enabled')
+  const currentMode = $derived(data?.snapshot?.user_mode ?? 'auto')
   const shortLabels = { listening: '监听', busy: '忙碌', draining: '排空', attention: '需处理', stopped: '已停用' }
   const modes: Record<string, string> = { auto: '自动', work: '工作', gaming: '游戏', idle: '空闲', maintenance: '维护', 'force-ci': '强制 CI' }
 
@@ -43,8 +46,6 @@
   })
 
   $effect(() => {
-    // Optional rows and transient feedback are outside the mandatory sections
-    // observed above. Their content can change without a viewport resize.
     if (data || feedback) requestLayout()
   })
 
@@ -98,96 +99,269 @@
   }
 
   function navigate(destination?: TrayDestination) {
+    playCuffSweep(true)
     void openTrayDestination(destination).catch((error) => { feedback = String(error) })
   }
 
+  async function quickSwitchMode(mode: string) {
+    if (!data?.connected || cmdBusy) return
+    cmdBusy = true
+    feedback = ''
+    playCuffSweep(true)
+    try {
+      await call({ action: 'mode', mode }, 'accepted')
+      await refresh()
+    } catch (err) {
+      feedback = err instanceof Error ? err.message : String(err)
+    } finally {
+      cmdBusy = false
+    }
+  }
+
+  async function quickToggleZen() {
+    if (!data?.connected || cmdBusy) return
+    cmdBusy = true
+    feedback = ''
+    playCuffSweep(!zen)
+    try {
+      await call({ action: 'zen', zen: zen ? 'disabled' : 'enabled' }, 'accepted')
+      await refresh()
+    } catch (err) {
+      feedback = err instanceof Error ? err.message : String(err)
+    } finally {
+      cmdBusy = false
+    }
+  }
 </script>
 
 <svelte:window onkeydown={(event) => { if (event.key === 'Escape') void closeTray() }} />
 
-<section class="tray-panel" aria-label="RunnerMesh 状态面板" bind:this={panel}
+<section
+  class="tray-panel"
+  aria-label="RunnerMesh 状态面板"
+  bind:this={panel}
   style:inline-size={width === undefined ? undefined : width + 'px'}
-  style:max-height={clipped ? maxHeight + 'px' : undefined} class:clipped>
+  style:max-height={clipped ? maxHeight + 'px' : undefined}
+  class:clipped
+>
   <header class="tray-brand">
-    <span class="mesh" aria-hidden="true"><i></i><b></b><em></em></span>
-    <div><h1>RunnerMesh</h1><small>本机 · Windows</small></div>
-    <button class="subtle" type="button" aria-label="关闭状态面板" onclick={() => closeTray()}>×</button>
+    <svg class="cuff-mark" viewBox="0 0 28 28" aria-hidden="true">
+      <circle cx="14" cy="14" r="11" fill="none" stroke="var(--accent)" stroke-width="1.8" stroke-dasharray="16 4" />
+      <circle cx="14" cy="14" r="4" fill="var(--accent)" />
+    </svg>
+    <div>
+      <div class="cuff-kicker">BRIDGES // CUFF-LINK</div>
+      <h1>RunnerMesh</h1>
+    </div>
+    <button class="subtle close-x" type="button" aria-label="关闭状态面板" onclick={() => closeTray()}>×</button>
   </header>
-  <div class="tray-status" class:warn={!data?.connected} role="status">
+
+  <div class="tray-status" class:warn={!data?.connected} class:zen-on={zen} role="status">
     <span class="dot" class:offline={!data?.connected}></span>
     <strong>{data ? data.connected ? 'Agent 在线' : 'Agent 未连接' : '正在连接 Agent'}</strong>
-    {#if data?.snapshot}<small>{modes[data.snapshot.user_mode] ?? data.snapshot.user_mode}{zen ? ' · Zen' : ''}</small>{/if}
+    {#if data?.snapshot}<small>{modes[data.snapshot.user_mode] ?? data.snapshot.user_mode}{zen ? ' · ZEN' : ''}</small>{/if}
   </div>
+
+  {#if data?.connected && data.snapshot}
+    <div class="cuff-quick-modes" role="group" aria-label="快捷工作模式">
+      {#each [['auto', 'AUTO'], ['work', 'WORK'], ['gaming', 'GAME']] as [mKey, mTag]}
+        <button
+          type="button"
+          class:mode-active={currentMode === mKey && !zen}
+          disabled={cmdBusy}
+          onmouseenter={playCuffTick}
+          onclick={() => void quickSwitchMode(mKey)}
+        >
+          {mTag}
+        </button>
+      {/each}
+      <button
+        type="button"
+        class:zen-active={zen}
+        disabled={cmdBusy}
+        onmouseenter={playCuffTick}
+        onclick={() => void quickToggleZen()}
+      >
+        {zen ? 'ZEN ON' : 'ZEN'}
+      </button>
+    </div>
+  {/if}
+
   <section class="tray-overview" aria-label="在管 Runner 汇总">
-    <div class="tray-line"><strong data-managed-count>{data?.observed_at_ms ? overview.fleet.length ? overview.fleet.length + ' 台在管' : '暂无在管 Runner' : '等待 Runner 状态'}</strong>
-      {#if data?.observed_at_ms}<small>{data.connected ? '实时状态' : '上次已知'}</small>{/if}</div>
+    <div class="tray-line">
+      <strong data-managed-count>
+        {data?.observed_at_ms ? overview.fleet.length ? overview.fleet.length + ' 台在管' : '暂无在管 Runner' : '等待 Runner 状态'}
+      </strong>
+      {#if data?.observed_at_ms}<small>{data.connected ? 'CHIRAL LIVE' : '上次已知'}</small>{/if}
+    </div>
     {#if overview.fleet.length}
       <div class="tray-counts">
         {#each fleetOrder as bucket}
-          <button type="button" data-bucket={bucket} disabled={overview.counts[bucket] === 0} onclick={() => navigate({page:'runners', bucket})}>
-            <strong>{overview.counts[bucket]}</strong><small>{shortLabels[bucket]}</small>
+          <button
+            type="button"
+            data-bucket={bucket}
+            disabled={overview.counts[bucket] === 0}
+            onmouseenter={playCuffTick}
+            onclick={() => navigate({ page: 'runners', bucket })}
+          >
+            <strong>{overview.counts[bucket]}</strong>
+            <small>{shortLabels[bucket]}</small>
           </button>
         {/each}
       </div>
     {/if}
   </section>
+
   {#if priority.length}
     <section class="tray-priority" aria-label="优先 Runner">
-      <div class="tray-line"><strong>{overview.fleet.length === 1 ? '本机 Runner' : '优先查看'}</strong>
-        {#if overview.priorityCount > priority.length}<small>显示 {priority.length} / {overview.priorityCount} 项</small>{/if}
+      <div class="tray-line">
+        <strong>{overview.fleet.length === 1 ? 'PORTER UNIT' : 'PRIORITY UNITS'}</strong>
+        {#if overview.priorityCount > priority.length}<small>{priority.length} / {overview.priorityCount}</small>{/if}
       </div>
       {#each priority as row (row.runner.local_runner_key)}
         {@const bytes = data?.connected ? runnerMemory(row.runner, row.service, data.observed_at_ms ?? Date.now()) : undefined}
-        <button class="tray-runner" type="button" data-runner-key={row.runner.local_runner_key} onclick={() => navigate({page:'runners', bucket:'all', runner_key:row.runner.local_runner_key})}>
-          <span><strong>{row.runner.expected_runner_name}</strong><small>{row.service?.service_state === 'running' ? '服务运行中 · ' : ''}{bytes === undefined ? (data?.connected ? '内存待核验' : '资源已过期') : (bytes / 1048576).toFixed(1) + ' MiB'}</small></span>
+        <button
+          class="tray-runner"
+          type="button"
+          data-runner-key={row.runner.local_runner_key}
+          onmouseenter={playCuffTick}
+          onclick={() => navigate({ page: 'runners', bucket: 'all', runner_key: row.runner.local_runner_key })}
+        >
+          <span>
+            <strong>{row.runner.expected_runner_name}</strong>
+            <small>{row.service?.service_state === 'running' ? 'SCM · ' : ''}{bytes === undefined ? (data?.connected ? '内存待核验' : '资源已过期') : (bytes / 1048576).toFixed(1) + ' MiB'}</small>
+          </span>
           <span class="state" data-status={row.bucket}>{fleetLabels[row.bucket]}</span>
         </button>
       {/each}
     </section>
   {/if}
+
   {#if feedback}<p class="tray-feedback" role="status">{feedback}</p>{/if}
+
   <div class="tray-actions">
-    <button class="primary" type="button" onclick={() => navigate({page:'overview'})}>打开概览</button>
+    <button class="primary" type="button" onmouseenter={playCuffTick} onclick={() => navigate({ page: 'overview' })}>打开概览</button>
     {#if !data?.connected}
-      <button type="button" onclick={() => navigate({page:'connection'})}>连接诊断</button>
+      <button type="button" onmouseenter={playCuffTick} onclick={() => navigate({ page: 'connection' })}>连接诊断</button>
     {:else if overview.fleet.length}
-      <button type="button" onclick={() => navigate({page:'runners', bucket:'all'})}>全部 Runner</button>
+      <button type="button" onmouseenter={playCuffTick} onclick={() => navigate({ page: 'runners', bucket: 'all' })}>全部 Runner</button>
     {:else}
-      <button type="button" onclick={() => navigate({page:'discover'})}>查看发现结果</button>
+      <button type="button" onmouseenter={playCuffTick} onclick={() => navigate({ page: 'discover' })}>查看发现结果</button>
     {/if}
   </div>
 </section>
 
 <style>
-  .tray-panel { display: grid; align-content: start; gap: 7px; padding: 11px; border: 1px solid var(--border); background: var(--surface); }
+  .tray-panel {
+    display: grid;
+    align-content: start;
+    gap: 7px;
+    padding: 11px 12px;
+    border: 1px solid var(--accent);
+    background: var(--surface-strong);
+  }
   .tray-panel.clipped { overflow: auto; }
-  .tray-brand { display: flex; align-items: center; gap: 8px; }
-  .tray-brand h1 { font-size: 17px; }
-  .tray-brand button { margin-left: auto; }
-  .mesh { position: relative; display: block; flex: 0 0 28px; height: 28px; color: var(--accent); }
-  .mesh i, .mesh b, .mesh em { position: absolute; width: 7px; height: 7px; border-radius: 2px; background: currentColor; }
-  .mesh i { left: 2px; top: 4px; }
-  .mesh b { left: 2px; top: 17px; }
-  .mesh em { right: 3px; top: 10px; }
-  .mesh::before, .mesh::after { content: ''; position: absolute; top: 7px; left: 6px; width: 17px; height: 2px; background: currentColor; transform-origin: left; transform: rotate(22deg); }
-  .mesh::after { top: 20px; transform: rotate(-22deg); }
-  .tray-status { display: flex; gap: 8px; align-items: center; min-height: 25px; padding: 4px 9px; border-radius: 6px; background: var(--good-soft); color: var(--good); }
-  .tray-status.warn { color: var(--warning); background: var(--warning-soft); }
-  .tray-status small { margin-left: auto; }
-  .tray-overview { display: grid; gap: 3px; padding: 5px 7px; border: 1px solid var(--border); border-radius: 7px; }
+  .tray-brand { display: flex; align-items: center; gap: 9px; padding-bottom: 5px; border-bottom: 1px solid var(--rule); }
+  .cuff-mark { width: 26px; height: 26px; flex: none; }
+  .cuff-kicker { font: 700 9.5px/1 var(--mono); letter-spacing: 0.2em; color: var(--accent); }
+  .tray-brand h1 { font-size: 15px; letter-spacing: 0.14em; font-weight: 600; }
+  .close-x { margin-left: auto; font-size: 16px; min-height: 24px; padding: 0 6px; }
+
+  .tray-status {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+    min-height: 26px;
+    padding: 4px 9px;
+    border-left: 3px solid var(--good);
+    background: var(--good-soft);
+    color: var(--good);
+  }
+  .tray-status.warn { color: var(--warning); background: var(--warning-soft); border-left-color: var(--warning); }
+  .tray-status.zen-on { color: var(--warning); background: var(--warning-soft); border-left-color: var(--warning); }
+  .tray-status small { margin-left: auto; font-family: var(--mono); font-size: 11px; }
+
+  .cuff-quick-modes {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 4px;
+  }
+  .cuff-quick-modes button {
+    min-height: 24px;
+    padding: 2px 4px;
+    font: 700 10.5px/1 var(--mono);
+    letter-spacing: 0.08em;
+    background: var(--sidebar);
+    color: var(--muted);
+    border: 1px solid var(--rule);
+  }
+  .cuff-quick-modes button.mode-active {
+    background: var(--accent);
+    color: var(--primary-ink);
+    border-color: var(--accent);
+  }
+  .cuff-quick-modes button.zen-active {
+    background: var(--warning);
+    color: #020910;
+    border-color: var(--warning);
+  }
+
+  .tray-overview {
+    display: grid;
+    gap: 4px;
+    padding: 6px 8px;
+    border-top: 1px solid var(--border);
+    border-bottom: 1px solid var(--rule);
+    background: var(--sidebar);
+  }
   .tray-line { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .tray-line strong { font-size: 11.5px; letter-spacing: 0.06em; }
+  .tray-line small { font: 600 10px/1 var(--mono); color: var(--accent); }
   .tray-counts { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 3px; }
-  .tray-counts button { display: grid; place-items: center; gap: 0; padding: 1px; min-width: 0; border-color: transparent; background: var(--bg); }
-  .tray-counts button strong { font-size: 15px; font-variant-numeric: tabular-nums; }
+  .tray-counts button {
+    display: grid;
+    place-items: center;
+    gap: 0;
+    padding: 3px 1px;
+    min-width: 0;
+    border: 1px solid var(--rule);
+    background: var(--surface);
+  }
+  .tray-counts button:hover:not(:disabled) {
+    background: var(--accent);
+    color: var(--primary-ink);
+  }
+  .tray-counts button:hover:not(:disabled) :is(strong, small) { color: var(--primary-ink); }
+  .tray-counts button strong { font: 300 16px/1.1 var(--mono); font-variant-numeric: tabular-nums; }
   .tray-counts button[data-bucket='attention'] strong, .state[data-status='attention'] { color: var(--warning); }
-  .tray-priority > .tray-line { padding-inline: 3px; }
-  .tray-runner { width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 3px 5px; border: 0; border-top: 1px solid var(--rule); background: transparent; text-align: start; }
+
+  .tray-priority > .tray-line { padding-inline: 2px; margin-bottom: 2px; }
+  .tray-runner {
+    position: relative;
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 5px 7px;
+    border: 0;
+    border-bottom: 1px solid var(--rule);
+    border-left: 2px solid var(--accent);
+    background: var(--sidebar);
+    text-align: start;
+    overflow: hidden;
+  }
+  .tray-runner:hover {
+    background: var(--accent);
+    color: var(--primary-ink);
+  }
+  .tray-runner:hover :is(strong, small, .state) { color: var(--primary-ink); }
   .tray-runner strong, .tray-runner small { display: block; }
   .tray-runner strong { font-size: 12px; overflow-wrap: anywhere; }
-  .state { font-size: 11px; flex: none; }
+  .state { font: 600 10.5px/1 var(--mono); flex: none; }
   .state[data-status='listening'] { color: var(--good); }
   .state[data-status='busy'] { color: var(--accent); }
-  .tray-actions { display: flex; flex-wrap: wrap; gap: 5px; }
+  .tray-actions { display: flex; flex-wrap: wrap; gap: 6px; padding-top: 2px; }
   .tray-actions button { flex: 1; white-space: nowrap; }
-  .tray-feedback { color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
+  .tray-feedback { color: var(--warning); font-size: 11px; overflow-wrap: anywhere; }
 </style>

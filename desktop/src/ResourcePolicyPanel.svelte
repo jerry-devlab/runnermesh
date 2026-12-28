@@ -153,12 +153,15 @@
             disabled={!connected || busy || (!cpuSupported && !prioritySupported && !ecoQosSupported)}
             onchange={(event) => toggleEnabled(event.currentTarget.checked)}
           />
-          启用 Windows 原生资源控制（默认仅观察，由用户主动启用；仅作用于本用户会话受管 Worker 进程树）
+          启用内核级资源限额（Job Object + EcoQoS，仅作用于本用户态受管 Worker）
         </label>
       {/if}
-      <p class="muted">
-        资源限额与 GitHub Actions 接单准入（<code>runnermesh-admit</code>）相互独立：配置 CPU 限额不会自动允许接单，也不能替代两阶段准入撤回。
-      </p>
+      <details class="ds-protocol-note">
+        <summary>[ ? 资源限额与接单准入解耦契约 ]</summary>
+        <div>
+          资源限额仅约束活跃构建的 CPU 占比与调度优先级；不会自动放开 <code>runnermesh-admit</code>，也绝不启用硬内存 OOM 强杀。
+        </div>
+      </details>
       {#if capabilities}
         <dl class="facts">
           <div>
