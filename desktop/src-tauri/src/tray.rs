@@ -758,12 +758,15 @@ mod placement_tests {
             assert_eq!(img.height(), 32);
             assert_eq!(img.rgba().len(), 32 * 32 * 4);
             // Verify opaque core pixels and smooth anti-aliased edge pixels exist.
-            let opaque_count = img.rgba().chunks_exact(4).filter(|px| px[3] == 255).count();
-            let aa_count = img
-                .rgba()
-                .chunks_exact(4)
-                .filter(|px| px[3] > 0 && px[3] < 255)
-                .count();
+            let mut opaque_count = 0usize;
+            let mut aa_count = 0usize;
+            for &alpha in img.rgba().iter().skip(3).step_by(4) {
+                if alpha == 255 {
+                    opaque_count += 1;
+                } else if alpha > 0 {
+                    aa_count += 1;
+                }
+            }
             assert!(
                 opaque_count > 40,
                 "expected solid Cuff-Link ring/core pixels"
