@@ -3,7 +3,7 @@
   import { fleetLabels, fleetOrder, fleetOverview, runnerMemory } from './fleet'
   import { lastScanStatus, scanSources } from './inventory'
   import { playCuffTick } from './cuffAudio'
-  import { scrambleDecode } from './cuffMotion'
+  import Topology from './Topology.svelte'
 
   let {
     snapshot, connected, lastObserved, sampleClock, host, localInsights, inventory, records, services, mode, health,
@@ -110,12 +110,7 @@
 
 <header class="heading">
   <div>
-    <div
-      class="ds-kicker"
-      use:scrambleDecode={connected
-        ? (isEn ? 'Local Agent · Live Overview' : '本机 Agent · 实时运行总览')
-        : (isEn ? 'Local Agent · Waiting for Connection' : '本机 Agent · 等待连接')}
-    >
+    <div class="ds-kicker">
       {connected
         ? (isEn ? 'Local Agent · Live Overview' : '本机 Agent · 实时运行总览')
         : (isEn ? 'Local Agent · Waiting for Connection' : '本机 Agent · 等待连接')}
@@ -123,7 +118,8 @@
     <h1>{isEn ? 'Overview' : '概览'}</h1>
     <div class="overview-context">
       <button type="button" class="subtle connection-chip" class:online={connected} onmouseenter={playCuffTick} onclick={onConnection}>
-        {connected ? 'Agent 在线' : observed ? 'Agent 离线' : '等待 Agent 连接'}
+        {isEn ? (connected ? 'Agent online' : observed ? 'Agent offline' : 'Waiting for Agent')
+          : connected ? 'Agent 在线' : observed ? 'Agent 离线' : '等待 Agent 连接'}
       </button>
       {#if mode}<small>{mode}{zenActive ? ' · Zen' : ''}{health ? ' · ' + health : ''}</small>{/if}
       {#if lastObserved}<small>{connected ? (isEn ? 'Updated' : '更新于') : (isEn ? 'Last seen' : '上次记录')} {clock(lastObserved)}</small>{/if}
@@ -144,61 +140,20 @@
   <p class="notice hazard-banner mb-sm" role="status">{budgetAlertBanner}</p>
 {/if}
 
-<section class="card ds-topo-frame mb-sm" aria-label={isEn ? 'Local Runner & Mesh Topology' : '本机 Runner 与网格连接状态'}>
+<Topology {snapshot} {connected} {sampleClock} {mode} {onMesh} fleet={overview.fleet}
+  openRunner={(key) => onRunners('all', key)} />
+
+<section class="card mb-sm" aria-label={isEn ? 'Local runners' : '本机在管 Runner'}>
   <header class="card-head">
-    <h2>{observed ? overview.fleet.length + ' 台在管 Runner' : '在管 Runner'}</h2>
+    <h2>{isEn ? 'Local runners' : '本机在管 Runner'}{observed ? ' · ' + overview.fleet.length : ''}</h2>
     <div class="actions">
-      <span class="mono-tag">{admitting ? (isEn ? 'Admitting New Jobs' : '当前允许接单') : (isEn ? 'New Jobs Paused' : '当前暂停接单')}</span>
-      {#if observed && !connected}<small>上次已知</small>{/if}
+      {#if connected}
+        <span class="mono-tag">{admitting ? (isEn ? 'Admitting New Jobs' : '当前允许接单') : (isEn ? 'New Jobs Paused' : '当前暂停接单')}</span>
+      {:else if observed}
+        <small>{isEn ? 'Last known' : '上次已知'}</small>
+      {/if}
     </div>
   </header>
-
-  <div class="topo-svg-wrap">
-    <svg viewBox="0 0 680 96" class="topo-svg" aria-hidden="true">
-      <line x1="0" y1="48" x2="680" y2="48" stroke="var(--rule)" stroke-dasharray="2 6" />
-      <path d="M 148 48 C 205 48, 215 48, 270 48" fill="none" stroke="var(--border)" stroke-width="1.2" />
-      <path
-        d="M 148 48 C 205 48, 215 48, 270 48"
-        fill="none"
-        stroke={admitting ? 'var(--accent)' : 'var(--warning)'}
-        stroke-width="2"
-        class:strand-flow={connected && !zenActive}
-      />
-      <path d="M 410 48 C 468 48, 482 48, 534 48" fill="none" stroke="var(--border)" stroke-width="1.2" />
-      <path
-        d="M 410 48 C 468 48, 482 48, 534 48"
-        fill="none"
-        stroke={meshConnected ? 'var(--good)' : 'var(--muted)'}
-        stroke-width="1.8"
-        opacity={meshConnected ? 0.95 : 0.3}
-        class:strand-flow={meshConnected}
-      />
-
-      <g transform="translate(14, 18)">
-        <rect width="134" height="60" fill="var(--sidebar)" stroke="var(--accent)" stroke-width="1.2" />
-        <text x="10" y="21" fill="var(--muted)" font-family="var(--mono)" font-size="10">{isEn ? 'LOCAL MODE' : '本机工作模式'}</text>
-        <text x="10" y="43" fill="var(--text-bright)" font-family="var(--mono)" font-weight="700" font-size="12">
-          {mode ?? snapshot?.user_mode ?? (isEn ? 'Offline' : '离线')}{zenActive ? ' · Zen' : ''}
-        </text>
-      </g>
-
-      <g transform="translate(270, 18)">
-        <rect width="140" height="60" fill="var(--sidebar)" stroke="var(--border)" stroke-width="1.2" />
-        <text x="10" y="21" fill="var(--muted)" font-family="var(--mono)" font-size="10">{isEn ? 'LOCAL RUNNERS' : '本机在管 Runner'}</text>
-        <text x="10" y="43" fill="var(--text-bright)" font-family="var(--mono)" font-weight="700" font-size="12">
-          {isEn ? `${overview.counts.busy} Busy · ${overview.counts.listening} Idle` : `${overview.counts.busy} 忙碌 · ${overview.counts.listening} 监听`}
-        </text>
-      </g>
-
-      <g transform="translate(534, 18)">
-        <rect width="132" height="60" fill="var(--sidebar)" stroke={meshConnected ? 'var(--good)' : 'var(--border)'} stroke-width="1.2" />
-        <text x="10" y="21" fill="var(--muted)" font-family="var(--mono)" font-size="10">{isEn ? 'MESH HUB' : '网格 Hub 连接'}</text>
-        <text x="10" y="43" fill={meshConnected ? 'var(--good)' : 'var(--muted)'} font-family="var(--mono)" font-weight="700" font-size="12">
-          {meshConnected ? (isEn ? 'Connected' : '已连接') : (isEn ? 'Local Only' : '仅本机运行')}
-        </text>
-      </g>
-    </svg>
-  </div>
 
   {#if overview.fleet.length}
     <div class="fleet-statuses">
@@ -420,17 +375,6 @@
   }
   .mono-tag { font: 600 10.5px/1 var(--mono); letter-spacing: 0.12em; color: var(--accent); }
   .mono-num { font: 300 22px/1 var(--mono); color: var(--text-bright); font-variant-numeric: tabular-nums; }
-
-  .topo-svg-wrap { padding: 6px 10px 4px; overflow-x: auto; }
-  .topo-svg { width: 100%; min-width: 480px; height: 84px; display: block; }
-  @keyframes strandDash {
-    from { stroke-dashoffset: 36; }
-    to { stroke-dashoffset: 0; }
-  }
-  .strand-flow {
-    stroke-dasharray: 6 12;
-    animation: strandDash 1.3s linear infinite;
-  }
 
   .fleet-statuses {
     display: grid;

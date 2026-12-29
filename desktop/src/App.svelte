@@ -99,6 +99,7 @@
   let connected = $state(false)
   let lastObserved = $state<number>()
   let sampleClock = $state(Date.now())
+  let windowHidden = $state(document.hidden)
   let host = $state<HostMetrics | null>(null)
   let localInsights = $state<LocalInsightsSummary | null>(null)
   let highlightedSource = $state<InventorySource>()
@@ -199,11 +200,20 @@
     void cachedInventory().then((cached) => {
       if (!disposed && !hostInventory) setInventory(cached, false)
     }).catch(() => {})
-    void refresh(true)
+    let interval: number | undefined
+    function syncVisibility() {
+      window.clearInterval(interval)
+      windowHidden = document.hidden
+      if (windowHidden) return
+      void refresh()
+      interval = window.setInterval(() => { void refresh() }, 2500)
+    }
+    document.addEventListener('visibilitychange', syncVisibility)
+    syncVisibility()
     void tick().then(() => choreographHoloView(mainEl))
-    const interval = window.setInterval(() => { void refresh() }, 2500)
     return () => {
       disposed = true
+      document.removeEventListener('visibilitychange', syncVisibility)
       mq?.removeEventListener('change', onMq)
       window.clearInterval(interval)
       void navigation.then((remove) => remove()).catch(() => {})
@@ -283,15 +293,16 @@
     if (runner && runner.local_runner_key !== selected) chooseRunner(runner.local_runner_key)
   }
 
-  async function refresh(initial = false) {
-    if (refreshInProgress || disposed || busy || (!initial && document.hidden)) return
+  async function refresh() {
+    if (refreshInProgress || disposed || busy || document.hidden) return
     refreshInProgress = true
     try {
-      applyView(await traySnapshot())
-      if (disposed || busy) return
+      const view = await traySnapshot()
+      if (disposed || busy || document.hidden) return
+      applyView(view)
       if (page === 'overview') {
         host = await hostMetrics().catch(() => null)
-        if (connected) {
+        if (connected && !document.hidden && !disposed) {
           localInsights = await call({ action: 'local-insights' }, 'local-insights').catch(() => localInsights)
         }
       }
@@ -602,8 +613,10 @@
 {/snippet}
 
 <div class="layout" class:sidebar-collapsed={sidebarCollapsed} data-cuff={cuffCondition}>
-  <ChiralField condition={cuffCondition} {pulseSeq} {lightTheme} />
-  <div class="ds-scanline-overlay" aria-hidden="true"></div>
+  {#if page !== 'overview'}
+    <ChiralField condition={cuffCondition} {pulseSeq} {lightTheme} />
+    <div class="ds-scanline-overlay" aria-hidden="true"></div>
+  {/if}
 
   <TitleBar
     {t}
@@ -655,7 +668,7 @@
     </nav>
 
     <div class="sidebar-footer">
-      <span class="nav-icon-slot" aria-hidden="true"><span class="dot" class:offline={!connected}></span></span>
+      <span class="nav-icon-slot" aria-hidden="true"><span class="dot" class:offline={!connected} style:animation-play-state={windowHidden ? 'paused' : 'running'}></span></span>
       <div class="sidebar-footer-text">
         <strong>{connected ? (isEn ? 'Agent Online' : 'Agent 在线') : (isEn ? 'Agent Offline' : 'Agent 未连接')}</strong>
         <small>{sandbox ? (isEn ? 'Isolated Sandbox' : '隔离测试 Agent') : `v${snapshot?.build?.version ?? '1.5.1'}`}</small>
@@ -1008,8 +1021,8 @@
         inventory={hostInventory}
         records={rows}
         services={Object.values(registeredStatuses)}
-        mode={modes.find(([key]) => key === snapshot?.user_mode)?.[1] ?? snapshot?.user_mode}
-        health={snapshot ? format(snapshot.health) : undefined}
+        mode={isEn ? snapshot?.user_mode : modes.find(([key]) => key === snapshot?.user_mode)?.[1] ?? snapshot?.user_mode}
+        health={snapshot ? (isEn ? snapshot.health : format(snapshot.health)) : undefined}
         onRunners={openRunners}
         onScan={openScan}
         onPolicy={() => go('auto-policy')}
