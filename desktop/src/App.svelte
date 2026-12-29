@@ -29,18 +29,18 @@
     | 'settings'
     | 'activity'
 
-  // 7 Grouped Bridges Tactical Sectors (1 toggle + 7 nav icons == 8 exact rail axis icons)
+  // 7 Grouped Navigation Items (1 toggle + 7 nav icons == 8 exact rail axis icons)
   const tacticalNav = [
-    { name: 'overview' as Page, zh: '概览', en: 'Command', icon: 'M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z' },
-    { name: 'runners' as Page, zh: '本机 Runner', en: 'Porter Units', icon: 'M3 4h18v16H3z M3 9h18 M9 9v11' },
-    { name: 'mesh' as Page, zh: '开罗尔网格', en: 'Chiral Mesh', icon: 'M12 4a2 2 0 1 0 0 4 2 2 0 0 0 0-4z M5 16a2 2 0 1 0 0 4 2 2 0 0 0 0-4z M19 16a2 2 0 1 0 0 4 2 2 0 0 0 0-4z M11 8l-5 8 M13 8l5 8 M7 18h10' },
+    { name: 'overview' as Page, zh: '概览', en: 'Overview', icon: 'M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z' },
+    { name: 'runners' as Page, zh: '本机 Runner', en: 'Local Runners', icon: 'M3 4h18v16H3z M3 9h18 M9 9v11' },
+    { name: 'mesh' as Page, zh: '网格观测', en: 'Mesh Observation', icon: 'M12 4a2 2 0 1 0 0 4 2 2 0 0 0 0-4z M5 16a2 2 0 1 0 0 4 2 2 0 0 0 0-4z M19 16a2 2 0 1 0 0 4 2 2 0 0 0 0-4z M11 8l-5 8 M13 8l5 8 M7 18h10' },
   ] as const
 
   const protocolNav = [
-    { name: 'auto-policy' as Page, zh: '智能与配额', en: 'Auto & Quota', icon: 'M12 3l2.2 4.5 5 .7-3.6 3.5.9 5-4.5-2.4-4.5 2.4.9-5-3.6-3.5 5-.7z' },
-    { name: 'policy' as Page, zh: '资源策略', en: 'Resource Cap', icon: 'M4 7h16M4 12h16M4 17h16M8 5v4m8 1v4m-6 1v4' },
-    { name: 'workflow' as Page, zh: '工作流安全', en: 'Workflow Shield', icon: 'M12 3l7 3v5c0 4.5-3 8.3-7 10-4-1.7-7-5.5-7-10V6l7-3z M9 12l2 2 4-4' },
-    { name: 'connection' as Page, zh: '系统与终端', en: 'Cuff System', icon: 'M12 2v3m0 14v3M2 12h3m14 0h3M5 5l2 2m10 10 2 2M19 5l-2 2M7 17l-2 2M12 7a5 5 0 1 0 0 10 5 5 0 0 0 0-10z' },
+    { name: 'auto-policy' as Page, zh: '自动策略', en: 'Auto Policy', icon: 'M12 3l2.2 4.5 5 .7-3.6 3.5.9 5-4.5-2.4-4.5 2.4.9-5-3.6-3.5 5-.7z' },
+    { name: 'policy' as Page, zh: '资源策略', en: 'Resource Policy', icon: 'M4 7h16M4 12h16M4 17h16M8 5v4m8 1v4m-6 1v4' },
+    { name: 'workflow' as Page, zh: '工作流安全', en: 'Workflow Security', icon: 'M12 3l7 3v5c0 4.5-3 8.3-7 10-4-1.7-7-5.5-7-10V6l7-3z M9 12l2 2 4-4' },
+    { name: 'connection' as Page, zh: '连接与设置', en: 'System & Settings', icon: 'M12 2v3m0 14v3M2 12h3m14 0h3M5 5l2 2m10 10 2 2M19 5l-2 2M7 17l-2 2M12 7a5 5 0 1 0 0 10 5 5 0 0 0 0-10z' },
   ] as const
 
   const t = { minimize: '最小化', maximize: '最大化', restore: '还原', closeWindow: '关闭', windowError: '窗口操作失败', expandSidebar: '展开侧栏', collapseSidebar: '折叠侧栏' }
@@ -375,7 +375,7 @@
     if (busy) return
     go('discover')
     emitOdradekPulse()
-    busy = true; problem = ''; feed = '正在发射奥卓德克扫描脉冲…'
+    busy = true; problem = ''; feed = '正在扫描本机 Runner…'
     try {
       await call({ action: 'discover', runner_home: home }, 'runners')
       const result = await call({ action: 'inventory', directory: home !== null }, 'runner-inventory')
@@ -574,29 +574,29 @@
 {/snippet}
 
 {#snippet runnerSubtabs()}
-  <div class="ds-subtabs" role="group" aria-label={isEn ? 'Porter Sector Views' : '节点终端子视图'}>
+  <div class="ds-subtabs" role="group" aria-label={isEn ? 'Runner Management Views' : 'Runner 管理子页面'}>
     <button type="button" aria-pressed={page === 'runners'} onmouseenter={playCuffTick} onclick={() => go('runners')}>
-      <span>{isEn ? `01 // Managed Units (${managed.length})` : `01 // 在管队列 (${managed.length})`}</span>
+      <span>{isEn ? `Managed Runners (${managed.length})` : `在管 Runner (${managed.length})`}</span>
     </button>
     <button type="button" aria-pressed={page === 'discover'} onmouseenter={playCuffTick} onclick={() => go('discover')}>
-      <span>{isEn ? `02 // Odradek Radar${hostInventory?.scanned_at_unix_ms ? ` (${hostInventory.entries.length})` : ''}` : `02 // 雷达发现与接管${hostInventory?.scanned_at_unix_ms ? ` (${hostInventory.entries.length})` : ''}`}</span>
+      <span>{isEn ? `Discover & Enroll${hostInventory?.scanned_at_unix_ms ? ` (${hostInventory.entries.length})` : ''}` : `发现与接管${hostInventory?.scanned_at_unix_ms ? ` (${hostInventory.entries.length})` : ''}`}</span>
     </button>
     <button type="button" aria-pressed={page === 'onboarding'} onmouseenter={playCuffTick} onclick={() => go('onboarding')}>
-      <span>{isEn ? '03 // Zero-UAC Scaffold' : '03 // 用户态零 UAC 脚手架'}</span>
+      <span>{isEn ? 'User-Session Onboarding' : '用户会话接入向导'}</span>
     </button>
   </div>
 {/snippet}
 
 {#snippet systemSubtabs()}
-  <div class="ds-subtabs" role="group" aria-label={isEn ? 'Cuff-Link System Views' : '系统终端子视图'}>
+  <div class="ds-subtabs" role="group" aria-label={isEn ? 'System & Diagnostics Views' : '系统与诊断子页面'}>
     <button type="button" aria-pressed={page === 'connection'} onmouseenter={playCuffTick} onclick={() => go('connection')}>
-      <span>{isEn ? '01 // Link & Doctor' : '01 // 链路与诊断'}</span>
+      <span>{isEn ? 'Connection & Diagnostics' : '连接与诊断'}</span>
     </button>
     <button type="button" aria-pressed={page === 'settings'} onmouseenter={playCuffTick} onclick={() => go('settings')}>
-      <span>{isEn ? '02 // Appearance & Updates' : '02 // 外观与受控更新'}</span>
+      <span>{isEn ? 'Settings & Appearance' : '设置与外观'}</span>
     </button>
     <button type="button" aria-pressed={page === 'activity'} onmouseenter={playCuffTick} onclick={() => go('activity')}>
-      <span>{isEn ? `03 // Command Log (${history.length})` : `03 // 指令轨迹 (${history.length})`}</span>
+      <span>{isEn ? `Activity Log (${history.length})` : `操作轨迹 (${history.length})`}</span>
     </button>
   </div>
 {/snippet}
@@ -611,7 +611,7 @@
     {sidebarToggle}
     {connected}
     {cuffCondition}
-    modeLabel={snapshot?.user_mode ?? ''}
+    modeLabel={isEn ? (snapshot?.user_mode ?? '') : (modes.find(([key]) => key === snapshot?.user_mode)?.[1] ?? snapshot?.user_mode ?? '')}
     zenEnabled={snapshot?.zen === 'enabled'}
     {isEn}
     onToggleZen={() => {
@@ -623,7 +623,7 @@
 
   <aside class="sidebar" id="main-sidebar">
     <nav id="main-navigation" aria-label="主导航">
-      <div class="nav-sector-head" aria-hidden="true">SEC.A // TACTICAL</div>
+      <div class="nav-sector-head" aria-hidden="true">{isEn ? 'Runners & Mesh' : '运行与网格'}</div>
       {#each tacticalNav as item (item.name)}
         {@const label = isEn ? item.en : item.zh}
         <button
@@ -638,7 +638,7 @@
         </button>
       {/each}
 
-      <div class="nav-sector-head" aria-hidden="true">SEC.B // PROTOCOL</div>
+      <div class="nav-sector-head" aria-hidden="true">{isEn ? 'Policy & Settings' : '策略与设置'}</div>
       {#each protocolNav as item (item.name)}
         {@const label = isEn ? item.en : item.zh}
         <button
@@ -657,8 +657,8 @@
     <div class="sidebar-footer">
       <span class="nav-icon-slot" aria-hidden="true"><span class="dot" class:offline={!connected}></span></span>
       <div class="sidebar-footer-text">
-        <strong>{connected ? (isEn ? 'KNOT ONLINE' : 'Agent 在线') : (isEn ? 'LINK OFFLINE' : 'Agent 未连接')}</strong>
-        <small>{sandbox ? 'SANDBOX // ISOLATED' : `BRIDGES // v${snapshot?.build?.version ?? '1.5.0'}`}</small>
+        <strong>{connected ? (isEn ? 'Agent Online' : 'Agent 在线') : (isEn ? 'Agent Offline' : 'Agent 未连接')}</strong>
+        <small>{sandbox ? (isEn ? 'Isolated Sandbox' : '隔离测试 Agent') : `v${snapshot?.build?.version ?? '1.5.1'}`}</small>
       </div>
     </div>
   </aside>
@@ -667,8 +667,13 @@
     {#if page === 'runners'}
       <header class="heading">
         <div>
-          <div class="ds-kicker" use:scrambleDecode={'PORTER.UNITS // LOCAL EXECUTION FLEET'}>PORTER.UNITS // LOCAL EXECUTION FLEET</div>
-          <h1>{isEn ? 'Local Porter Units' : '本机 Runner'}</h1>
+          <div
+            class="ds-kicker"
+            use:scrambleDecode={isEn ? 'Local Runner Lifecycle & Admission' : '本机在管 Runner 列表与接单准入'}
+          >
+            {isEn ? 'Local Runner Lifecycle & Admission' : '本机在管 Runner 列表与接单准入'}
+          </div>
+          <h1>{isEn ? 'Local Runners' : '本机 Runner'}</h1>
         </div>
         <button class="primary" onmouseenter={playCuffTick} onclick={() => go('discover')}>
           发现结果{hostInventory?.scanned_at_unix_ms ? ` (${hostInventory.entries.length})` : ''}
@@ -692,7 +697,7 @@
       <div class="split">
         <section class="card" aria-label="Runner 列表">
           <header class="card-head">
-            <h2>{isEn ? 'Units' : '运行器'} <small>{visible.length} / {managed.length}</small></h2>
+            <h2>{isEn ? 'Runners' : '运行器'} <small>{visible.length} / {managed.length}</small></h2>
             <div class="actions">
               <input type="search" aria-label="按名称或 ID 搜索 Runner" placeholder={isEn ? 'Name or ID' : '名称或 ID'} bind:value={search} oninput={() => { runnerPage = 0; selected = ''; if (detail === 'paths') void tick().then(() => loadLocations(runner?.local_runner_key ?? '')) }} />
               <select aria-label="筛选运行器" bind:value={filter} onchange={() => { runnerPage = 0; selected = ''; if (detail === 'paths') void tick().then(() => loadLocations(runner?.local_runner_key ?? '')) }}>
@@ -781,8 +786,13 @@
     {:else if page === 'onboarding'}
       <header class="heading">
         <div>
-          <div class="ds-kicker" use:scrambleDecode={'PORTER.SCAFFOLD // ZERO-UAC USER SESSION'}>PORTER.SCAFFOLD // ZERO-UAC USER SESSION</div>
-          <h1>{isEn ? 'Zero-UAC Runner Scaffold' : '用户态零 UAC 接入向导'}</h1>
+          <div
+            class="ds-kicker"
+            use:scrambleDecode={isEn ? 'Standard-User Zero-UAC Runner Setup' : '免管理员提权的用户会话 Runner 接入引导'}
+          >
+            {isEn ? 'Standard-User Zero-UAC Runner Setup' : '免管理员提权的用户会话 Runner 接入引导'}
+          </div>
+          <h1>{isEn ? 'User-Session Runner Onboarding' : '用户会话 Runner 接入向导'}</h1>
         </div>
         <div class="ds-strands-bar" aria-hidden="true">
           <span class="ds-strand-drop"></span>
@@ -794,7 +804,7 @@
       <div class="split">
         <section class="card" aria-label={isEn ? 'Clean User-Session Runner Onboarding Guide' : '用户会话 Runner 引导指南'}>
           <header class="card-head">
-            <h2>{isEn ? '01 // Host Preflight & Steps' : '01 // 本机预检与无损接入步骤'}</h2>
+            <h2>{isEn ? 'Host Preflight & Setup Steps' : '本机环境预检与接入步骤'}</h2>
             <div class="actions">
               {#if onboardingReport}
                 <span class="status" data-state={onboardingReport.readiness === 'READY_USER_SESSION' ? 'ENABLED' : 'UNKNOWN'}>
@@ -810,9 +820,9 @@
             {#if onboardingError}<p class="notice" role="alert">{onboardingError}</p>{/if}
             {#if onboardingReport}
               <dl class="facts">
-                <div><dt>{isEn ? 'User-Session Units' : '用户会话单元'}</dt><dd>{onboardingReport.managed_user_session_count}</dd></div>
-                <div><dt>{isEn ? 'External SCM Services' : '外部服务单元'}</dt><dd>{onboardingReport.external_service_count}</dd></div>
-                <div><dt>{isEn ? 'Observe-Only' : '仅观察单元'}</dt><dd>{onboardingReport.observe_only_runner_count}</dd></div>
+                <div><dt>{isEn ? 'User-Session Runners' : '用户会话 Runner'}</dt><dd>{onboardingReport.managed_user_session_count}</dd></div>
+                <div><dt>{isEn ? 'External Windows Services' : '外部服务 Runner'}</dt><dd>{onboardingReport.external_service_count}</dd></div>
+                <div><dt>{isEn ? 'Observe-Only' : '仅观察 Runner'}</dt><dd>{onboardingReport.observe_only_runner_count}</dd></div>
                 <div><dt>{isEn ? 'Suggested Folder' : '推荐独立目录'}</dt><dd><code>{onboardingReport.suggested_runner_root}</code></dd></div>
               </dl>
               {#each onboardingReport.steps as step (step.step_id)}
@@ -833,7 +843,7 @@
 
         <section class="card" aria-label={isEn ? 'Reversible Directory Scaffold' : '可回滚目录脚手架'}>
           <header class="card-head">
-            <h2>{isEn ? '02 // Reversible Folder Scaffold' : '02 // 可回滚用户态目录脚手架'}</h2>
+            <h2>{isEn ? 'Reversible Folder Scaffold' : '可回滚用户态目录脚手架'}</h2>
           </header>
           <div class="detail settings">
             <label for="setup-target-dir">{isEn ? 'Dedicated Runner Folder' : '独立用户态目录路径'}</label>
@@ -862,8 +872,13 @@
     {:else if page === 'discover'}
       <header class="heading">
         <div>
-          <div class="ds-kicker" use:scrambleDecode={'ODRADEK.RADAR // HOST RUNNER DISCOVERY'}>ODRADEK.RADAR // HOST RUNNER DISCOVERY</div>
-          <h1>{isEn ? 'Odradek Discovery' : '发现与接管'}</h1>
+          <div
+            class="ds-kicker"
+            use:scrambleDecode={isEn ? 'Host Runner Discovery & Enrollment' : '扫描本机官方 GitHub Actions Runner 并按需接管'}
+          >
+            {isEn ? 'Host Runner Discovery & Enrollment' : '扫描本机官方 GitHub Actions Runner 并按需接管'}
+          </div>
+          <h1>{isEn ? 'Discover & Enroll' : '发现与接管'}</h1>
         </div>
         <div class="actions">
           <button disabled={!connected || busy} onclick={() => addDirectory = !addDirectory}>{isEn ? 'Inspect Folder' : '仅检查指定目录'}</button>
@@ -1009,8 +1024,13 @@
     {:else if page === 'mesh'}
       <header class="heading">
         <div>
-          <div class="ds-kicker" use:scrambleDecode={'CHIRAL.NETWORK // MULTI-KNOT FLEET MATRIX'}>CHIRAL.NETWORK // MULTI-KNOT FLEET MATRIX</div>
-          <h1>{isEn ? 'Chiral Mesh Network' : '开罗尔算力网格'}</h1>
+          <div
+            class="ds-kicker"
+            use:scrambleDecode={isEn ? 'Headless Hub Fleet Observation & Coordination' : '只读查看无头 Hub 聚合的节点状态与按需协调（支持无本机 Agent 管理）'}
+          >
+            {isEn ? 'Headless Hub Fleet Observation & Coordination' : '只读查看无头 Hub 聚合的节点状态与按需协调（支持无本机 Agent 管理）'}
+          </div>
+          <h1>{isEn ? 'Mesh Observation' : '网格观测'}</h1>
         </div>
         <div class="ds-strands-bar" aria-hidden="true">
           <span class="ds-strand-drop"></span>
@@ -1023,8 +1043,13 @@
     {:else if page === 'auto-policy'}
       <header class="heading">
         <div>
-          <div class="ds-kicker" use:scrambleDecode={'CHIRAL.GUARDRAILS // SENSING & BANDWIDTH QUOTA'}>CHIRAL.GUARDRAILS // SENSING & BANDWIDTH QUOTA</div>
-          <h1>{isEn ? 'Auto Sensing & Quota' : '智能感知与带宽配额'}</h1>
+          <div
+            class="ds-kicker"
+            use:scrambleDecode={isEn ? 'Enhanced Auto Policy · Battery Guard · Daily Budget' : '配置增强自动策略、空闲/冷却防抖、电池保护与每日算力配额'}
+          >
+            {isEn ? 'Enhanced Auto Policy · Battery Guard · Daily Budget' : '配置增强自动策略、空闲/冷却防抖、电池保护与每日算力配额'}
+          </div>
+          <h1>{isEn ? 'Intelligent Auto Policy' : '智能自动策略'}</h1>
         </div>
         <div class="ds-strands-bar" aria-hidden="true">
           <span class="ds-strand-drop"></span>
@@ -1040,8 +1065,13 @@
     {:else if page === 'policy'}
       <header class="heading">
         <div>
-          <div class="ds-kicker" use:scrambleDecode={'KERNEL.ENFORCEMENT // JOB OBJECT & ECOQOS'}>KERNEL.ENFORCEMENT // JOB OBJECT & ECOQOS</div>
-          <h1>{isEn ? 'Resource Enforcement' : '资源策略与限频'}</h1>
+          <div
+            class="ds-kicker"
+            use:scrambleDecode={isEn ? 'Workstation Mode · Probes · OS Resource Limits' : '由 Agent 统一管理工作站模式、Zen、探针以及系统原生资源控制'}
+          >
+            {isEn ? 'Workstation Mode · Probes · OS Resource Limits' : '由 Agent 统一管理工作站模式、Zen、探针以及系统原生资源控制'}
+          </div>
+          <h1>{isEn ? 'Resource Policy' : '资源策略'}</h1>
         </div>
         <div class="ds-strands-bar" aria-hidden="true">
           <span class="ds-strand-drop"></span>
@@ -1051,7 +1081,7 @@
       {#if snapshot}
         <div class="split">
           <section class="card">
-            <header class="card-head"><h2>{isEn ? 'Workstation Mode & Zen' : '工作站模式与 ZEN 覆盖'}</h2></header>
+            <header class="card-head"><h2>{isEn ? 'Workstation Mode & Zen' : '工作站策略与 Zen 静默'}</h2></header>
             <div class="detail settings">
               <label>
                 {isEn ? 'Operating Mode' : '工作模式'}
@@ -1068,8 +1098,8 @@
                 </select>
               </label>
               <HoldButton
-                label={snapshot.zen === 'enabled' ? (isEn ? 'Hold to Exit Zen Isolation' : '按住蓄力 // 解除 ZEN 静默隔离') : (isEn ? 'Hold to Engage Zen Isolation' : '按住蓄力 // 启动 ZEN 静默隔离')}
-                tag="ZEN"
+                label={snapshot.zen === 'enabled' ? (isEn ? 'Hold to Exit Zen Quiet Mode' : '长按解除 Zen 静默模式') : (isEn ? 'Hold to Enable Zen Quiet Mode' : '长按开启 Zen 静默模式')}
+                tag={isEn ? 'HOLD' : '长按'}
                 disabled={busy || !connected}
                 onEngage={() => {
                   if (snapshot) {
@@ -1103,8 +1133,13 @@
     {:else if page === 'activity'}
       <header class="heading">
         <div>
-          <div class="ds-kicker" use:scrambleDecode={'CUFF.TERMINAL // COMMAND DISPATCH LOG'}>CUFF.TERMINAL // COMMAND DISPATCH LOG</div>
-          <h1>{isEn ? 'Command Trajectory' : '操作轨迹'}</h1>
+          <div
+            class="ds-kicker"
+            use:scrambleDecode={isEn ? 'Session IPC Command History' : '本窗口发往本机 Agent 的操作与响应记录'}
+          >
+            {isEn ? 'Session IPC Command History' : '本窗口发往本机 Agent 的操作与响应记录'}
+          </div>
+          <h1>{isEn ? 'Activity Log' : '操作轨迹'}</h1>
         </div>
         <div class="ds-strands-bar" aria-hidden="true">
           <span class="ds-strand-drop"></span>
@@ -1123,8 +1158,13 @@
     {:else if page === 'connection'}
       <header class="heading">
         <div>
-          <div class="ds-kicker" use:scrambleDecode={'CUFF.DIAGNOSTICS // NAMED PIPE & DOCTOR'}>CUFF.DIAGNOSTICS // NAMED PIPE & DOCTOR</div>
-          <h1>{isEn ? 'Link & Diagnostics' : '连接与诊断'}</h1>
+          <div
+            class="ds-kicker"
+            use:scrambleDecode={isEn ? 'Local IPC Pipe & Runtime Doctor' : '检查本机命名管道连接与 Agent 运行自检状态'}
+          >
+            {isEn ? 'Local IPC Pipe & Runtime Doctor' : '检查本机命名管道连接与 Agent 运行自检状态'}
+          </div>
+          <h1>{isEn ? 'Connection & Diagnostics' : '连接与诊断'}</h1>
         </div>
         <button class="primary" disabled={!connected || busy} onclick={runDoctor}>{isEn ? 'Run Doctor' : '运行诊断'}</button>
         <div class="ds-strands-bar" aria-hidden="true">
@@ -1135,9 +1175,9 @@
       {@render systemSubtabs()}
       <div class="split">
         <section class="card">
-          <header class="card-head"><h2>{isEn ? 'Local IPC Pipe' : '本机命名管道链路'}</h2></header>
+          <header class="card-head"><h2>{isEn ? 'Local IPC Pipe' : '本机命名管道连接'}</h2></header>
           <div class="detail">
-            <p>{connected ? (isEn ? 'Named Pipe IPC synchronized.' : '本机命名管道已同步连接') : (isEn ? 'Awaiting local Agent.' : '等待 Agent 连接')}</p>
+            <p>{connected ? (isEn ? 'Named Pipe IPC synchronized.' : '本机命名管道已连接') : (isEn ? 'Awaiting local Agent.' : '等待 Agent 连接')}</p>
             {#if snapshot}
               <dl class="facts mt-sm">
                 {#each snapshot.links as link}
@@ -1148,7 +1188,7 @@
           </div>
         </section>
         <section class="card">
-          <header class="card-head"><h2>{isEn ? 'Doctor Matrix' : '系统自检矩阵'}</h2></header>
+          <header class="card-head"><h2>{isEn ? 'Runtime Diagnostics (Doctor)' : '运行自检结果'}</h2></header>
           <div class="detail">
             {#if doctor}
               <dl class="facts">
@@ -1172,8 +1212,13 @@
     {:else}
       <header class="heading">
         <div>
-          <div class="ds-kicker" use:scrambleDecode={'CUFF.PREFERENCES // HOLOGRAM & UPDATES'}>CUFF.PREFERENCES // HOLOGRAM & UPDATES</div>
-          <h1>{isEn ? 'Appearance & Updates' : '设置与外观'}</h1>
+          <div
+            class="ds-kicker"
+            use:scrambleDecode={isEn ? 'Theme · Language · Guided Transactional Updates' : '通过本机 Agent 更新界面主题、语言与受控版本检查偏好'}
+          >
+            {isEn ? 'Theme · Language · Guided Transactional Updates' : '通过本机 Agent 更新界面主题、语言与受控版本检查偏好'}
+          </div>
+          <h1>{isEn ? 'Settings & Appearance' : '设置与外观'}</h1>
         </div>
         <div class="ds-strands-bar" aria-hidden="true">
           <span class="ds-strand-drop"></span>
@@ -1184,14 +1229,14 @@
       {#if snapshot}
         <div class="split">
           <section class="card">
-            <header class="card-head"><h2>{isEn ? 'Hologram Theme & Locale' : '全息主题与语言'}</h2></header>
+            <header class="card-head"><h2>{isEn ? 'Appearance & Language' : '外观与语言'}</h2></header>
             <div class="detail settings">
               <label>
-                {isEn ? 'Projection Theme' : '全息主题'}
+                {isEn ? 'Theme' : '界面主题'}
                 <select value={snapshot.ui_preferences.theme} disabled={!connected || busy} onchange={(event) => changePreference('theme', event.currentTarget.value as UiPreferences['theme'])}>
-                  <option value="system">{isEn ? 'System Auto' : '跟随系统'}</option>
-                  <option value="dark">{isEn ? 'Cuff-Link Abyssal Hologram (Dark)' : '铐环深空全息（暗黑）'}</option>
-                  <option value="light">{isEn ? 'BRIDGES Cleanroom Facility (Light)' : 'BRIDGES 洁净实验室（明亮）'}</option>
+                  <option value="system">{isEn ? 'System' : '跟随系统'}</option>
+                  <option value="dark">{isEn ? 'Dark' : '深色'}</option>
+                  <option value="light">{isEn ? 'Light' : '明亮'}</option>
                 </select>
               </label>
               <label>
@@ -1267,7 +1312,7 @@
 
 <dialog bind:this={dialogs} aria-labelledby="confirm-heading">
   {#if pending}
-    <div class="ds-kicker">BRIDGES // CONFIRM OPERATION</div>
+    <div class="ds-kicker">{isEn ? 'Confirm Action' : '确认操作'}</div>
     <h2 id="confirm-heading">{pending.title}</h2>
     <p>{pending.explanation}</p>
     <div class="actions">

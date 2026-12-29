@@ -82,20 +82,20 @@
     if (!connected) return ''
     if (zenActive) {
       return isEn
-        ? '/// ZEN ISOLATION ACTIVE — Highest-priority override severing new CI admission; active Workers finish undisturbed.'
-        : '/// ZEN 静默隔离已生效 — 最高优先级阻断一切新 CI 接单，现役构建零中断。'
+        ? 'Zen quiet mode is active — new CI jobs are paused while active jobs finish undisturbed.'
+        : 'Zen 静默模式已开启 — 已暂停接收新 CI 任务，正在运行的构建不受影响。'
     }
     if (!budgetStatus?.enabled) return ''
     if (budgetStatus.state === 'BUDGET_EXHAUSTED') {
       return isEn
-        ? '/// CHIRAL QUOTA REACHED — New admission paused until local reset (active Workers never killed).'
-        : '/// 今日开罗尔算力配额已满 — 已优雅暂停新任务准入，等待次日重置（零强杀保护）。'
+        ? 'Daily CI budget reached — new admission paused until local reset (active jobs are never killed).'
+        : '今日 CI 算力配额已达上限 — 已优雅暂停新任务准入，等待次日重置（绝不强杀运行中任务）。'
     }
     if (budgetStatus.state === 'THERMAL_COOLDOWN') {
       const rem = Math.ceil((budgetStatus.cooldown_remaining_secs ?? 0) / 60)
       return isEn
-        ? `/// TIMEFALL THERMAL COOLDOWN (${rem}m left) — Resting workstation without interrupting active jobs.`
-        : `/// 时间雨散热冷却中（剩余约 ${rem} 分钟）— 暂停新接单降温，活跃任务零中断。`
+        ? `Continuous-load thermal cooldown active (${rem}m left) — resting workstation without interrupting active jobs.`
+        : `连续满载散热冷却中（剩余约 ${rem} 分钟）— 暂停新接单降温，运行中任务不受影响。`
     }
     return ''
   })
@@ -110,20 +110,27 @@
 
 <header class="heading">
   <div>
-    <div class="ds-kicker" use:scrambleDecode={connected ? 'UCA // KNOT.TERMINAL.ONLINE' : 'UCA // KNOT.AWAITING.LINK'}>
-      {connected ? 'UCA // KNOT.TERMINAL.ONLINE' : 'UCA // KNOT.AWAITING.LINK'}
+    <div
+      class="ds-kicker"
+      use:scrambleDecode={connected
+        ? (isEn ? 'Local Agent · Live Overview' : '本机 Agent · 实时运行总览')
+        : (isEn ? 'Local Agent · Waiting for Connection' : '本机 Agent · 等待连接')}
+    >
+      {connected
+        ? (isEn ? 'Local Agent · Live Overview' : '本机 Agent · 实时运行总览')
+        : (isEn ? 'Local Agent · Waiting for Connection' : '本机 Agent · 等待连接')}
     </div>
     <h1>{isEn ? 'Overview' : '概览'}</h1>
     <div class="overview-context">
       <button type="button" class="subtle connection-chip" class:online={connected} onmouseenter={playCuffTick} onclick={onConnection}>
         {connected ? 'Agent 在线' : observed ? 'Agent 离线' : '等待 Agent 连接'}
       </button>
-      {#if mode}<small>{mode}{zenActive ? ' · ZEN' : ''}{health ? ' · ' + health : ''}</small>{/if}
-      {#if lastObserved}<small>{connected ? (isEn ? 'SYNC' : '同步于') : (isEn ? 'LAST' : '上次')} {clock(lastObserved)}</small>{/if}
+      {#if mode}<small>{mode}{zenActive ? ' · Zen' : ''}{health ? ' · ' + health : ''}</small>{/if}
+      {#if lastObserved}<small>{connected ? (isEn ? 'Updated' : '更新于') : (isEn ? 'Last seen' : '上次记录')} {clock(lastObserved)}</small>{/if}
     </div>
   </div>
   <button type="button" class="primary" onmouseenter={playCuffTick} onclick={() => onRunners()}>
-    {isEn ? 'PORTER UNITS' : '打开 Runner 列表'}
+    {isEn ? 'Open Runner List' : '打开 Runner 列表'}
   </button>
   <div class="ds-strands-bar" aria-hidden="true">
     <span class="ds-strand-drop"></span>
@@ -137,12 +144,11 @@
   <p class="notice hazard-banner mb-sm" role="status">{budgetAlertBanner}</p>
 {/if}
 
-<!-- Diegetic Chiral Strand Live Topology Strip -->
-<section class="card ds-topo-frame mb-sm" aria-label={isEn ? 'Chiral Strand Topology' : '开罗尔算力连接拓扑'}>
+<section class="card ds-topo-frame mb-sm" aria-label={isEn ? 'Local Runner & Mesh Topology' : '本机 Runner 与网格连接状态'}>
   <header class="card-head">
     <h2>{observed ? overview.fleet.length + ' 台在管 Runner' : '在管 Runner'}</h2>
     <div class="actions">
-      <span class="mono-tag">{admitting ? '[ STRAND // ADMITTING ]' : '[ STRAND // SHIELDED ]'}</span>
+      <span class="mono-tag">{admitting ? (isEn ? 'Admitting New Jobs' : '当前允许接单') : (isEn ? 'New Jobs Paused' : '当前暂停接单')}</span>
       {#if observed && !connected}<small>上次已知</small>{/if}
     </div>
   </header>
@@ -150,7 +156,6 @@
   <div class="topo-svg-wrap">
     <svg viewBox="0 0 680 96" class="topo-svg" aria-hidden="true">
       <line x1="0" y1="48" x2="680" y2="48" stroke="var(--rule)" stroke-dasharray="2 6" />
-      <!-- Knot -> Fleet Strand -->
       <path d="M 148 48 C 205 48, 215 48, 270 48" fill="none" stroke="var(--border)" stroke-width="1.2" />
       <path
         d="M 148 48 C 205 48, 215 48, 270 48"
@@ -159,7 +164,6 @@
         stroke-width="2"
         class:strand-flow={connected && !zenActive}
       />
-      <!-- Fleet -> Mesh Hub Strand -->
       <path d="M 410 48 C 468 48, 482 48, 534 48" fill="none" stroke="var(--border)" stroke-width="1.2" />
       <path
         d="M 410 48 C 468 48, 482 48, 534 48"
@@ -170,30 +174,27 @@
         class:strand-flow={meshConnected}
       />
 
-      <!-- Node 1: Host Core -->
       <g transform="translate(14, 18)">
         <rect width="134" height="60" fill="var(--sidebar)" stroke="var(--accent)" stroke-width="1.2" />
-        <text x="10" y="21" fill="var(--muted)" font-family="var(--mono)" font-size="10">KNOT.HOST</text>
+        <text x="10" y="21" fill="var(--muted)" font-family="var(--mono)" font-size="10">{isEn ? 'LOCAL MODE' : '本机工作模式'}</text>
         <text x="10" y="43" fill="var(--text-bright)" font-family="var(--mono)" font-weight="700" font-size="12">
-          {(snapshot?.user_mode ?? 'OFFLINE').toUpperCase()}{zenActive ? ' // ZEN' : ''}
+          {mode ?? snapshot?.user_mode ?? (isEn ? 'Offline' : '离线')}{zenActive ? ' · Zen' : ''}
         </text>
       </g>
 
-      <!-- Node 2: Managed Porter Units -->
       <g transform="translate(270, 18)">
         <rect width="140" height="60" fill="var(--sidebar)" stroke="var(--border)" stroke-width="1.2" />
-        <text x="10" y="21" fill="var(--muted)" font-family="var(--mono)" font-size="10">PORTER.UNITS</text>
+        <text x="10" y="21" fill="var(--muted)" font-family="var(--mono)" font-size="10">{isEn ? 'LOCAL RUNNERS' : '本机在管 Runner'}</text>
         <text x="10" y="43" fill="var(--text-bright)" font-family="var(--mono)" font-weight="700" font-size="12">
-          {overview.counts.busy} BUSY · {overview.counts.listening} IDLE
+          {isEn ? `${overview.counts.busy} Busy · ${overview.counts.listening} Idle` : `${overview.counts.busy} 忙碌 · ${overview.counts.listening} 监听`}
         </text>
       </g>
 
-      <!-- Node 3: Chiral Mesh Hub -->
       <g transform="translate(534, 18)">
         <rect width="132" height="60" fill="var(--sidebar)" stroke={meshConnected ? 'var(--good)' : 'var(--border)'} stroke-width="1.2" />
-        <text x="10" y="21" fill="var(--muted)" font-family="var(--mono)" font-size="10">CHIRAL.HUB</text>
+        <text x="10" y="21" fill="var(--muted)" font-family="var(--mono)" font-size="10">{isEn ? 'MESH HUB' : '网格 Hub 连接'}</text>
         <text x="10" y="43" fill={meshConnected ? 'var(--good)' : 'var(--muted)'} font-family="var(--mono)" font-weight="700" font-size="12">
-          {meshConnected ? 'SYNCED' : 'LOCAL ONLY'}
+          {meshConnected ? (isEn ? 'Connected' : '已连接') : (isEn ? 'Local Only' : '仅本机运行')}
         </text>
       </g>
     </svg>
@@ -239,14 +240,14 @@
       />
     </svg>
     <div class="gauge-meta">
-      <span class="ds-kicker">{isEn ? 'CHIRAL.QUOTA' : '今日算力带宽'}</span>
+      <span class="ds-kicker">{isEn ? 'Daily CI Budget' : '今日 CI 配额与护栏'}</span>
       <div class="gauge-num">
         {dailyUsedMin}<small>{budgetStatus?.enabled && dailyBudgetMin > 0 ? ` / ${dailyBudgetMin}m` : 'm'}</small>
       </div>
       <small>
-        {budgetStatus?.enabled ? `${budgetPct}% · ` : ''}{enforcedRunners} {isEn ? 'Enforced' : '受控'} · {protectedEvents.length} {isEn ? 'Guards' : '次护栏'}
+        {budgetStatus?.enabled ? `${budgetPct}% · ` : ''}{enforcedRunners} {isEn ? 'Enforced' : '受控'} · {protectedEvents.length} {isEn ? 'Guards' : '次保护'}
       </small>
-      <button type="button" class="subtle jump" onclick={onPolicy}>{isEn ? 'Guardrails ›' : '配额与护栏 ›'}</button>
+      <button type="button" class="subtle jump" onclick={onPolicy}>{isEn ? 'Auto & Budget Policy ›' : '自动策略与配额 ›'}</button>
     </div>
   </section>
 
@@ -267,7 +268,7 @@
       />
     </svg>
     <div class="gauge-meta">
-      <span class="ds-kicker">{isEn ? 'HOST.TELEMETRY' : '宿主与工作集'}</span>
+      <span class="ds-kicker">{isEn ? 'Host & Runner Load' : '主机与 Runner 资源'}</span>
       <div class="gauge-num">
         {host?.cpu_percent == null ? '—' : `${host.cpu_percent}%`}<small> CPU</small>
       </div>
@@ -295,9 +296,9 @@
   </section>
 
   <!-- Gauge 3: 7-Day Persisted Contribution Waveform -->
-  <section class="card gauge-waveform" aria-label={isEn ? '7-Day Contribution Ledger' : '7 日贡献波形'}>
+  <section class="card gauge-waveform" aria-label={isEn ? '7-Day Contribution Ledger' : '近 7 天累计构建'}>
     <div class="wave-head">
-      <span class="ds-kicker">{isEn ? '7D.LEDGER' : '近 7 天运载总计'}</span>
+      <span class="ds-kicker">{isEn ? '7-Day CI Minutes' : '近 7 天累计构建'}</span>
       <strong class="mono-num">{total7dMin}m</strong>
     </div>
     {#if historyDays.length > 0}
@@ -311,11 +312,11 @@
         {/each}
       </svg>
     {:else}
-      <small class="muted">{isEn ? 'Ledger initialized · awaiting busy CI ticks' : '账本已就绪 · 等待构建运载记录'}</small>
+      <small class="muted">{isEn ? 'Ledger ready · awaiting completed CI minutes' : '统计已就绪 · 等待构建时长记录'}</small>
     {/if}
     {#if onMesh}
       <button type="button" class="subtle jump" onclick={onMesh}>
-        {meshConnected ? (isEn ? 'Chiral Mesh Synced ›' : '开罗尔网格已同步 ›') : (isEn ? 'Open Chiral Mesh ›' : '打开开罗尔网格 ›')}
+        {meshConnected ? (isEn ? 'Mesh Connected ›' : '网格观测（已连接） ›') : (isEn ? 'Open Mesh Observation ›' : '打开网格观测 ›')}
       </button>
     {/if}
   </section>
@@ -324,7 +325,7 @@
 <div class="overview-grid">
   <section class="card" aria-label="需要关注">
     <header class="card-head">
-      <h2>{isEn ? 'Attention Queue' : '需要关注'}</h2>
+      <h2>{isEn ? 'Needs Attention' : '需要关注'}</h2>
       {#if connected && (attention.length || draining.length)}
         <button type="button" class="subtle jump" onclick={() => onRunners(attention.length ? 'attention' : 'draining')}>
           {attention.length ? attention.length + ' 台需处理' : draining.length + ' 台排空中'} ›
@@ -351,22 +352,22 @@
         {/each}
       </div>
     {:else}
-      <p class="empty">{connected ? (isEn ? 'All managed units nominal.' : '全部在管单元运行平稳。') : '连接恢复后更新待处理状态。'}</p>
+      <p class="empty">{connected ? (isEn ? 'No managed Runners need attention.' : '当前没有需要处理的在管 Runner。') : '连接恢复后更新待处理状态。'}</p>
     {/if}
   </section>
 
   <section class="card" aria-label="接单与发现">
     <header class="card-head">
-      <h2>{isEn ? 'Admission & Odradek Radar' : '准入链路与奥卓德克雷达'}</h2>
+      <h2>{isEn ? 'Admission & Discovery' : '接单与发现'}</h2>
       <button type="button" class="subtle jump" data-overview-scan onclick={() => onScan()}>
-        {isEn ? 'Odradek Scan ›' : '查看发现结果 ›'}
+        {isEn ? 'View Discovery ›' : '查看发现结果 ›'}
       </button>
     </header>
     <div class="overview-detail">
       <dl class="facts">
         <div>
           <dt>{isEn ? 'Admission Gate' : '接单准入'}{!connected && observed ? ' · 上次已知' : ''}</dt>
-          <dd>{snapshot ? snapshot.admission.allow_new_work ? 'ALLOW // 允许接单' : 'PAUSED // 暂停接单' : '等待 Agent'}</dd>
+          <dd>{snapshot ? snapshot.admission.allow_new_work ? (isEn ? 'Allowed' : '允许接单') : (isEn ? 'Paused' : '暂停接单') : (isEn ? 'Waiting for Agent' : '等待 Agent')}</dd>
         </div>
         <div>
           <dt>{isEn ? 'Verified Capacity / GitHub' : '已核验容量 / GitHub'}</dt>
@@ -379,7 +380,7 @@
           </dd>
         </div>
         <div>
-          <dt>{isEn ? 'Odradek Discovery' : '雷达发现候选'}</dt>
+          <dt>{isEn ? 'Last Host Scan' : '最近本机扫描'}</dt>
           <dd>
             {#if inventory?.scanned_at_unix_ms}
               {inventory.entries.length} {isEn ? 'found' : '候选'} ({candidates} {isEn ? 'eligible' : '可接管'}) · {date(inventory.scanned_at_unix_ms)}

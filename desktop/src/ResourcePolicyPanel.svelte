@@ -157,7 +157,7 @@
         </label>
       {/if}
       <details class="ds-protocol-note">
-        <summary>[ ? 资源限额与接单准入解耦契约 ]</summary>
+        <summary>查看资源限额与接单准入边界说明</summary>
         <div>
           资源限额仅约束活跃构建的 CPU 占比与调度优先级；不会自动放开 <code>runnermesh-admit</code>，也绝不启用硬内存 OOM 强杀。
         </div>

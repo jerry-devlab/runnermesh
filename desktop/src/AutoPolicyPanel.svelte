@@ -482,7 +482,7 @@
             : '启用增强自动感知引擎（随时可取消退回经典 Auto Lite）'}
         </label>
         <details class="ds-protocol-note">
-          <summary>{isEn ? '[ ? PRIVACY & TELEMETRY BOUNDARY ]' : '[ ? 隐私采集边界说明 ]'}</summary>
+          <summary>{isEn ? 'View Privacy & Observation Boundary' : '查看隐私采集边界说明'}</summary>
           <div>
             {isEn
               ? 'Captures only idle duration, same-user foreground executable basename, Steam RunningAppID, AC/battery, and session lock. Never reads keystrokes, window titles, or file paths.'
@@ -578,7 +578,7 @@
 
 <section class="card policy-section" aria-label={isEn ? 'Supply Budget and Thermal Cooldown' : '每日算力配额与散热冷却'}>
   <header class="card-head">
-    <h2>{isEn ? 'Chiral Supply Quota & Timefall Thermal Cooldown' : '每日开罗尔算力配额与时间雨散热护栏'}</h2>
+    <h2>{isEn ? 'Daily Supply Budget & Thermal Cooldown' : '本机每日算力配额与连续满载散热冷却'}</h2>
     <span class="status" data-state={budgetStatus?.protecting ? 'DEGRADED' : budgetStatus?.enabled ? 'SUPPORTED' : 'UNKNOWN'}>
       {budgetStatus?.state ?? 'DISABLED'}
     </span>
@@ -664,7 +664,7 @@
     {#if budgetError}<p class="notice" role="alert">{budgetError}</p>{/if}
     <div class="actions">
       <button type="button" class="primary" disabled={!connected || busy} onclick={applySupplyBudget}>
-        {isEn ? 'Save Quota Guard' : '保存配额护栏'}
+        {isEn ? 'Save Budget Policy' : '保存配额策略'}
       </button>
       <button type="button" class="secondary" disabled={!connected || busy} onclick={resetSupplyBudgetCounters}>
         {isEn ? 'Reset Today & Cooldown' : '重置今日计数与冷却'}
@@ -676,7 +676,7 @@
 <details class="ds-drawer policy-section">
   <summary>
     <span>
-      {isEn ? '⚙ APP RULES & QUIET-HOURS SCHEDULES' : '⚙ 自定义应用规则与静默错峰时段'}
+      {isEn ? 'Custom Non-Steam App Rules & Quiet Hours' : '自定义非 Steam 应用规则与静默错峰时段'}
       {' · '}({draft?.app_rules.length ?? 0} + {draft?.quiet_hours?.length ?? 0})
     </span>
   </summary>
@@ -874,7 +874,7 @@
 
 <details class="ds-drawer policy-section">
   <summary>
-    <span>{isEn ? '⚙ REDACTED POLICY TRANSITION LOG' : '⚙ 脱敏策略切换轨迹'} ({history.length} / 100)</span>
+    <span>{isEn ? 'Bounded Redacted Policy Transition History' : '有限脱敏策略切换记录'} ({history.length} / 100)</span>
   </summary>
   {#if history.length}
     {#each history as item, idx (`${item.timestamp_unix_ms}-${idx}`)}
