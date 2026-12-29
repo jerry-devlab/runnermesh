@@ -29,9 +29,9 @@
   const shortLabels = { listening: '监听', busy: '忙碌', draining: '排空', attention: '需处理', stopped: '已停用' }
   const modes: Record<string, string> = { auto: '自动', work: '工作', gaming: '游戏', idle: '空闲', maintenance: '维护', 'force-ci': '强制 CI' }
   const quickModes = [
-    ['auto', 'AUTO'],
-    ['work', 'WORK'],
-    ['gaming', 'GAME'],
+    ['auto', '自动'],
+    ['work', '工作'],
+    ['gaming', '游戏'],
   ] as const satisfies readonly (readonly [UserModeKey, string])[]
 
   function observeResize(node: HTMLElement) {
@@ -191,7 +191,7 @@
       <circle cx="14" cy="14" r="4" fill="var(--accent)" />
     </svg>
     <div>
-      <div class="cuff-kicker">BRIDGES // CUFF-LINK</div>
+      <div class="cuff-kicker">本机运行状态</div>
       <h1>RunnerMesh</h1>
     </div>
     <button class="subtle close-x" type="button" aria-label="关闭状态面板" onclick={() => closeTray()}>×</button>
@@ -223,7 +223,7 @@
         onmouseenter={playCuffTick}
         onclick={() => void quickToggleZen()}
       >
-        {zen ? 'ZEN ON' : 'ZEN'}
+        {zen ? 'Zen 开' : 'Zen 静默'}
       </button>
     </div>
   {/if}
@@ -233,7 +233,7 @@
       <strong data-managed-count>
         {data?.observed_at_ms ? overview.fleet.length ? overview.fleet.length + ' 台在管' : '暂无在管 Runner' : '等待 Runner 状态'}
       </strong>
-      {#if data?.observed_at_ms}<small>{data.connected ? 'CHIRAL LIVE' : '上次已知'}</small>{/if}
+      {#if data?.observed_at_ms}<small>{data.connected ? '实时' : '上次已知'}</small>{/if}
     </div>
     {#if overview.fleet.length}
       <div class="tray-counts">
@@ -256,7 +256,7 @@
   {#if priority.length}
     <section class="tray-priority" aria-label="优先 Runner">
       <div class="tray-line">
-        <strong>{overview.fleet.length === 1 ? 'PORTER UNIT' : 'PRIORITY UNITS'}</strong>
+        <strong>{overview.fleet.length === 1 ? '在管 Runner' : '优先关注的 Runner'}</strong>
         {#if overview.priorityCount > priority.length}<small>{priority.length} / {overview.priorityCount}</small>{/if}
       </div>
       {#each priority as row (row.runner.local_runner_key)}

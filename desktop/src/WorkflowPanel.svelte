@@ -64,10 +64,17 @@
 
 <header class="heading">
   <div>
-    <div class="ds-kicker" use:scrambleDecode={'ODRADEK.SHIELD // STATIC WORKFLOW SCANNER'}>
-      ODRADEK.SHIELD // STATIC WORKFLOW SCANNER
+    <div
+      class="ds-kicker"
+      use:scrambleDecode={isEn
+        ? 'Offline Self-Hosted CI Security Audit & Templates'
+        : '离线检测自托管 CI 安全风险与开源 PR 洪峰隐患'}
+    >
+      {isEn
+        ? 'Offline Self-Hosted CI Security Audit & Templates'
+        : '离线检测自托管 CI 安全风险与开源 PR 洪峰隐患'}
     </div>
-    <h1>{isEn ? 'Workflow Security Shield' : '工作流安全护盾'}</h1>
+    <h1>{isEn ? 'Workflow Security & Templates' : '工作流安全与模板'}</h1>
   </div>
   <div class="ds-strands-bar" aria-hidden="true">
     <span class="ds-strand-drop"></span>
@@ -77,7 +84,7 @@
 </header>
 
 <details class="ds-protocol-note">
-  <summary>{isEn ? '[ ? ODRADEK OFFLINE SCANNER PROTOCOL ]' : '[ ? 奥卓德克离线安全扫描契约 ]'}</summary>
+  <summary>{isEn ? 'View Offline Audit & Safe Template Rules' : '查看离线安全审计与模板写入说明'}</summary>
   <div>
     {isEn
       ? 'Strictly offline read-only scan for self-hosted CI injection & PR-flood risks (RM-WF-001..005). Refuses symlinks, NTFS junctions, and files > 512 KiB. Template generation preserves unrelated files.'
@@ -88,10 +95,10 @@
 <div class="split">
   <section class="card" aria-label={isEn ? 'Offline Workflow Auditor' : '离线工作流安全审计'}>
     <header class="card-head">
-      <h2>{isEn ? '01 // Threat Radar (RM-WF-001..005)' : '01 // 离线工作流威胁雷达'}</h2>
+      <h2>{isEn ? 'Offline Workflow Security Audit (RM-WF-001..005)' : '离线工作流安全审计（RM-WF-001..005）'}</h2>
       {#if auditReport}
         <span class="status" data-state={auditReport.passed ? 'ENABLED' : 'REFUSED'}>
-          {auditReport.passed ? 'CLEAR' : 'THREAT'}
+          {auditReport.passed ? 'PASS' : 'WARN'}
         </span>
       {/if}
     </header>
@@ -109,8 +116,8 @@
         </label>
         <div class="actions">
           <HoldButton
-            label={auditBusy ? (isEn ? 'Scanning…' : '扫描中…') : (isEn ? 'Hold to Dispatch Odradek Scan' : '按住蓄力 // 发射奥卓德克扫描')}
-            tag="SCAN"
+            label={auditBusy ? (isEn ? 'Auditing…' : '正在审计…') : (isEn ? 'Hold to Run Security Audit' : '长按执行离线安全审计')}
+            tag={isEn ? 'HOLD' : '长按'}
             disabled={auditBusy || !auditPath.trim()}
             onEngage={() => void runAudit()}
           />
@@ -128,7 +135,7 @@
 
         {#if auditReport.findings.length === 0}
           <p class="notice">
-            {isEn ? 'ZERO THREATS — Safe for self-hosted execution.' : '零安全与洪峰隐患 — 可安全接入自托管网格。'}
+            {isEn ? 'No self-hosted security or PR-flood issues detected.' : '未发现自托管安全或开源 PR 洪峰隐患。'}
           </p>
         {:else}
           {#each auditReport.findings as f, idx (`${f.rule_id}-${f.file}-${idx}`)}
@@ -148,7 +155,7 @@
 
   <section class="card" aria-label={isEn ? 'Safe Workflow Template Generator' : '安全工作流模板生成'}>
     <header class="card-head">
-      <h2>{isEn ? '02 // Dual-Track Safe Blueprints' : '02 // 零告警双轨工作流生成'}</h2>
+      <h2>{isEn ? 'Generate Safe Workflow Templates' : '一键生成安全双轨工作流模板'}</h2>
     </header>
     <div class="detail">
       <div class="settings">
@@ -158,7 +165,7 @@
           bind:value={initDir}
           placeholder="./.github/workflows"
         />
-        <label for="wf-init-preset">{isEn ? 'Blueprint Preset' : '蓝图预设'}</label>
+        <label for="wf-init-preset">{isEn ? 'Template Preset' : '工作流模板预设'}</label>
         <select id="wf-init-preset" bind:value={initPreset}>
           <option value="oss-dual-track">
             {isEn ? 'oss-dual-track (Fork -> Hosted; Trusted -> RunnerMesh)' : 'oss-dual-track（开源双轨防洪峰）'}
@@ -167,7 +174,7 @@
             {isEn ? 'demand-bridge (Zero-PAT Hub demand signal)' : 'demand-bridge（零 PAT 队列需求信号桥）'}
           </option>
           <option value="all">
-            {isEn ? 'all (Deploy both blueprints)' : 'all（同时部署两套蓝图）'}
+            {isEn ? 'all (Generate both templates)' : 'all（同时生成两套模板）'}
           </option>
         </select>
         <label class="check">
@@ -176,7 +183,7 @@
         </label>
         <div class="actions">
           <button class="primary" disabled={initBusy || !initDir.trim()} onclick={() => void runInit()}>
-            {initBusy ? (isEn ? 'Deploying…' : '写入中…') : (isEn ? 'Deploy Safe Templates' : '生成安全工作流')}
+            {initBusy ? (isEn ? 'Writing…' : '写入中…') : (isEn ? 'Generate Safe Templates' : '生成安全工作流')}
           </button>
         </div>
       </div>

@@ -4,7 +4,11 @@ All notable milestones of RunnerMesh are documented here. Qualification states e
 
 ---
 
-## `v1.5.0` — Cuff-Link Volumetric Hologram Desktop & Tray Overhaul (`SOURCE_CI_PASS`)
+## `v1.5.1` — Clear Domain Terminology Restoration with Preserved Holographic Motion (`SOURCE_CI_PASS`)
+
+- **Plain, Self-Explanatory Domain Terminology Across Desktop & Tray (`desktop/src/App.svelte`, `TitleBar.svelte`, `Overview.svelte`, `Tray.svelte`, `WorkflowPanel.svelte`, `MeshPanel.svelte`, `AutoPolicyPanel.svelte`, `ResourcePolicyPanel.svelte`)**: Restored straightforward, immediately understandable RunnerMesh domain labels (e.g., `概览` / `本机 Runner` / `网格观测` / `自动策略` / `资源策略` / `工作流安全` / `连接与设置`, plain Agent/Zen/mode status descriptions, and localized Chinese quick-mode Tray buttons `自动 / 工作 / 游戏 / Zen 静默`) in place of opaque game-lore metaphors, while preserving 100% of the `v1.5.0` animations (`ChiralField.svelte` 60fps canvas, `gsap` choreography & scramble decoding, inverted sweep bars, press-and-hold `HoldButton`, procedural Web Audio SFX, radial ring gauges, and 4×4 supersampled tray icon).
+
+## `v1.5.0` — Cuff-Link Volumetric Hologram Desktop & Tray Overhaul (`SOURCE_CI_PASS`, single-workstation + Hub live-upgraded)
 
 - **Diegetic 60fps Chiral Hologram Field & Odradek Scanner (`desktop/src/ChiralField.svelte`)**: Replaced flat SaaS cards with a layered Volumetric Hologram projection featuring a 3D perspective topographic chiral point-cloud terrain, multi-filament entangled sinusoidal Chiral Strands with travelling radial-gradient photon packets reactive to live Agent state (`normal` ice-cyan, `busy` porter-gold, `cooling`/`draining` amber shelter, `severed` Zen/offline), and an articulated 5-flap counter-rotating mechanical Odradek scanner with shockwave pulses — pausing `requestAnimationFrame` automatically when `document.hidden` (`0.0%` background CPU) or `prefers-reduced-motion: reduce`.
 - **GSAP Timeline Choreography, Inverted Sweep Bars & Hold-to-Engage Triggers (`desktop/src/cuffMotion.ts`, `HoldButton.svelte`, `cuffAudio.ts`)**: Added `gsap` 4-stage holographic materialization timelines (laser hairline shoot, optical shutter lock-in, panel glide, vertical hanging chiral strands), alphanumeric scramble telemetry decoding, Death Stranding solid-fill inverted selection sweep bars, angled press-and-hold Bridges charge triggers (with full keyboard `Enter`/`Space` accessibility), and an opt-in zero-asset Web Audio API procedural Cuff-Link UI synthesizer.

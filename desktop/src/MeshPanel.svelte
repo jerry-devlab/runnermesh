@@ -660,11 +660,11 @@
 </script>
 
 <details class="ds-protocol-note">
-  <summary>{isEn ? '[ ? CHIRAL MESH SECURITY & SEPARATION PROTOCOL ]' : '[ ? 开罗尔网格安全与权限隔离契约 ]'}</summary>
+  <summary>{isEn ? 'View Mesh Mode & Credential Separation Rules' : '查看网格模式与凭据权限隔离说明'}</summary>
   <div>
     {connected
-      ? (isEn ? 'Local Agent online — HardSafety & Zen overrides always supersede remote commands. ' : '本机 Agent 在线 — 硬安全与 ZEN 隔离始终高于一切远程指令。')
-      : (isEn ? 'Management-only mode — observing Hub without requiring a local Agent. ' : '纯管理终端模式 — 无需本机 Agent 即可观测 Hub。')}
+      ? (isEn ? 'Local Agent online — HardSafety & Zen overrides always supersede remote commands. ' : '本机 Agent 在线 — 硬安全与 Zen 静默始终高于一切远程指令。')
+      : (isEn ? 'Management-only mode — observing Hub without requiring a local Agent. ' : '纯管理端模式 — 无需本机 Agent 即可观测 Hub。')}
     {isEn
       ? 'Viewer (rmv_) & Manager (rmm_) tokens live strictly in OS Credential Vault; active Workers are never killed.'
       : '只读(rmv_)与管理(rmm_)凭据严格隔离在系统凭据库，绝不强杀活跃构建。'}
@@ -674,7 +674,7 @@
 <details class="ds-drawer" open={!viewerCfg.hub_url.trim()}>
   <summary>
     <span>
-      {isEn ? '⚙ HUB LINK & CREDENTIALS' : '⚙ HUB 链路与凭据配置'}
+      {isEn ? 'Hub Connection (Viewer & Optional Manager)' : 'Hub 连接配置（只读查看与可选远程管理）'}
       {#if viewerCfg.credential_key.trim()}
         {' · '}
         <span class="status" data-state={viewerCfg.manager_credential_key?.trim() ? 'ONLINE' : 'UNKNOWN'}>
@@ -766,10 +766,10 @@
 {/if}
 
 {#if fleetInsights}
-  <section class="card policy-section" aria-label={isEn ? 'Fleet 24h / 7d Capacity Insights' : '车队 24h / 7d 效能洞察'}>
+  <section class="card policy-section" aria-label={isEn ? 'Fleet 24h / 7d Capacity Insights' : '集群 24h / 7d 效能统计'}>
     <header class="card-head">
-      <h2>{isEn ? 'Chiral Fleet 24h / 7d Telemetry' : '开罗尔车队 24h / 7d 效能遥测'}</h2>
-      <small>{isEn ? 'REDACTED SQLITE AGGREGATION' : '脱敏历史聚合'}</small>
+      <h2>{isEn ? 'Fleet 24h / 7d Capacity Insights' : '集群 24h / 7d 效能统计'}</h2>
+      <small>{isEn ? 'Redacted Hub SQLite aggregation' : '已脱敏 Hub 历史聚合'}</small>
     </header>
     <div class="detail">
       <dl class="facts">
@@ -1036,7 +1036,7 @@
 <details class="ds-drawer policy-section">
   <summary>
     <span>
-      {isEn ? '⚙ DYNAMIC CAPACITY COORDINATION' : '⚙ 动态容量协调与弹性热备'}
+      {isEn ? 'Dynamic Capacity Coordination & Warm Pool' : '动态容量协调与弹性热备策略'}
       {#if coordStatus}
         {' · '}
         <span class="status" data-state={coordStatus.policy.enabled ? 'ONLINE' : 'UNKNOWN'}>
@@ -1131,7 +1131,7 @@
 <details class="ds-drawer policy-section">
   <summary>
     <span>
-      {isEn ? '⚙ LOCAL KNOT OUTBOUND MESH PUBLISH' : '⚙ 本机结点出站上报注册'}
+      {isEn ? 'Local Agent Outbound Mesh Publish (Opt-In)' : '本机 Agent 出站上报设置（默认关闭）'}
       {#if snapshot?.mesh_status}
         {' · '}
         <span class="status" data-state={snapshot.mesh_status.state}>

@@ -35,14 +35,14 @@
 
   const conditionCode = $derived(
     !connected
-      ? 'LINK // OFFLINE'
+      ? (isEn ? 'Agent Disconnected' : 'Agent 未连接')
       : zenEnabled
-        ? 'ZEN // ISOLATED'
+        ? (isEn ? 'Zen Quiet Mode Active' : 'Zen 静默已开启')
         : cuffCondition === 'busy'
-          ? 'CARGO // BUSY'
+          ? (isEn ? 'Agent Online · Runner Busy' : 'Agent 在线 · 构建运行中')
           : cuffCondition === 'cooling'
-            ? 'TIMEFALL // GUARD'
-            : 'CHIRAL // SYNCED',
+            ? (isEn ? 'Agent Online · Budget / Cooldown Guard' : 'Agent 在线 · 配额/冷却保护中')
+            : (isEn ? 'Agent Online' : 'Agent 在线'),
   )
 
   onMount(() => {
@@ -74,8 +74,7 @@
       {@render sidebarToggle()}
     {/if}
     <div class="titlebar-brand-inline" data-tauri-drag-region>
-      <span class="titlebar-brand-badge">BRIDGES</span>
-      <span class="titlebar-brand-name">RUNNERMESH</span>
+      <span class="titlebar-brand-name">RunnerMesh</span>
     </div>
   </div>
 
@@ -83,7 +82,7 @@
     <div class="titlebar-telemetry" data-tauri-drag-region>
       <span>{conditionCode}</span>
       {#if modeLabel}
-        <span>// {modeLabel.toUpperCase()}</span>
+        <span>· {isEn ? 'Mode' : '模式'}：{modeLabel}</span>
       {/if}
       {#if failure}<span role="alert" title={failure}>{t.windowError}</span>{/if}
     </div>
@@ -97,9 +96,9 @@
           aria-pressed={zenEnabled}
           onmouseenter={playCuffTick}
           onclick={onToggleZen}
-          title={isEn ? 'Toggle Zen Isolation Override' : '切换 ZEN 静默隔离覆盖'}
+          title={isEn ? 'Toggle Zen Quiet Mode' : '切换 Zen 静默模式'}
         >
-          {zenEnabled ? 'ZEN // ON' : 'ZEN // OFF'}
+          {zenEnabled ? (isEn ? 'Zen: ON' : 'Zen 静默：开') : (isEn ? 'Zen: OFF' : 'Zen 静默：关')}
         </button>
       {/if}
       <button
@@ -108,9 +107,9 @@
         aria-pressed={sfxOn}
         onmouseenter={playCuffTick}
         onclick={handleSfxClick}
-        title={isEn ? 'Toggle Cuff-Link Procedural UI Sound' : '切换铐环电子合成微音效'}
+        title={isEn ? 'Toggle UI Motion Sound' : '切换界面交互动效音'}
       >
-        {sfxOn ? 'SFX // ON' : 'SFX // OFF'}
+        {sfxOn ? (isEn ? 'Sound: ON' : '动效音：开') : (isEn ? 'Sound: OFF' : '动效音：关')}
       </button>
     </div>
   </div>
