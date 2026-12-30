@@ -697,7 +697,7 @@
       <span class="nav-icon-slot" aria-hidden="true"><span class="dot" class:offline={!connected} style:animation-play-state={windowHidden ? 'paused' : 'running'}></span></span>
       <div class="sidebar-footer-text">
         <strong>{connected ? (isEn ? 'Agent Online' : 'Agent 在线') : (isEn ? 'Agent Offline' : 'Agent 未连接')}</strong>
-        <small>{sandbox ? (isEn ? 'Isolated Sandbox' : '隔离测试 Agent') : `v${snapshot?.build?.version ?? '1.5.1'}`}</small>
+        <small>{sandbox ? (isEn ? 'Isolated Sandbox' : '隔离测试 Agent') : `v${snapshot?.build?.version ?? '1.6.0'}`}</small>
       </div>
     </div>
   </aside>

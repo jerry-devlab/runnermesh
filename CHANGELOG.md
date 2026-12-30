@@ -4,6 +4,12 @@ All notable milestones of RunnerMesh are documented here. Qualification states e
 
 ---
 
+## `v1.6.0` — Runner topology and background efficiency
+
+- The Windows overview now shows local Agent data and read-only Hub reports. Search nodes and runners, trace connections, and page through larger fleets without losing access to local controls.
+- Runner activity and admission labels are displayed separately. Stale, revoked, or mismatched reports cannot establish a live connection.
+- Path highlights run on selection or replay. The desktop checks native window visibility and minimization to pause overview refreshes and animations in the background.
+
 ## `v1.5.1` — Clear Domain Terminology Restoration with Preserved Holographic Motion (`SOURCE_CI_PASS`)
 
 - **Plain, Self-Explanatory Domain Terminology Across Desktop & Tray (`desktop/src/App.svelte`, `TitleBar.svelte`, `Overview.svelte`, `Tray.svelte`, `WorkflowPanel.svelte`, `MeshPanel.svelte`, `AutoPolicyPanel.svelte`, `ResourcePolicyPanel.svelte`)**: Restored straightforward, immediately understandable RunnerMesh domain labels (e.g., `概览` / `本机 Runner` / `网格观测` / `自动策略` / `资源策略` / `工作流安全` / `连接与设置`, plain Agent/Zen/mode status descriptions, and localized Chinese quick-mode Tray buttons `自动 / 工作 / 游戏 / Zen 静默`) in place of opaque game-lore metaphors, while preserving 100% of the `v1.5.0` animations (`ChiralField.svelte` 60fps canvas, `gsap` choreography & scramble decoding, inverted sweep bars, press-and-hold `HoldButton`, procedural Web Audio SFX, radial ring gauges, and 4×4 supersampled tray icon).
