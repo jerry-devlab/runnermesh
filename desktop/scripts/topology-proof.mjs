@@ -9,7 +9,8 @@ const browser = await chromium.launch({ channel: 'msedge' })
 const output = process.argv[2]
 const errors = []
 
-function fixture({ count, lang, theme }) {
+function fixture({ count, lang, theme, trayHidden }) {
+  window.trayHidden = trayHidden
   const names = ['build-win', 'test-unit', 'package', 'lint', 'docs', 'integration']
   const records = names.map((name, i) => ({
     local_runner_key: name, expected_runner_name: name, runner_id: i + 1,
@@ -44,7 +45,9 @@ function fixture({ count, lang, theme }) {
   window.requests = []
   const callbacks = []
   const listeners = new Map()
-  window.nativeEvent = name => callbacks[listeners.get(name)]({ event: name })
+  window.nativeEvent = name => listeners.get(name).forEach(id => callbacks[id]({
+    event: name, payload: name === 'tauri://resize' ? { width: innerWidth, height: innerHeight } : null,
+  }))
   window.__TAURI_INTERNALS__ = {
     metadata: { currentWindow: { label: 'main' }, currentWebview: { label: 'main' } },
     transformCallback: callback => callbacks.push(callback) - 1,
@@ -52,8 +55,11 @@ function fixture({ count, lang, theme }) {
       window.requests.push(cmd)
       switch (cmd) {
         case 'plugin:event|listen':
-          listeners.set(args.event, args.handler)
+          if (!listeners.has(args.event)) listeners.set(args.event, [])
+          listeners.get(args.event).push(args.handler)
           return args.handler
+        case 'plugin:window|is_visible': return !window.trayHidden
+        case 'plugin:window|is_minimized': return !!window.minimized
         case 'is_sandbox': return true
         case 'tray_snapshot': return { connected: true, observed_at_ms: Date.now(), services: [], snapshot, records }
         case 'mesh_viewer_config': return {
@@ -71,7 +77,7 @@ function fixture({ count, lang, theme }) {
   }
 }
 
-async function open(count, lang = 'zh-CN', theme = 'dark') {
+async function open(count, lang = 'zh-CN', theme = 'dark', trayHidden = false) {
   const p = await browser.newPage({ viewport: { width: 1000, height: 680 } })
   p.setDefaultTimeout(4500)
   p.on('pageerror', error => errors.push(error.message))
@@ -84,8 +90,17 @@ async function open(count, lang = 'zh-CN', theme = 'dark') {
       'Content-Security-Policy': "default-src 'self'; img-src 'self' data:; style-src 'self'",
     } })
   })
-  await p.addInitScript(fixture, { count, lang, theme })
+  await p.addInitScript(fixture, { count, lang, theme, trayHidden })
   await p.goto('https://topology.invalid/')
+  if (trayHidden) {
+    await p.waitForFunction(() => window.requests.includes('plugin:window|is_visible'))
+    await p.waitForTimeout(2700)
+    assert.equal(await p.evaluate(() => window.requests.some(cmd => cmd === 'tray_snapshot' || cmd.startsWith('mesh_'))), false)
+    await p.evaluate(() => {
+      window.trayHidden = false
+      window.nativeEvent('tauri://focus')
+    })
+  }
   await p.locator(count ? '.topology .node' : '.topology .runner').first().waitFor()
   if (count) await p.getByText('Studio-01', { exact: true }).first().waitFor()
   await p.waitForTimeout(760)
@@ -161,8 +176,19 @@ try {
   await p.waitForTimeout(2700)
   assert.equal(await p.evaluate(() => window.requests.length), blurred)
   assert.equal(await p.locator('.sidebar-footer .dot').evaluate(el => getComputedStyle(el).animationPlayState), 'paused')
-  await p.evaluate(() => window.nativeEvent('tauri://focus'))
-  await p.waitForFunction(n => window.requests.length > n, blurred)
+  // A spurious focus event must not restart a minimized window.
+  const trayReads = await p.evaluate(() => {
+    window.minimized = true
+    window.nativeEvent('tauri://focus')
+    return window.requests.filter(cmd => cmd === 'tray_snapshot').length
+  })
+  await p.waitForTimeout(2700)
+  assert.equal(await p.evaluate(() => window.requests.filter(cmd => cmd === 'tray_snapshot').length), trayReads)
+  await p.evaluate(() => {
+    window.minimized = false
+    window.nativeEvent('tauri://resize')
+  })
+  await p.waitForFunction(n => window.requests.filter(cmd => cmd === 'tray_snapshot').length > n, trayReads)
   await panel.locator('.node').nth(1).click()
   assert.equal(await panel.locator('.runner').count(), 6)
   await panel.getByLabel('Runner下一页').click()
@@ -219,7 +245,7 @@ try {
   assert(!((await small.locator('body').innerText()).includes('private-error-detail')))
   await small.close()
 
-  const local = await open(0)
+  const local = await open(0, 'zh-CN', 'dark', true)
   assert.equal(await local.locator('.topology .runner').count(), 6)
   assert.equal(await local.evaluate(() => window.requests.includes('mesh_nodes')), false)
   await local.locator('[data-overview-bucket=busy]').click()

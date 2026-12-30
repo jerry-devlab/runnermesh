@@ -100,7 +100,7 @@
   let connected = $state(false)
   let lastObserved = $state<number>()
   let sampleClock = $state(Date.now())
-  let windowHidden = $state(document.hidden)
+  let windowHidden = $state(true)
   let host = $state<HostMetrics | null>(null)
   let localInsights = $state<LocalInsightsSummary | null>(null)
   let highlightedSource = $state<InventorySource>()
@@ -202,30 +202,44 @@
       if (!disposed && !hostInventory) setInventory(cached, false)
     }).catch(() => {})
     let interval: number | undefined
-    // WebView2 can keep document.hidden false after the HWND is hidden or minimized.
-    // Use the native focus events as well, including when the browser keeps focus.
+    // WebView2 can report visible and focused even while the HWND is minimized.
+    // Check at startup and on window events only. Discard late responses on blur.
+    const current = getCurrentWindow()
     let nativeBlurred = false
-    function syncVisibility() {
+    let visibilityEpoch = 0
+    async function syncVisibility() {
       if (disposed) return
-      windowHidden = document.hidden || nativeBlurred
-      if (!windowHidden && interval !== undefined) return
+      const epoch = ++visibilityEpoch
+      let hidden = document.hidden || nativeBlurred
+      if (!hidden) {
+        try {
+          const [visible, minimized] = await Promise.all([current.isVisible(), current.isMinimized()])
+          hidden = !visible || minimized
+        } catch {
+          hidden = document.hidden || !document.hasFocus()
+        }
+      }
+      if (disposed || epoch !== visibilityEpoch || windowHidden === hidden) return
+      windowHidden = hidden
       window.clearInterval(interval)
       interval = undefined
       if (windowHidden) return
       void refresh()
       interval = window.setInterval(() => { void refresh() }, 2500)
     }
-    const focus = getCurrentWindow().onFocusChanged(({ payload }) => {
+    const focus = current.onFocusChanged(({ payload }) => {
       nativeBlurred = !payload
-      syncVisibility()
+      void syncVisibility()
     })
+    const resize = current.onResized(() => { void syncVisibility() })
     document.addEventListener('visibilitychange', syncVisibility)
-    syncVisibility()
+    void syncVisibility()
     void tick().then(() => choreographHoloView(mainEl))
     return () => {
       disposed = true
       document.removeEventListener('visibilitychange', syncVisibility)
       void focus.then((remove) => remove()).catch(() => {})
+      void resize.then((remove) => remove()).catch(() => {})
       mq?.removeEventListener('change', onMq)
       window.clearInterval(interval)
       void navigation.then((remove) => remove()).catch(() => {})
