@@ -62,7 +62,7 @@ try {
   assert.notEqual(trayAction('Inspect').id, null)
   const online = await readView(main)
   const expected = real ? online.records.length : parseInt(caseName)
-  await main.getByRole('heading', { name: expected + ' 台在管 Runner', exact: true }).waitFor()
+  await main.getByRole('heading', { name: '本机在管 Runner · ' + expected, exact: true }).waitFor()
   if (real) assert.ok(name && runnerId > 0)
   await main.screenshot({ path: join(output, 'overview.png') })
 

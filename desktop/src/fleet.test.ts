@@ -1,5 +1,6 @@
 import { fleetBucket, fleetOverview, runnerDisplayState } from './fleet'
-import type { InventoryStatus, Runner } from './bridge'
+import type { InventoryStatus, Runner, RunnerAdmissionSyncStatus } from './bridge'
+import { localEndpoints } from './topology'
 
 function runner(status: string, desired = true, key = 'key-a'): Runner {
   return {
@@ -94,6 +95,23 @@ for (const count of [0, 1, 32, 64] as const) {
     throw new Error(`fleetOverview(${count}) took ${elapsed.toFixed(1)}ms (>50ms budget)`)
   }
   console.log(`fleetOverview(${count}) ok in ${elapsed.toFixed(2)}ms`)
+}
+
+const fleet = fleetOverview([runner('BUSY'), runner('ENABLED', true, 'key-b')], [], 1).fleet
+const sync: RunnerAdmissionSyncStatus = {
+  runner_id: 1, local_runner_key: 'key-a', sync_state: 'APPLIED', desired_revision: 2, applied_revision: 2,
+  desired_intent: 'withdraw', selector_present: false, runner_busy: true, last_observed_unix_ms: 1, reason_code: null,
+}
+const endpoints = localEndpoints(fleet, [sync], true)
+if (endpoints[0].state !== 'BUSY' || endpoints[0].label !== 'absent' || endpoints[1].label !== 'unknown') {
+  throw new Error('busy state and label must be independent, scoped to the exact local runner')
+}
+for (const statuses of [[sync, sync], [{ ...sync, runner_id: 2 }], [{ ...sync, applied_revision: 1 }],
+  [{ ...sync, selector_present: null }], [{ ...sync, local_runner_key: null }]]) {
+  if (localEndpoints(fleet, statuses, true)[0].label !== 'unknown') throw new Error('unverified label must stay unknown')
+}
+if (localEndpoints(fleet, [sync], false).some(row => row.state !== 'UNKNOWN' || row.label !== 'unknown')) {
+  throw new Error('disconnected agent must not show live status')
 }
 
 console.log('fleetBucket authoritative status cases passed')

@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte'
   import { listen } from '@tauri-apps/api/event'
+  import { getCurrentWindow } from '@tauri-apps/api/window'
   import TitleBar from './TitleBar.svelte'
   import ChiralField, { type CuffCondition } from './ChiralField.svelte'
   import HoldButton from './HoldButton.svelte'
@@ -99,6 +100,7 @@
   let connected = $state(false)
   let lastObserved = $state<number>()
   let sampleClock = $state(Date.now())
+  let windowHidden = $state(true)
   let host = $state<HostMetrics | null>(null)
   let localInsights = $state<LocalInsightsSummary | null>(null)
   let highlightedSource = $state<InventorySource>()
@@ -199,11 +201,45 @@
     void cachedInventory().then((cached) => {
       if (!disposed && !hostInventory) setInventory(cached, false)
     }).catch(() => {})
-    void refresh(true)
+    let interval: number | undefined
+    // WebView2 can report visible and focused even while the HWND is minimized.
+    // Check at startup and on window events only. Discard late responses on blur.
+    const current = getCurrentWindow()
+    let nativeBlurred = false
+    let visibilityEpoch = 0
+    async function syncVisibility() {
+      if (disposed) return
+      const epoch = ++visibilityEpoch
+      let hidden = document.hidden || nativeBlurred
+      if (!hidden) {
+        try {
+          const [visible, minimized] = await Promise.all([current.isVisible(), current.isMinimized()])
+          hidden = !visible || minimized
+        } catch {
+          hidden = document.hidden || !document.hasFocus()
+        }
+      }
+      if (disposed || epoch !== visibilityEpoch || windowHidden === hidden) return
+      windowHidden = hidden
+      window.clearInterval(interval)
+      interval = undefined
+      if (windowHidden) return
+      void refresh()
+      interval = window.setInterval(() => { void refresh() }, 2500)
+    }
+    const focus = current.onFocusChanged(({ payload }) => {
+      nativeBlurred = !payload
+      void syncVisibility()
+    })
+    const resize = current.onResized(() => { void syncVisibility() })
+    document.addEventListener('visibilitychange', syncVisibility)
+    void syncVisibility()
     void tick().then(() => choreographHoloView(mainEl))
-    const interval = window.setInterval(() => { void refresh() }, 2500)
     return () => {
       disposed = true
+      document.removeEventListener('visibilitychange', syncVisibility)
+      void focus.then((remove) => remove()).catch(() => {})
+      void resize.then((remove) => remove()).catch(() => {})
       mq?.removeEventListener('change', onMq)
       window.clearInterval(interval)
       void navigation.then((remove) => remove()).catch(() => {})
@@ -283,15 +319,16 @@
     if (runner && runner.local_runner_key !== selected) chooseRunner(runner.local_runner_key)
   }
 
-  async function refresh(initial = false) {
-    if (refreshInProgress || disposed || busy || (!initial && document.hidden)) return
+  async function refresh() {
+    if (refreshInProgress || disposed || busy || windowHidden) return
     refreshInProgress = true
     try {
-      applyView(await traySnapshot())
-      if (disposed || busy) return
+      const view = await traySnapshot()
+      if (disposed || busy || windowHidden) return
+      applyView(view)
       if (page === 'overview') {
         host = await hostMetrics().catch(() => null)
-        if (connected) {
+        if (connected && !windowHidden && !disposed) {
           localInsights = await call({ action: 'local-insights' }, 'local-insights').catch(() => localInsights)
         }
       }
@@ -602,8 +639,10 @@
 {/snippet}
 
 <div class="layout" class:sidebar-collapsed={sidebarCollapsed} data-cuff={cuffCondition}>
-  <ChiralField condition={cuffCondition} {pulseSeq} {lightTheme} />
-  <div class="ds-scanline-overlay" aria-hidden="true"></div>
+  {#if page !== 'overview' && !windowHidden}
+    <ChiralField condition={cuffCondition} {pulseSeq} {lightTheme} />
+    <div class="ds-scanline-overlay" aria-hidden="true"></div>
+  {/if}
 
   <TitleBar
     {t}
@@ -655,7 +694,7 @@
     </nav>
 
     <div class="sidebar-footer">
-      <span class="nav-icon-slot" aria-hidden="true"><span class="dot" class:offline={!connected}></span></span>
+      <span class="nav-icon-slot" aria-hidden="true"><span class="dot" class:offline={!connected} style:animation-play-state={windowHidden ? 'paused' : 'running'}></span></span>
       <div class="sidebar-footer-text">
         <strong>{connected ? (isEn ? 'Agent Online' : 'Agent 在线') : (isEn ? 'Agent Offline' : 'Agent 未连接')}</strong>
         <small>{sandbox ? (isEn ? 'Isolated Sandbox' : '隔离测试 Agent') : `v${snapshot?.build?.version ?? '1.5.1'}`}</small>
@@ -999,6 +1038,7 @@
 
     {:else if page === 'overview'}
       <Overview
+        suspended={windowHidden}
         {snapshot}
         {connected}
         {lastObserved}
@@ -1008,8 +1048,8 @@
         inventory={hostInventory}
         records={rows}
         services={Object.values(registeredStatuses)}
-        mode={modes.find(([key]) => key === snapshot?.user_mode)?.[1] ?? snapshot?.user_mode}
-        health={snapshot ? format(snapshot.health) : undefined}
+        mode={isEn ? snapshot?.user_mode : modes.find(([key]) => key === snapshot?.user_mode)?.[1] ?? snapshot?.user_mode}
+        health={snapshot ? (isEn ? snapshot.health : format(snapshot.health)) : undefined}
         onRunners={openRunners}
         onScan={openScan}
         onPolicy={() => go('auto-policy')}

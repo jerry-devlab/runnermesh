@@ -13,6 +13,7 @@ import {
   validateViewerConfig,
 } from './mesh'
 import type { MeshConnectorConfig, MeshNodeView } from './bridge'
+import { meshBranches, topologyPage } from './topology'
 
 function assert(condition: unknown, message: string) {
   if (!condition) throw new Error(message)
@@ -219,5 +220,41 @@ assert(
   environmentBadgeLabel(undefined, 'macos', 'zh') === 'macOS',
   'macos os fallback maps to macOS',
 )
+
+const reported: MeshNodeView = {
+  ...wslChildNode, last_sequence: 1,
+  latest_snapshot: {
+    ...wslChildNode.latest_snapshot!,
+    runners: Array.from({ length: 13 }, (_, i) => ({
+      runner_key: 'rn-' + i, backend_kind: 'user-session', desired_enabled: true,
+      managed_admission: true, reachability: 'BUSY', worker_busy: true,
+      admission_sync_state: 'APPLIED', selector_present: false, resource_target_profile: null,
+      resource_effective_state: null, effective_cpu_max_percent: null, memory_working_set_mib: null, reason_code: null,
+    })),
+  },
+}
+const child = meshBranches([reported, nodes[0]])[1]
+assert(child.parent === 'Studio-A' && child.runners[0].label === 'absent', 'current WSL child retains verified parent and label')
+for (const presence of ['STALE', 'OFFLINE', 'UNKNOWN'] as const) {
+  const [branch] = meshBranches([{ ...reported, presence }])
+  assert(branch.runners[0].state === 'UNKNOWN' && branch.runners[0].label === 'unknown', 'old evidence is not live')
+}
+for (const change of [{ revoked: true }, { current_session_epoch: 2 }, { last_sequence: 2 }, { node_id: 'other' }]) {
+  const [branch] = meshBranches([{ ...reported, ...change }])
+  assert(!branch.reported && !branch.runners.length && branch.presence !== 'ONLINE', 'invalid snapshot ignored')
+}
+const many = Array.from({ length: 16 }, (_, i) => ({ ...child, id: 'id-' + i, name: 'Lab-' + i }))
+const last = topologyPage(many, '', 'id-15', 'rn-12')
+assert(last.nodes.length === 4 && last.nodeStart === 12 && last.runnerStart === 12, 'independent last pages')
+assert(last.entries.length === 1 && last.entries[0].node === many[15], 'runner keys scoped by node')
+const moved = topologyPage(many.slice().reverse(), '', 'id-15', 'rn-12')
+assert(moved.nodeStart === 0 && moved.current === last.current, 'selection survives reordering')
+assert(topologyPage(many, 'LAB-15', '', '').filtered.length === 1, 'search across node pages')
+assert(topologyPage(many, 'rn-12', '', '').entries.length === 1, 'search across runner pages')
+assert(!topologyPage(many, 'missing', '', '').active, 'no match does not expose unrelated records')
+const few = many.slice(0, 3).map(b => ({ ...b, runners: b.runners.slice(0, 2) }))
+assert(topologyPage(few, '', '', '').entries.length === 6, 'small fleet expands all runners')
+assert(topologyPage(few, '', '', '', true).entries.length === 2, 'narrow view keeps a single owner')
+assert(!topologyPage([{ ...child, runners: [] }], '', '', '').entries[0].runner, 'empty node has no fake runner')
 
 console.log('mesh helper tests passed')
