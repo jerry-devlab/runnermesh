@@ -6,11 +6,12 @@
   import Topology from './Topology.svelte'
 
   let {
-    snapshot, connected, lastObserved, sampleClock, host, localInsights, inventory, records, services, mode, health,
+    snapshot, connected, suspended, lastObserved, sampleClock, host, localInsights, inventory, records, services, mode, health,
     onRunners, onScan, onPolicy, onConnection, onMesh, reasonText
   }: {
     snapshot?: Snapshot
     connected: boolean
+    suspended: boolean
     lastObserved?: number
     sampleClock: number
     host: HostMetrics | null
@@ -140,7 +141,7 @@
   <p class="notice hazard-banner mb-sm" role="status">{budgetAlertBanner}</p>
 {/if}
 
-<Topology {snapshot} {connected} {sampleClock} {mode} {onMesh} fleet={overview.fleet}
+<Topology {snapshot} {connected} {suspended} {sampleClock} {mode} {onMesh} fleet={overview.fleet}
   openRunner={(key) => onRunners('all', key)} />
 
 <section class="card mb-sm" aria-label={isEn ? 'Local runners' : '本机在管 Runner'}>

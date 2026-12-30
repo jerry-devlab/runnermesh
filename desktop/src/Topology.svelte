@@ -6,9 +6,10 @@
   import { localEndpoints, meshBranches, PAGE_SIZE, topologyPage, type Branch, type Endpoint } from './topology'
   import hub from './topology-hub.svg'
 
-  let { snapshot, connected, fleet, sampleClock, mode, onMesh, openRunner }: {
+  let { snapshot, connected, suspended, fleet, sampleClock, mode, onMesh, openRunner }: {
     snapshot?: Snapshot
     connected: boolean
+    suspended: boolean
     fleet: ReturnType<typeof fleetOverview>['fleet']
     sampleClock: number
     mode?: string
@@ -66,7 +67,7 @@
 
   // Use the existing overview heartbeat. No timer, per-node reads or controller calls.
   function foreground() {
-    return alive && visible && !document.hidden && document.hasFocus()
+    return alive && visible && !suspended && !document.hidden && document.hasFocus()
   }
   async function refresh(offset = result?.offset ?? 0) {
     if (!foreground() || waiting) return
@@ -115,11 +116,14 @@
   function resume() {
     if (foreground() && (!initialized || (remote && Date.now() >= nextRead))) void refresh()
   }
+  $effect(() => {
+    if (suspended) suspend()
+    else untrack(resume)
+  })
   onMount(() => {
     alive = true
     const mq = window.matchMedia('(prefers-reduced-motion: reduce)')
     const updateMotion = () => { reduced = mq.matches; stop() }
-    const visibility = () => { if (document.hidden) suspend(); else resume() }
     const observer = new IntersectionObserver(([entry]) => {
       visible = entry.isIntersecting
       if (visible) resume()
@@ -128,7 +132,6 @@
     observer.observe(panel)
     updateMotion()
     mq.addEventListener('change', updateMotion)
-    document.addEventListener('visibilitychange', visibility)
     window.addEventListener('focus', resume)
     window.addEventListener('blur', suspend)
     return () => {
@@ -136,7 +139,6 @@
       suspend()
       observer.disconnect()
       mq.removeEventListener('change', updateMotion)
-      document.removeEventListener('visibilitychange', visibility)
       window.removeEventListener('focus', resume)
       window.removeEventListener('blur', suspend)
     }

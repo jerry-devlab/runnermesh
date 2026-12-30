@@ -42,13 +42,18 @@ function fixture({ count, lang, theme }) {
     }
   })
   window.requests = []
+  const callbacks = []
+  const listeners = new Map()
+  window.nativeEvent = name => callbacks[listeners.get(name)]({ event: name })
   window.__TAURI_INTERNALS__ = {
     metadata: { currentWindow: { label: 'main' }, currentWebview: { label: 'main' } },
-    transformCallback: () => 1,
+    transformCallback: callback => callbacks.push(callback) - 1,
     invoke: async (cmd, args) => {
       window.requests.push(cmd)
       switch (cmd) {
-        case 'plugin:event|listen': return 1
+        case 'plugin:event|listen':
+          listeners.set(args.event, args.handler)
+          return args.handler
         case 'is_sandbox': return true
         case 'tray_snapshot': return { connected: true, observed_at_ms: Date.now(), services: [], snapshot, records }
         case 'mesh_viewer_config': return {
@@ -148,6 +153,16 @@ try {
     window.dispatchEvent(new Event('focus'))
   })
   await p.waitForFunction(() => window.requests.filter(name => name === 'mesh_nodes').length === 3)
+  // A tray-hidden WebView2 can still report visible and focused to JavaScript.
+  const blurred = await p.evaluate(() => {
+    window.nativeEvent('tauri://blur')
+    return window.requests.length
+  })
+  await p.waitForTimeout(2700)
+  assert.equal(await p.evaluate(() => window.requests.length), blurred)
+  assert.equal(await p.locator('.sidebar-footer .dot').evaluate(el => getComputedStyle(el).animationPlayState), 'paused')
+  await p.evaluate(() => window.nativeEvent('tauri://focus'))
+  await p.waitForFunction(n => window.requests.length > n, blurred)
   await panel.locator('.node').nth(1).click()
   assert.equal(await panel.locator('.runner').count(), 6)
   await panel.getByLabel('Runner下一页').click()

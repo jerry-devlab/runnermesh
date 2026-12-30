@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte'
   import { listen } from '@tauri-apps/api/event'
+  import { getCurrentWindow } from '@tauri-apps/api/window'
   import TitleBar from './TitleBar.svelte'
   import ChiralField, { type CuffCondition } from './ChiralField.svelte'
   import HoldButton from './HoldButton.svelte'
@@ -201,19 +202,30 @@
       if (!disposed && !hostInventory) setInventory(cached, false)
     }).catch(() => {})
     let interval: number | undefined
+    // WebView2 can keep document.hidden false after the HWND is hidden or minimized.
+    // Use the native focus events as well, including when the browser keeps focus.
+    let nativeBlurred = false
     function syncVisibility() {
+      if (disposed) return
+      windowHidden = document.hidden || nativeBlurred
+      if (!windowHidden && interval !== undefined) return
       window.clearInterval(interval)
-      windowHidden = document.hidden
+      interval = undefined
       if (windowHidden) return
       void refresh()
       interval = window.setInterval(() => { void refresh() }, 2500)
     }
+    const focus = getCurrentWindow().onFocusChanged(({ payload }) => {
+      nativeBlurred = !payload
+      syncVisibility()
+    })
     document.addEventListener('visibilitychange', syncVisibility)
     syncVisibility()
     void tick().then(() => choreographHoloView(mainEl))
     return () => {
       disposed = true
       document.removeEventListener('visibilitychange', syncVisibility)
+      void focus.then((remove) => remove()).catch(() => {})
       mq?.removeEventListener('change', onMq)
       window.clearInterval(interval)
       void navigation.then((remove) => remove()).catch(() => {})
@@ -294,15 +306,15 @@
   }
 
   async function refresh() {
-    if (refreshInProgress || disposed || busy || document.hidden) return
+    if (refreshInProgress || disposed || busy || windowHidden) return
     refreshInProgress = true
     try {
       const view = await traySnapshot()
-      if (disposed || busy || document.hidden) return
+      if (disposed || busy || windowHidden) return
       applyView(view)
       if (page === 'overview') {
         host = await hostMetrics().catch(() => null)
-        if (connected && !document.hidden && !disposed) {
+        if (connected && !windowHidden && !disposed) {
           localInsights = await call({ action: 'local-insights' }, 'local-insights').catch(() => localInsights)
         }
       }
@@ -613,7 +625,7 @@
 {/snippet}
 
 <div class="layout" class:sidebar-collapsed={sidebarCollapsed} data-cuff={cuffCondition}>
-  {#if page !== 'overview'}
+  {#if page !== 'overview' && !windowHidden}
     <ChiralField condition={cuffCondition} {pulseSeq} {lightTheme} />
     <div class="ds-scanline-overlay" aria-hidden="true"></div>
   {/if}
@@ -1012,6 +1024,7 @@
 
     {:else if page === 'overview'}
       <Overview
+        suspended={windowHidden}
         {snapshot}
         {connected}
         {lastObserved}
