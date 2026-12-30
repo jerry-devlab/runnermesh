@@ -82,6 +82,7 @@ def check_version_consistency(repo_root: Path) -> tuple[str, list[str]]:
 
     regex_checks = [
         ("packaging/windows/Install.cmd", INSTALL_CMD_VER_RE, "RM_VERSION"),
+        ("packaging/windows/README-FIRST-USE.md", CI_WIN_ARCHIVE_RE, "Windows guide archive"),
         ("packaging/macos-node/README-MACOS-NODE.md", MACOS_README_TAR_RE, "macos tarball"),
         (".github/workflows/ci.yml", CI_WIN_ARCHIVE_RE, "ci.yml windows archive"),
         (".github/workflows/ci.yml", CI_WIN_DIST_ARCHIVE_RE, "ci.yml windows dist archive"),
