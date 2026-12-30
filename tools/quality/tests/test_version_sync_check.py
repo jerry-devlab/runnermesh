@@ -26,6 +26,7 @@ class VersionSyncAndSbomTests(unittest.TestCase):
                 "desktop/src-tauri/Cargo.toml",
                 "desktop/src-tauri/tauri.conf.json",
                 "packaging/windows/Install.cmd",
+                "packaging/windows/README-FIRST-USE.md",
                 "packaging/macos-node/README-MACOS-NODE.md",
                 ".github/workflows/ci.yml",
                 ".github/workflows/macos-node.yml",
@@ -34,6 +35,19 @@ class VersionSyncAndSbomTests(unittest.TestCase):
                 dst = root / rel
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(REPO_ROOT / rel, dst)
+
+            expected, errors = check_version_consistency(root)
+            self.assertEqual(errors, [])
+            guide = root / "packaging/windows/README-FIRST-USE.md"
+            original = guide.read_text(encoding="utf-8")
+            archive = f"runnermesh-{expected}-windows-x64.zip"
+            guide.write_text(
+                original.replace(archive, "runnermesh-99.0.0-windows-x64.zip", 1),
+                encoding="utf-8",
+            )
+            _, errors = check_version_consistency(root)
+            self.assertTrue(any("README-FIRST-USE.md" in e for e in errors), errors)
+            guide.write_text(original, encoding="utf-8")
 
             # Introduce drift in hub/Cargo.toml
             hub_toml = root / "hub/Cargo.toml"

@@ -100,7 +100,7 @@ jobs:
           python3 -c '
           import json, os, sys
           d = json.loads(sys.argv[1])
-          assert d["version"] == "1.5.1", d
+          assert d["version"] == "1.6.0", d
           assert d["commit"] == os.environ["RUNNERMESH_BUILD_COMMIT"], d
           assert d["channel"] == os.environ["RUNNERMESH_BUILD_CHANNEL"], d
           assert d["target"] == "aarch64-apple-darwin", d
@@ -108,7 +108,7 @@ jobs:
 
           cli_ver="$("$cli_bin" --version)"
           echo "$cli_ver"
-          [[ "$cli_ver" == *"1.5.1"* ]]
+          [[ "$cli_ver" == *"1.6.0"* ]]
 
           # Isolated macOS UDS loopback smoke + onboarding preflight + SIGTERM graceful exit
           smoke_dir="$(mktemp -d "/private/tmp/rm-mac-XXXXXX")"
@@ -132,7 +132,7 @@ jobs:
           python3 -c '
           import json, sys
           d = json.loads(sys.argv[1])
-          assert d["build"]["version"] == "1.5.1", d
+          assert d["build"]["version"] == "1.6.0", d
           assert d["host_environment"] == "macos-workstation", d
           assert d["mesh_config"]["enabled"] is False, d
           ' "$status_json"
@@ -161,7 +161,7 @@ jobs:
               cp "$PWD/packaging/macos-node/$f" "$stage_dir/$f"
             done
 
-            archive_name="runnermesh-node-1.5.1-macos-arm64.tar.gz"
+            archive_name="runnermesh-node-1.6.0-macos-arm64.tar.gz"
             archive_path="$pkg_out/$archive_name"
             tar -C "$stage_dir" -czf "$archive_path" \
               runnermesh-agent runnermesh com.runnermesh.agent.plist config.example.json README-MACOS-NODE.md
@@ -188,7 +188,7 @@ jobs:
                   "runnermesh": sys.argv[4],
               },
               "provenance": {
-                  "version": "1.5.1",
+                  "version": "1.6.0",
                   "commit": os.environ["RUNNERMESH_BUILD_COMMIT"],
                   "channel": os.environ["RUNNERMESH_BUILD_CHANNEL"],
                   "target": "aarch64-apple-darwin",
@@ -197,7 +197,7 @@ jobs:
           with open(sys.argv[5], "w", encoding="utf-8", newline="\n") as fh:
               json.dump(obj, fh, indent=2)
               fh.write("\n")
-          ' "$archive_name" "$archive_sha" "$agent_sha" "$cli_sha" "$pkg_out/runnermesh-node-1.5.1-macos-arm64.provenance.json"
+          ' "$archive_name" "$archive_sha" "$agent_sha" "$cli_sha" "$pkg_out/runnermesh-node-1.6.0-macos-arm64.provenance.json"
             rm -rf "$stage_dir"
           fi
       - run: cargo test --all-targets
@@ -206,10 +206,10 @@ jobs:
         if: steps.rc-eligibility.outputs.trusted == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: runnermesh-node-1.5.1-macos-arm64-${{ steps.toolchain.outputs.head_sha }}
+          name: runnermesh-node-1.6.0-macos-arm64-${{ steps.toolchain.outputs.head_sha }}
           path: |
-            target/artifacts/macos-node-arm64-rc/runnermesh-node-1.5.1-macos-arm64.tar.gz
-            target/artifacts/macos-node-arm64-rc/runnermesh-node-1.5.1-macos-arm64.provenance.json
+            target/artifacts/macos-node-arm64-rc/runnermesh-node-1.6.0-macos-arm64.tar.gz
+            target/artifacts/macos-node-arm64-rc/runnermesh-node-1.6.0-macos-arm64.provenance.json
             target/artifacts/macos-node-arm64-rc/SHA256SUMS
           if-no-files-found: error
           retention-days: 30

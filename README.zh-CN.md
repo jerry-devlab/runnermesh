@@ -33,6 +33,7 @@ RunnerMesh 已结束历史双轨开发，将 Local Runner Manager（LRM）产品
 | `v1.3` `workflow init`、标准用户目录脚手架与本机/车队效能洞察（`1.3.0`，单机 + Hub 实机验证） | **已实现、CI 与单机+Hub 实机验证** | 离线 `runnermesh workflow init`（一键生成零告警双轨开源 CI 与零 PAT 需求桥接模板）与 `workflow audit --fix-hint` 具体 YAML 补丁提示、零 UAC 标准用户 `runnermesh runners setup` 与 Desktop 可回滚目录脚手架（默认 Dry-Run、可选 SHA-256 校验 `.zip` 安全解压、拒绝已有 `.runner`/符号链接/NTFS Junction/系统目录）、本机 `runnermesh insights` + Desktop 概览卡片，以及受认证脱敏 Hub `GET /api/v1/insights`（24h/7d 忙碌占比与编排缺口聚合）+ `runnermesh mesh insights` + Desktop 网格洞察卡片。 |
 | `v1.4` 7 天持久化台账、Desktop 工作流安全页、Hub 脱敏 Webhook 与发布自动化（`1.4.0`，单机 + Hub 实机验证） | **已实现、CI 与单机+Hub 实机验证** | 原子落盘的 7 天本机贡献与保护台账（`budget-ledger.json` 重启不归零）、Desktop 双语「工作流安全」页面 + 零依赖内联 SVG 趋势图 + 配额/冷却提醒横幅、默认关闭的 Hub 脱敏出站 Webhook 告警（`NODE_OFFLINE`/`WARM_DEFICIT`/`COMMAND_FAILED`，含 HTTPS/SSRF/冷却防抖/HMAC-SHA256 与 `/api/v1/alerts/{status,test}`）、`Fast Gate` 单源版本号校验、CycloneDX 1.5 SBOM 生成器及手动 6 平台发布汇编工作流（`release-assemble.yml`）。 |
 | `v1.5` 全息动效桌面 UI、GSAP 时间轴编排与快捷托盘面板（`1.5.1`） | **已实现并经 CI 验证（`SOURCE_CI_PASS`；`1.5.0` 已实机验证）** | 60fps `<canvas>` 三维等高线点云地形 + 多股动态光丝 + 旋转扫描环（隐藏或减弱动态时 `0%` CPU）、`gsap` 四阶段投影展开与解码动效、整行反色横扫光带、长按确认触发器、可选原生 Web Audio 交互合成微音效、7 分组导航与渐进式折叠抽屉（`v1.5.1` 全面恢复清晰直白的 RunnerMesh 业务文案，同时完整保留全部动效与零内联 `style=` CSP 合规）、圆环配额/负载仪表，以及支持一键切模式/Zen 的托盘快捷控制与 4× 超采样抗锯齿托盘图标。 |
+| `v1.6` 运行拓扑 | **已实现** | 在概览查看本机 Runner 和 Hub 只读上报，搜索节点、分页浏览 Runner 并回放路径。窗口隐藏或最小化后，概览暂停刷新和动效。 |
 
 ## 快速开始
 
